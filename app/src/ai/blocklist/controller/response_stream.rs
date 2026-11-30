@@ -216,15 +216,17 @@ impl ResponseStream {
     }
 
     /// Cancels the stream. The conversation_id is preserved in the emitted event for async handling.
+    /// Cancels the stream. Returns false when there was nothing to cancel: the
+    /// stream had already finished, so no `AfterStreamFinished` is emitted.
     pub(super) fn cancel(
         &mut self,
         reason: CancellationReason,
         conversation_id: AIConversationId,
         ctx: &mut ModelContext<Self>,
-    ) {
+    ) -> bool {
         self.current_request_id = None;
         let Some(cancellation_tx) = self.cancellation_tx.take() else {
-            return;
+            return false;
         };
         let _ = cancellation_tx.send(());
         ctx.emit(ResponseStreamEvent::AfterStreamFinished {
@@ -233,6 +235,7 @@ impl ResponseStream {
                 conversation_id,
             }),
         });
+        true
     }
 
     fn handle_response_stream_result(

@@ -65,15 +65,16 @@ impl PendingResponseStreams {
                 return false;
             };
 
-            stream.update(ctx, |stream, ctx| {
+            return stream.update(ctx, |stream, ctx| {
                 stream.cancel(reason, conversation_id, ctx)
             });
-            return true;
         }
         false
     }
 
-    /// Cancels all streams for the given conversation
+    /// Cancels all streams for the given conversation. Returns true only if at
+    /// least one of them was still running, so a caller can fall back to
+    /// cancelling pending actions when nothing was cancelled.
     pub fn try_cancel_streams_for_conversation(
         &mut self,
         conversation_id: AIConversationId,
@@ -91,20 +92,17 @@ impl PendingResponseStreams {
             .map(|(_, stream)| stream)
             .collect_vec();
 
-        if streams_to_cancel.is_empty() {
-            false
-        } else {
-            for response_stream in streams_to_cancel.into_iter() {
-                log::info!(
-                    "Canceling active stream for conversation_id={conversation_id:?}, \
-                     reason={reason}, backtrace=\n{}",
-                    std::backtrace::Backtrace::force_capture()
-                );
-                response_stream.update(ctx, |stream, ctx| {
-                    stream.cancel(reason, conversation_id, ctx)
-                });
-            }
-            true
+        let mut cancelled_any = false;
+        for response_stream in streams_to_cancel.into_iter() {
+            log::info!(
+                "Canceling active stream for conversation_id={conversation_id:?}, \
+                 reason={reason}, backtrace=\n{}",
+                std::backtrace::Backtrace::force_capture()
+            );
+            cancelled_any |= response_stream.update(ctx, |stream, ctx| {
+                stream.cancel(reason, conversation_id, ctx)
+            });
         }
+        cancelled_any
     }
 }
