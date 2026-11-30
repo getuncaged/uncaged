@@ -69,10 +69,7 @@ pub(crate) fn run_turn_with(
         tools: registry.specs.clone(),
     };
 
-    let provider = build_provider(
-        &parsed.conversation_id,
-        parsed.working_directory.as_deref(),
-    );
+    let provider = build_provider(&parsed.conversation_id, parsed.working_directory.as_deref());
     let (tx, rx) = mpsc::unbounded();
 
     let target_task_id = parsed.target_task_id.clone();

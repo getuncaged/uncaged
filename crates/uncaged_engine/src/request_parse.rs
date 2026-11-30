@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use crate::model::{answer_tool_calls, Conversation, NeutralMsg};
+use crate::model::{Conversation, NeutralMsg, answer_tool_calls};
 use crate::proto::api;
 use crate::tools::{decode_history_result, decode_input_result, decode_tool_call};
 
