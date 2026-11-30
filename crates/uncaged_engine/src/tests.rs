@@ -2911,6 +2911,37 @@ async fn the_prompt_mentions_handing_over_only_to_a_subagent() {
     );
 }
 
+/// The agent can't type into a running command, but the subagent that follows
+/// it can, so the agent isn't told to avoid commands that ask for input.
+#[tokio::test]
+async fn the_agent_is_told_a_command_that_asks_for_input_can_be_answered() {
+    const FINE_TO_RUN: &str =
+        "A command that waits for input (a prompt, a password) is fine to run";
+    const CANT_TYPE: &str = "you can't type into it";
+    let mut client = FakeClient::new(vec![]);
+    let conversation = client
+        .turn(
+            offering_transfer(follow_up_request(vec![], "run the installer")),
+            says_done(),
+        )
+        .await;
+    let prompt = &conversation.system_prompt;
+    assert!(prompt.contains(FINE_TO_RUN), "{prompt}");
+    assert!(!prompt.contains(CANT_TYPE), "{prompt}");
+
+    // A client whose subagents can't write either: the agent asks the user.
+    let mut request = offering_transfer(follow_up_request(vec![], "run the installer"));
+    let settings = request.settings.as_mut().unwrap();
+    let write = api::ToolType::WriteToLongRunningShellCommand as i32;
+    settings
+        .supported_cli_agent_tools
+        .retain(|tool| *tool != write);
+    let conversation = client.turn(request, says_done()).await;
+    let prompt = &conversation.system_prompt;
+    assert!(prompt.contains(CANT_TYPE), "{prompt}");
+    assert!(!prompt.contains(FINE_TO_RUN), "{prompt}");
+}
+
 #[tokio::test]
 async fn after_answering_the_user_the_subagent_keeps_following_the_command() {
     let history = vec![

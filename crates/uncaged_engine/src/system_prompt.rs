@@ -66,6 +66,15 @@ pub fn build(request: &api::Request, tools: &[ToolSpec]) -> String {
                 " If it is waiting for input (a prompt, a password) or needs stopping, answer or \
                  stop it with `write_to_long_running_shell_command`.",
             );
+        } else if crate::tools::ToolRegistry::build(request, true)
+            .offers("write_to_long_running_shell_command")
+        {
+            // The agent itself can't type, but a command still running when its
+            // call returns is followed in a CLI subagent that can.
+            prompt.push_str(
+                " A command that waits for input (a prompt, a password) is fine to run: while \
+                 it runs, you can answer or stop it, with the user's approval.",
+            );
         } else {
             prompt.push_str(
                 " If it is waiting for input (a prompt, a password) or needs stopping, tell the \
