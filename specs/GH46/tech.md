@@ -1,5 +1,25 @@
 # GH46: Tech Spec — Per-connection reasoning effort for Uncaged models
 
+## Status on `uncaged-0.3` (maintainer note)
+
+This spec was written against `main`, which no release is built from. `uncaged-0.3`, the release branch, already has a first version of effort:
+
+- `Connection.effort: Option<Effort>` in the roster, set from the model menu's effort control (`connections::set_effort`, `app/src/uncaged.rs`).
+- A fixed `Effort` enum (Low, Medium, High, Extra high, Max) with per-wire level tables (`config.rs`, `Effort::levels_for`):
+  - **Anthropic:** sends `output_config.effort`.
+  - **OpenAI-compatible:** sends `reasoning_effort`, capping Extra high and Max at `high`.
+  - **Claude Code (ACP):** sends `effort` through the Agent SDK options. The other CLI agents have no levels.
+- A live model list from `GET …/models` for Anthropic and OpenAI-compatible connections (`models.rs`).
+
+So phase 1's storage, sending and picker exist in a simpler form, and phase 2's model discovery exists for ids only. This spec still applies as the next step:
+
+- levels per model, discovered from the provider (or entered by hand) instead of fixed per wire;
+- provider-specific value names, and OpenRouter's `reasoning` object;
+- the one-time retry without the parameter when a provider rejects it;
+- ACP `configOptions` for agents other than Claude Code.
+
+Re-base the line references below on `uncaged-0.3` when implementing.
+
 ## Context
 
 The product behaviour is specified in `specs/GH46/product.md`. Line references are at `main` @ `d6d12fb2`. #39 (multiple custom connections) rewrites parts of the roster and editor code referenced here, so rebase line references once it lands.
