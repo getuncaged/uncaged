@@ -47,6 +47,13 @@ struct McpToolRef {
 pub struct ToolRegistry {
     pub specs: Vec<ToolSpec>,
     mcp: HashMap<String, McpToolRef>,
+    /// Whether the model may type into a running command. Off for now: the
+    /// client shows the Allow / Take over approval for such a write only in a
+    /// CLI subagent's view, which the engine doesn't open yet, so a write from
+    /// the main conversation waited forever for an approval nobody could give
+    /// (#66). The model asks the user to answer or stop the command instead.
+    /// #67 brings writes back inside a subagent.
+    pub(crate) pty_writes: bool,
 }
 
 impl ToolRegistry {
@@ -90,7 +97,8 @@ impl ToolRegistry {
         if supports(api::ToolType::ReadShellCommandOutput) {
             specs.push(spec_read_shell_output());
         }
-        if supports(api::ToolType::WriteToLongRunningShellCommand) {
+        let pty_writes = false;
+        if pty_writes && supports(api::ToolType::WriteToLongRunningShellCommand) {
             specs.push(spec_write_to_shell());
         }
 
@@ -119,7 +127,11 @@ impl ToolRegistry {
             }
         }
 
-        Self { specs, mcp }
+        Self {
+            specs,
+            mcp,
+            pty_writes,
+        }
     }
 
     /// Encode a model `tool_use` into the Warp `ToolCall` oneof payload, so the
@@ -183,6 +195,8 @@ impl ToolRegistry {
                     },
                 ))
             }
+            // Not offered (see `pty_writes`): a call is skipped with a note.
+            BUILTIN_WRITE_TO_SHELL if !self.pty_writes => None,
             BUILTIN_WRITE_TO_SHELL => {
                 use tc::write_to_long_running_shell_command::Mode;
                 use tc::write_to_long_running_shell_command::mode::Mode as M;
@@ -496,7 +510,8 @@ fn format_snapshot(
              {screen}{cursor}:\n{output}\n\n\
              The terminal can't run another command until this one finishes. Use \
              `{BUILTIN_READ_SHELL_OUTPUT}` with command_id \"{id}\" to wait for it or check on \
-             it, or `{BUILTIN_WRITE_TO_SHELL}` to answer a prompt or stop it.",
+             it. If it is waiting for input or should be stopped, tell the user what to type or \
+             to stop it.",
             command_line(command),
             id = s.command_id,
             output = s.output,

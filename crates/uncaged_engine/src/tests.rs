@@ -1081,7 +1081,16 @@ fn read_shell_command_output_waits_for_completion_unless_told_otherwise() {
     let registry = ToolRegistry::build(&api::Request::default());
     let names: Vec<_> = registry.specs.iter().map(|s| s.name.as_str()).collect();
     assert!(names.contains(&"read_shell_command_output"));
-    assert!(names.contains(&"write_to_long_running_shell_command"));
+    // Not offered until writes run in a CLI subagent (#66).
+    assert!(!names.contains(&"write_to_long_running_shell_command"));
+    assert!(
+        registry
+            .encode(
+                "write_to_long_running_shell_command",
+                &json!({ "command_id": "block-7", "input": "y" })
+            )
+            .is_none()
+    );
 
     let encode = |input| match registry.encode("read_shell_command_output", &input) {
         Some(Tool::ReadShellCommandOutput(read)) => read,
@@ -1140,7 +1149,8 @@ fn write_to_long_running_shell_command_sends_keys() {
     use api::message::tool_call::Tool;
     use api::message::tool_call::write_to_long_running_shell_command::mode::Mode as M;
 
-    let registry = ToolRegistry::build(&api::Request::default());
+    let mut registry = ToolRegistry::build(&api::Request::default());
+    registry.pty_writes = true;
     let encode = |input| match registry.encode("write_to_long_running_shell_command", &input) {
         Some(Tool::WriteToLongRunningShellCommand(write)) => write,
         other => panic!("wrong tool: {other:?}"),
