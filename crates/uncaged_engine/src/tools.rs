@@ -410,7 +410,10 @@ fn format_shell_result(r: &api::RunShellCommandResult, replay: Replay) -> (Strin
     }
 }
 
-fn format_read_shell_output(r: &api::ReadShellCommandOutputResult, replay: Replay) -> (String, bool) {
+fn format_read_shell_output(
+    r: &api::ReadShellCommandOutputResult,
+    replay: Replay,
+) -> (String, bool) {
     use api::read_shell_command_output_result::Result as R;
     match &r.result {
         Some(R::CommandFinished(f)) => format_finished(&r.command, f),
