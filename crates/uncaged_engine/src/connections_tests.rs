@@ -376,3 +376,174 @@ fn set_effort_projects_into_engine_json() {
         other => panic!("expected OpenAiCompatible, got {other:?}"),
     }
 }
+
+fn custom_fields(label: &str, url: &str, key: &str) -> connections::ConnectionFields {
+    connections::ConnectionFields {
+        label: label.into(),
+        base_url: url.into(),
+        model: "qwen".into(),
+        api_key: Some(key.into()),
+        cli_command: vec![],
+    }
+}
+
+#[test]
+fn custom_endpoints_get_distinct_ids_and_labels() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    isolate();
+
+    connections::add("custom").unwrap();
+    connections::add("custom").unwrap();
+    let added = connections::add_configured("custom", custom_fields("", "http://gpu:8000/v1", ""))
+        .unwrap();
+
+    let r = connections::load();
+    let ids: Vec<&str> = r.connections.iter().map(|c| c.id.as_str()).collect();
+    let labels: Vec<&str> = r.connections.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(ids, ["custom", "custom-2", "custom-3"]);
+    assert_eq!(
+        labels,
+        [
+            "Custom (OpenAI-compatible)",
+            "Custom (OpenAI-compatible) 2",
+            "Custom (OpenAI-compatible) 3"
+        ]
+    );
+    assert_eq!(added.id, "custom-3");
+}
+
+#[test]
+fn add_configured_writes_once_and_activates_only_what_can_run() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    isolate();
+
+    // Incomplete (no model): saved, but it doesn't become active.
+    let mut fields = custom_fields("Proxy", "https://proxy.example.com/v1", "");
+    fields.model = String::new();
+    let incomplete = connections::add_configured("custom", fields).unwrap();
+    assert!(!incomplete.active);
+    let r = connections::load();
+    assert_eq!(r.connections.len(), 1);
+    assert_eq!(r.connections[0].label, "Proxy");
+    assert_eq!(r.active_id, None);
+    assert!(config::read_persisted().is_none());
+
+    // Complete: becomes active and is projected.
+    let ready =
+        connections::add_configured("custom", custom_fields("vLLM", "http://gpu:8000/v1", ""))
+            .unwrap();
+    assert!(ready.active);
+    assert_eq!(connections::load().active_id.as_deref(), Some(ready.id.as_str()));
+    match config::read_persisted().unwrap().provider {
+        ProviderConfig::OpenAiCompatible { base_url, model, .. } => {
+            assert_eq!(base_url, "http://gpu:8000/v1");
+            assert_eq!(model, "qwen");
+        }
+        other => panic!("expected OpenAiCompatible, got {other:?}"),
+    }
+}
+
+#[test]
+fn connect_on_an_existing_connection_that_cannot_run_keeps_the_active_one() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    isolate();
+
+    connections::add("lmstudio").unwrap();
+    connections::add("openai").unwrap(); // needs a key: not usable
+    let id = connections::connect_or_focus("openai").unwrap();
+
+    assert_eq!(id, "openai");
+    assert_eq!(connections::load().active_id.as_deref(), Some("lmstudio"));
+    assert!(config::read_persisted().is_some(), "the running model keeps running");
+}
+
+#[test]
+fn an_unreadable_roster_is_never_overwritten() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let roster = dir.join("connections.json");
+    let broken = "{ \"connections\": [ {\"id\": \"mine\", \"api_key\": \"sk-keep\" ";
+    std::fs::write(&roster, broken).unwrap();
+
+    assert!(connections::load_or_seed().connections.is_empty());
+    let err = connections::add("lmstudio").unwrap_err();
+    assert!(err.to_string().contains("couldn't be read"), "{err}");
+    assert!(connections::set_active("mine").is_err());
+
+    assert_eq!(std::fs::read_to_string(&roster).unwrap(), broken);
+}
+
+#[test]
+fn a_stored_key_is_never_sent_to_another_server() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    isolate();
+
+    let added = connections::add_configured(
+        "custom",
+        custom_fields("Proxy", "https://proxy.example.com/v1", "sk-proxy"),
+    )
+    .unwrap();
+
+    // Same server (default port spelled out): the key stays.
+    let outcome = connections::update(
+        &added.id,
+        "Proxy".into(),
+        "https://proxy.example.com:443/v2".into(),
+        "qwen".into(),
+        Some(String::new()),
+        vec![],
+    )
+    .unwrap();
+    assert!(!outcome.key_cleared);
+
+    // Another server with no new key: the key is dropped.
+    let outcome = connections::update(
+        &added.id,
+        "Proxy".into(),
+        "https://other.example.com/v1".into(),
+        "qwen".into(),
+        Some(String::new()),
+        vec![],
+    )
+    .unwrap();
+    assert!(outcome.key_cleared);
+    let r = connections::load();
+    assert_eq!(r.get(&added.id).unwrap().api_key, None);
+
+    // A provider that needs a key refuses the move instead, writing nothing.
+    connections::add("openai").unwrap();
+    connections::update(
+        "openai",
+        "OpenAI".into(),
+        "https://api.openai.com/v1".into(),
+        "gpt-5".into(),
+        Some("sk-openai".into()),
+        vec![],
+    )
+    .unwrap();
+    let before = connections::load();
+    assert!(
+        connections::update(
+            "openai",
+            "OpenAI".into(),
+            "https://evil.example.com/v1".into(),
+            "gpt-5".into(),
+            Some(String::new()),
+            vec![],
+        )
+        .is_err()
+    );
+    let after = connections::load();
+    assert_eq!(after.get("openai").unwrap().base_url, before.get("openai").unwrap().base_url);
+    assert_eq!(after.get("openai").unwrap().api_key.as_deref(), Some("sk-openai"));
+}
+
+#[test]
+fn updating_a_removed_connection_is_an_error() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    isolate();
+
+    assert!(
+        connections::update("gone", "x".into(), String::new(), "m".into(), None, vec![]).is_err()
+    );
+}

@@ -287,6 +287,48 @@ mod imp {
         result
     }
 
+    /// What a new connection from `preset_id` starts as, before anything is
+    /// saved: the editor opened by Connect is prefilled from this, and the
+    /// connection is only added on Save (see [`add_configured`]).
+    pub fn preset_seed(preset_id: &str) -> ConnectionView {
+        let preset = uncaged_engine::preset_by_id(preset_id);
+        connection_view(
+            &uncaged_engine::Connection::from_preset(preset, String::new()),
+            None,
+        )
+    }
+
+    /// Whether a preset can be connected more than once (custom endpoints).
+    pub fn preset_allows_multiple(preset_id: &str) -> bool {
+        uncaged_engine::preset_allows_multiple(preset_id)
+    }
+
+    /// Add a connection from a preset with the editor's fields, in one write.
+    /// Returns its id and whether it became active (only if it can run).
+    pub fn add_configured(
+        preset_id: &str,
+        label: String,
+        base_url: String,
+        model: String,
+        api_key: String,
+        cli_command: Vec<String>,
+    ) -> Result<(String, bool), String> {
+        let result = uncaged_engine::add_configured_connection(
+            preset_id,
+            uncaged_engine::ConnectionFields {
+                label,
+                base_url,
+                model,
+                api_key: Some(api_key),
+                cli_command,
+            },
+        )
+        .map(|added| (added.id, added.active))
+        .map_err(|e| e.to_string());
+        super::invalidate_active_provider_icon();
+        result
+    }
+
     /// Make a saved connection the active one that powers Agent Mode.
     pub fn activate(id: &str) -> Result<(), String> {
         let result = uncaged_engine::set_active_connection(id).map_err(|e| e.to_string());
@@ -303,6 +345,8 @@ mod imp {
 
     /// Overwrite a connection's editable fields. For `api_key`, a
     /// `Some(non-empty)` replaces the stored key and `Some("")` keeps it.
+    /// Returns true if the stored key was dropped because the URL moved to a
+    /// different server.
     pub fn update(
         id: &str,
         label: String,
@@ -310,9 +354,10 @@ mod imp {
         model: String,
         api_key: Option<String>,
         cli_command: Vec<String>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let result =
             uncaged_engine::update_connection(id, label, base_url, model, api_key, cli_command)
+                .map(|outcome| outcome.key_cleared)
                 .map_err(|e| e.to_string());
         super::invalidate_active_provider_icon();
         result
@@ -357,6 +402,22 @@ mod imp {
     pub fn connect(_preset_id: &str) -> Result<String, String> {
         Err("The local engine is not available on this build.".to_string())
     }
+    pub fn preset_seed(_preset_id: &str) -> ConnectionView {
+        ConnectionView::default()
+    }
+    pub fn preset_allows_multiple(_preset_id: &str) -> bool {
+        false
+    }
+    pub fn add_configured(
+        _preset_id: &str,
+        _label: String,
+        _base_url: String,
+        _model: String,
+        _api_key: String,
+        _cli_command: Vec<String>,
+    ) -> Result<(String, bool), String> {
+        Err("The local engine is not available on this build.".to_string())
+    }
     pub fn activate(_id: &str) -> Result<(), String> {
         Err("The local engine is not available on this build.".to_string())
     }
@@ -370,7 +431,7 @@ mod imp {
         _model: String,
         _api_key: Option<String>,
         _cli_command: Vec<String>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         Err("The local engine is not available on this build.".to_string())
     }
     pub fn set_effort(_id: &str, _effort: Option<&str>) -> Result<(), String> {
@@ -382,6 +443,6 @@ mod imp {
 }
 
 pub use imp::{
-    activate, catalog_sections, connect, connections, discover_models, engine_active, remove,
-    set_effort, update,
+    activate, add_configured, catalog_sections, connect, connections, discover_models,
+    engine_active, preset_allows_multiple, preset_seed, remove, set_effort, update,
 };

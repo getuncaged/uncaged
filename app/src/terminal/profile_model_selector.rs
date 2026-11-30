@@ -2081,7 +2081,7 @@ impl TypedActionView for ProfileModelSelector {
                         Some(String::new()),
                         c.cli_command.clone(),
                     )
-                    .and_then(|()| crate::uncaged::activate(&c.id))
+                    .and_then(|_| crate::uncaged::activate(&c.id))
                 } else {
                     Err("connection no longer exists".to_string())
                 };

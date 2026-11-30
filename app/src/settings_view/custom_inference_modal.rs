@@ -360,7 +360,7 @@ impl CustomEndpointModal {
     pub fn set_kind(&mut self, kind: EndpointKind, ctx: &mut ViewContext<Self>) {
         self.kind = kind;
         let placeholder = match kind {
-            EndpointKind::Api => "Please include 'https://'",
+            EndpointKind::Api => "https://… (or http://localhost:…)",
             EndpointKind::Cli => "e.g. claude-code-acp --model opus",
         };
         self.endpoint_url_editor.update(ctx, |editor, ctx| {
@@ -494,7 +494,6 @@ impl CustomEndpointModal {
     fn is_valid(&self, app: &AppContext) -> bool {
         let name = self.endpoint_name_editor.as_ref(app).buffer_text(app);
         let url = self.endpoint_url_editor.as_ref(app).buffer_text(app);
-        let api_key = self.api_key_editor.as_ref(app).buffer_text(app);
         let has_models = self.model_rows.iter().any(|row| {
             !row.name_editor
                 .as_ref(app)
@@ -503,7 +502,7 @@ impl CustomEndpointModal {
                 .is_empty()
         });
         match self.kind {
-            EndpointKind::Api => is_endpoint_form_valid(&name, &url, &api_key, has_models),
+            EndpointKind::Api => is_endpoint_form_valid(&name, &url, has_models),
             // A CLI just needs a name + a command; the model is optional and it
             // has no key or URL to validate.
             EndpointKind::Cli => !name.trim().is_empty() && !url.trim().is_empty(),
@@ -966,40 +965,52 @@ impl View for CustomEndpointModal {
     }
 }
 
+/// The URL rules for an Uncaged connection. The local engine calls it from the
+/// user's own machine, so local and LAN servers (Ollama, LM Studio, vLLM, …)
+/// are the main use. `https://` works for any host. Plain `http://` is allowed
+/// only for a host on this machine or the local network, so an API key and
+/// prompts are never sent across the internet in cleartext.
 fn validate_url(url: &str) -> Result<(), &'static str> {
     if url.trim().is_empty() {
         return Ok(());
     }
-    let parsed = Url::parse(url).map_err(|_| "Invalid URL")?;
-    if parsed.scheme() != "https" {
-        return Err("URL must use HTTPS");
-    }
+    let parsed = Url::parse(url.trim()).map_err(|_| "Invalid URL")?;
     let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
         return Err("URL must include a host");
     };
-    if is_restricted_host(host) {
-        return Err("URL must not use a local or private host");
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if is_local_network_host(host) => Ok(()),
+        "http" => Err("Use https:// for a server outside your local network"),
+        _ => Err("URL must start with https:// or http://"),
     }
-    Ok(())
 }
 
-fn is_endpoint_form_valid(name: &str, url: &str, api_key: &str, has_models: bool) -> bool {
-    !name.trim().is_empty()
-        && !url.trim().is_empty()
-        && !api_key.trim().is_empty()
-        && has_models
-        && validate_url(url).is_ok()
+/// Whether the editor's fields are complete enough to save. The key is
+/// optional: a blank key keeps the stored one, and local servers need none.
+/// Whether a provider needs one is checked when the connection is used (it
+/// shows "Needs key" until then).
+fn is_endpoint_form_valid(name: &str, url: &str, has_models: bool) -> bool {
+    !name.trim().is_empty() && !url.trim().is_empty() && has_models && validate_url(url).is_ok()
 }
 
-fn is_restricted_host(host: &str) -> bool {
+/// A host on this machine or the local network: `localhost`, a loopback,
+/// private or link-local address, or a LAN name (`gpu-box`, `gpu-box.local`,
+/// `nas.lan`, `box.home.arpa`, `svc.internal`).
+fn is_local_network_host(host: &str) -> bool {
     let host = host
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return is_restricted_ip(ip);
     }
-    host.parse::<IpAddr>().is_ok_and(is_restricted_ip)
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost"
+        || !host.contains('.')
+        || [".localhost", ".local", ".lan", ".home.arpa", ".internal"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
 }
 
 fn is_restricted_ip(ip: IpAddr) -> bool {
