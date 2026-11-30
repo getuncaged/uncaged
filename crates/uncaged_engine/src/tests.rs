@@ -1287,3 +1287,44 @@ async fn the_agent_can_wait_for_a_slow_command_to_finish() {
     assert!(contents[0].contains("still running"), "{contents:#?}");
     assert!(contents[1].contains("45G"), "{contents:#?}");
 }
+
+// ---- read_files results (#63) ----
+
+#[test]
+fn read_files_results_show_the_files_contents() {
+    use api::any_file_content::Content;
+    use api::read_files_result::{AnyFilesSuccess, Result as R};
+    let result = api::request::input::ToolCallResult {
+        tool_call_id: "tc-1".into(),
+        result: Some(api::request::input::tool_call_result::Result::ReadFiles(
+            api::ReadFilesResult {
+                result: Some(R::AnyFilesSuccess(AnyFilesSuccess {
+                    files: vec![
+                        api::AnyFileContent {
+                            content: Some(Content::TextContent(api::FileContent {
+                                file_path: "build.sh".into(),
+                                content: "#!/bin/sh\ncargo build\n".into(),
+                                line_range: None,
+                            })),
+                        },
+                        api::AnyFileContent {
+                            content: Some(Content::BinaryContent(api::BinaryFileContent {
+                                file_path: "logo.png".into(),
+                                data: vec![0x89, b'P', b'N', b'G'],
+                            })),
+                        },
+                    ],
+                })),
+            },
+        )),
+        ..Default::default()
+    };
+
+    let decoded = crate::tools::decode_input_result(&result);
+
+    assert!(decoded.content.contains("===== build.sh ====="), "{}", decoded.content);
+    assert!(decoded.content.contains("cargo build"), "{}", decoded.content);
+    assert!(decoded.content.contains("logo.png"), "{}", decoded.content);
+    assert!(decoded.content.contains("binary file, 4 bytes"), "{}", decoded.content);
+    assert!(!decoded.is_error);
+}

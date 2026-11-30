@@ -523,15 +523,43 @@ fn format_read_files(r: &api::ReadFilesResult) -> (String, bool) {
             let body = s
                 .files
                 .iter()
-                .map(|f| format!("===== {} =====\n{}", f.file_path, f.content))
+                .map(format_file_content)
                 .collect::<Vec<_>>()
                 .join("\n\n");
             (body, false)
         }
-        Some(R::AnyFilesSuccess(s)) => (format!("(read {} file(s))", s.files.len()), false),
+        // The client sends every successful read in this form (#63), so the
+        // model has to see the text here, not just a file count.
+        Some(R::AnyFilesSuccess(s)) => {
+            use api::any_file_content::Content;
+            let body = s
+                .files
+                .iter()
+                .map(|file| match &file.content {
+                    Some(Content::TextContent(f)) => format_file_content(f),
+                    Some(Content::BinaryContent(b)) => format!(
+                        "===== {} =====\n(binary file, {} bytes; not shown)",
+                        b.file_path,
+                        b.data.len()
+                    ),
+                    None => "(empty file entry)".to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            (body, false)
+        }
         Some(R::Error(e)) => (format!("Error reading files: {}", e.message), true),
         None => ("(no result)".to_string(), false),
     }
+}
+
+/// One file's text under a header naming it (and the lines, for a partial read).
+fn format_file_content(f: &api::FileContent) -> String {
+    let lines = match &f.line_range {
+        Some(range) => format!(" (lines {}-{})", range.start, range.end),
+        None => String::new(),
+    };
+    format!("===== {}{lines} =====\n{}", f.file_path, f.content)
 }
 
 fn format_search(r: &api::SearchCodebaseResult) -> (String, bool) {
