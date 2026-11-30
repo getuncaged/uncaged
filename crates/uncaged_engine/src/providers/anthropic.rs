@@ -8,7 +8,7 @@ use futures::stream::BoxStream;
 use serde_json::{Value, json};
 
 use super::sse::SseDecoder;
-use super::{Provider, ProviderEvent};
+use super::{Provider, ProviderEvent, effort_fallback};
 use crate::config::Effort;
 use crate::model::{Conversation, NeutralMsg};
 
@@ -35,6 +35,18 @@ impl Provider for AnthropicProvider {
 }
 
 impl AnthropicProvider {
+    async fn send(&self, body: &Value) -> anyhow::Result<reqwest::Response> {
+        let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
+        Ok(reqwest::Client::new()
+            .post(url)
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .json(body)
+            .send()
+            .await?)
+    }
+
     async fn run(
         &self,
         conversation: Conversation,
@@ -48,24 +60,32 @@ impl AnthropicProvider {
             "tools": build_tools(&conversation),
             "stream": true,
         });
-        if let Some(effort) = self.effort {
+        let effort = self
+            .effort
+            .filter(|_| !effort_fallback::known_unsupported(&self.base_url, &self.model));
+        if let Some(effort) = effort {
             body["output_config"] = json!({ "effort": effort.anthropic_value() });
         }
 
-        let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
-        let response = reqwest::Client::new()
-            .post(url)
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .header("content-type", "application/json")
-            .json(&body)
-            .send()
-            .await?;
-
+        let mut response = self.send(&body).await?;
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
-            anyhow::bail!("Anthropic API error {status}: {text}");
+            if effort.is_some() && effort_fallback::rejects_effort(status, &text) {
+                // The model doesn't take an effort setting: send it without.
+                effort_fallback::remember_unsupported(&self.base_url, &self.model);
+                if let Some(object) = body.as_object_mut() {
+                    object.remove("output_config");
+                }
+                response = self.send(&body).await?;
+                if !response.status().is_success() {
+                    let status = response.status();
+                    let text = response.text().await.unwrap_or_default();
+                    anyhow::bail!("Anthropic API error {status}: {text}");
+                }
+            } else {
+                anyhow::bail!("Anthropic API error {status}: {text}");
+            }
         }
 
         let mut decoder = SseDecoder::new();

@@ -6,6 +6,7 @@
 
 mod acp;
 mod anthropic;
+mod effort_fallback;
 mod openai;
 mod sse;
 

@@ -13,7 +13,7 @@ use futures::stream::BoxStream;
 use serde_json::{Value, json};
 
 use super::sse::SseDecoder;
-use super::{Provider, ProviderEvent};
+use super::{Provider, ProviderEvent, effort_fallback};
 use crate::config::Effort;
 use crate::model::{Conversation, NeutralMsg};
 
@@ -40,6 +40,20 @@ impl Provider for OpenAiProvider {
 }
 
 impl OpenAiProvider {
+    async fn send(&self, body: &Value) -> anyhow::Result<reqwest::Response> {
+        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let mut builder = reqwest::Client::new()
+            .post(url)
+            .header("content-type", "application/json")
+            .json(body);
+        if let Some(key) = &self.api_key
+            && !key.is_empty()
+        {
+            builder = builder.bearer_auth(key);
+        }
+        Ok(builder.send().await?)
+    }
+
     async fn run(
         &self,
         conversation: Conversation,
@@ -51,7 +65,10 @@ impl OpenAiProvider {
             "stream": true,
             "max_tokens": self.max_tokens,
         });
-        if let Some(effort) = self.effort {
+        let effort = self
+            .effort
+            .filter(|_| !effort_fallback::known_unsupported(&self.base_url, &self.model));
+        if let Some(effort) = effort {
             body["reasoning_effort"] = json!(effort.openai_value());
         }
         let tools = build_tools(&conversation);
@@ -60,22 +77,25 @@ impl OpenAiProvider {
             body["tool_choice"] = json!("auto");
         }
 
-        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let mut builder = reqwest::Client::new()
-            .post(url)
-            .header("content-type", "application/json")
-            .json(&body);
-        if let Some(key) = &self.api_key
-            && !key.is_empty()
-        {
-            builder = builder.bearer_auth(key);
-        }
-
-        let response = builder.send().await?;
+        let mut response = self.send(&body).await?;
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
-            anyhow::bail!("OpenAI-compatible API error {status}: {text}");
+            if effort.is_some() && effort_fallback::rejects_effort(status, &text) {
+                // The model doesn't take an effort setting: send it without.
+                effort_fallback::remember_unsupported(&self.base_url, &self.model);
+                if let Some(object) = body.as_object_mut() {
+                    object.remove("reasoning_effort");
+                }
+                response = self.send(&body).await?;
+                if !response.status().is_success() {
+                    let status = response.status();
+                    let text = response.text().await.unwrap_or_default();
+                    anyhow::bail!("OpenAI-compatible API error {status}: {text}");
+                }
+            } else {
+                anyhow::bail!("OpenAI-compatible API error {status}: {text}");
+            }
         }
 
         let mut decoder = SseDecoder::new();
