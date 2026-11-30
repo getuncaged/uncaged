@@ -165,7 +165,11 @@ impl ToolRegistry {
                 let delay = match input.get("wait_seconds") {
                     None | Some(Value::Null) => Delay::OnCompletion(()),
                     Some(seconds) => {
-                        let seconds = seconds.as_f64().filter(|s| s.is_finite())?;
+                        // Models sometimes send the number as a string ("30").
+                        let seconds = seconds
+                            .as_f64()
+                            .or_else(|| seconds.as_str().and_then(|s| s.trim().parse().ok()))
+                            .filter(|s: &f64| s.is_finite())?;
                         Delay::Duration(prost_types::Duration {
                             seconds: seconds.round().clamp(0.0, MAX_WAIT_SECONDS) as i64,
                             nanos: 0,
@@ -335,15 +339,15 @@ pub fn decode_tool_call(call: &api::message::ToolCall) -> ToolUse {
 pub fn decode_history_result(result: &api::message::ToolCallResult) -> ToolResult {
     use api::message::tool_call_result::Result as R;
     let (content, is_error) = match &result.result {
-        Some(R::RunShellCommand(r)) => format_shell_result(r),
+        Some(R::RunShellCommand(r)) => format_shell_result(r, Replay::History),
         Some(R::ReadFiles(r)) => format_read_files(r),
         Some(R::SearchCodebase(r)) => format_search(r),
         Some(R::ApplyFileDiffs(r)) => format_apply_diffs(r),
         Some(R::Grep(r)) => format_grep(r),
         Some(R::FileGlobV2(r)) => format_file_glob(r),
         Some(R::CallMcpTool(r)) => format_mcp(r),
-        Some(R::ReadShellCommandOutput(r)) => format_read_shell_output(r),
-        Some(R::WriteToLongRunningShellCommand(r)) => format_write_to_shell(r),
+        Some(R::ReadShellCommandOutput(r)) => format_read_shell_output(r, Replay::History),
+        Some(R::WriteToLongRunningShellCommand(r)) => format_write_to_shell(r, Replay::History),
         Some(other) => (format!("{other:?}"), false),
         None => ("(no result)".to_string(), false),
     };
@@ -360,15 +364,15 @@ pub fn decode_history_result(result: &api::message::ToolCallResult) -> ToolResul
 pub fn decode_input_result(result: &api::request::input::ToolCallResult) -> ToolResult {
     use api::request::input::tool_call_result::Result as R;
     let (content, is_error) = match &result.result {
-        Some(R::RunShellCommand(r)) => format_shell_result(r),
+        Some(R::RunShellCommand(r)) => format_shell_result(r, Replay::Live),
         Some(R::ReadFiles(r)) => format_read_files(r),
         Some(R::SearchCodebase(r)) => format_search(r),
         Some(R::ApplyFileDiffs(r)) => format_apply_diffs(r),
         Some(R::Grep(r)) => format_grep(r),
         Some(R::FileGlobV2(r)) => format_file_glob(r),
         Some(R::CallMcpTool(r)) => format_mcp(r),
-        Some(R::ReadShellCommandOutput(r)) => format_read_shell_output(r),
-        Some(R::WriteToLongRunningShellCommand(r)) => format_write_to_shell(r),
+        Some(R::ReadShellCommandOutput(r)) => format_read_shell_output(r, Replay::Live),
+        Some(R::WriteToLongRunningShellCommand(r)) => format_write_to_shell(r, Replay::Live),
         Some(other) => (format!("{other:?}"), false),
         None => ("(no result)".to_string(), false),
     };
@@ -381,7 +385,19 @@ pub fn decode_input_result(result: &api::request::input::ToolCallResult) -> Tool
 
 // ---- result formatters (Warp result proto -> human/model-readable text) ----
 
-fn format_shell_result(r: &api::RunShellCommandResult) -> (String, bool) {
+/// Whether a result is being shown to the model for the first time (this
+/// request's input) or replayed from the conversation's history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Replay {
+    Live,
+    History,
+}
+
+/// How many trailing lines of a still-running command's output are replayed
+/// from history. The live result shows all of it.
+const HISTORY_SNAPSHOT_LINES: usize = 40;
+
+fn format_shell_result(r: &api::RunShellCommandResult, replay: Replay) -> (String, bool) {
     use api::run_shell_command_result::Result as R;
     match &r.result {
         Some(R::CommandFinished(f)) => format_finished(&r.command, f),
@@ -389,26 +405,29 @@ fn format_shell_result(r: &api::RunShellCommandResult) -> (String, bool) {
             format!("$ {}\n(permission denied by user)", r.command),
             true,
         ),
-        Some(R::LongRunningCommandSnapshot(s)) => format_snapshot(&r.command, s),
+        Some(R::LongRunningCommandSnapshot(s)) => format_snapshot(&r.command, s, replay),
         None => (format!("$ {}\n(no output)", r.command), false),
     }
 }
 
-fn format_read_shell_output(r: &api::ReadShellCommandOutputResult) -> (String, bool) {
+fn format_read_shell_output(r: &api::ReadShellCommandOutputResult, replay: Replay) -> (String, bool) {
     use api::read_shell_command_output_result::Result as R;
     match &r.result {
         Some(R::CommandFinished(f)) => format_finished(&r.command, f),
-        Some(R::LongRunningCommandSnapshot(s)) => format_snapshot(&r.command, s),
+        Some(R::LongRunningCommandSnapshot(s)) => format_snapshot(&r.command, s, replay),
         Some(R::Error(e)) => format_shell_error(e),
         None => ("(no result)".to_string(), false),
     }
 }
 
-fn format_write_to_shell(r: &api::WriteToLongRunningShellCommandResult) -> (String, bool) {
+fn format_write_to_shell(
+    r: &api::WriteToLongRunningShellCommandResult,
+    replay: Replay,
+) -> (String, bool) {
     use api::write_to_long_running_shell_command_result::Result as R;
     match &r.result {
         Some(R::CommandFinished(f)) => format_finished("", f),
-        Some(R::LongRunningCommandSnapshot(s)) => format_snapshot("", s),
+        Some(R::LongRunningCommandSnapshot(s)) => format_snapshot("", s, replay),
         Some(R::Error(e)) => format_shell_error(e),
         None => ("(no result)".to_string(), false),
     }
@@ -437,8 +456,26 @@ fn format_finished(command: &str, f: &api::ShellCommandFinished) -> (String, boo
 
 /// A command the client stopped waiting for while it was still running. The
 /// terminal can't run another command until it finishes, so tell the model how
-/// to follow up on it.
-fn format_snapshot(command: &str, s: &api::LongRunningShellCommandSnapshot) -> (String, bool) {
+/// to follow up on it. Replayed from history, it is only a short record: the
+/// command has usually finished since, and the full output and the hint would
+/// otherwise repeat on every later request.
+fn format_snapshot(
+    command: &str,
+    s: &api::LongRunningShellCommandSnapshot,
+    replay: Replay,
+) -> (String, bool) {
+    if replay == Replay::History {
+        let lines: Vec<&str> = s.output.lines().collect();
+        let tail = lines[lines.len().saturating_sub(HISTORY_SNAPSHOT_LINES)..].join("\n");
+        return (
+            format!(
+                "{}(was still running at this point, command_id: {})\n{tail}",
+                command_line(command),
+                s.command_id,
+            ),
+            false,
+        );
+    }
     let screen = if s.is_alt_screen_active {
         "It is showing a full-screen program. Its screen"
     } else {
