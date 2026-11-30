@@ -6,18 +6,20 @@
 //! plus tool calls), finish". When the client executes the tool calls it issues
 //! a fresh request, which is just another call into here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use futures::stream::BoxStream;
 
 use crate::config::UncagedConfig;
-use crate::model::Conversation;
-use crate::model::NeutralMsg;
+use crate::model::{Conversation, NeutralMsg};
 use crate::proto::api;
 use crate::providers::ProviderEvent;
-use crate::tools::ToolRegistry;
+use crate::tools::{
+    ANSWERED_WAIT_ID_PREFIX, BUILTIN_TRANSFER_TO_USER, CommandState, ToolRegistry, command_state,
+    decode_input_result, transfer_to_user, wait_for,
+};
 use crate::{providers, request_parse, system_prompt, wire};
 
 /// Output type matching the seam's expectation, minus the crate-specific error
@@ -37,31 +39,36 @@ pub(crate) fn run_turn_with(
     request: &api::Request,
     build_provider: impl FnOnce(&str, Option<&str>) -> Box<dyn providers::Provider>,
 ) -> EngineStream {
-    let registry = ToolRegistry::build(request);
-    let system = system_prompt::build(request, &registry.specs);
     let parsed = request_parse::parse(request);
+    let subagents = plan_subagents(&parsed);
+    let registry = ToolRegistry::build(request, subagents.target.is_some());
+    let system = system_prompt::build(request, &registry.specs);
 
     // Uncaged one-history: the user inputs of THIS turn, to echo into the task
     // so persisted tasks carry the full exchange (see wire::user_query_message).
-    let echo_queries: Vec<String> =
-        request
-            .input
-            .as_ref()
-            .and_then(|input| input.r#type.as_ref())
-            .map(|input_type| match input_type {
-                api::request::input::Type::UserInputs(user_inputs) => user_inputs
-                    .inputs
-                    .iter()
-                    .filter_map(|item| match &item.input {
-                        Some(api::request::input::user_inputs::user_input::Input::UserQuery(
-                            uq,
-                        )) if !uq.query.is_empty() => Some(uq.query.clone()),
+    let echo_queries: Vec<String> = request
+        .input
+        .as_ref()
+        .and_then(|input| input.r#type.as_ref())
+        .map(|input_type| match input_type {
+            api::request::input::Type::UserInputs(user_inputs) => user_inputs
+                .inputs
+                .iter()
+                .filter_map(|item| {
+                    use api::request::input::user_inputs::user_input::Input;
+                    match &item.input {
+                        Some(Input::UserQuery(uq)) => Some(uq),
+                        // A message about a command running in the terminal.
+                        Some(Input::CliAgentUserQuery(cli)) => cli.user_query.as_ref(),
                         _ => None,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            })
-            .unwrap_or_default();
+                    }
+                    .filter(|uq| !uq.query.is_empty())
+                    .map(|uq| uq.query.clone())
+                })
+                .collect(),
+            _ => Vec::new(),
+        })
+        .unwrap_or_default();
 
     let conversation = Conversation {
         system_prompt: system,
@@ -74,6 +81,7 @@ pub(crate) fn run_turn_with(
 
     let target_task_id = parsed.target_task_id.clone();
     let conversation_id = parsed.conversation_id.clone();
+    let call_tasks = parsed.call_tasks;
     let new_tool_results = parsed.new_tool_results;
 
     tokio::spawn(async move {
@@ -83,8 +91,12 @@ pub(crate) fn run_turn_with(
             conversation,
             conversation_id,
             target_task_id,
-            new_tool_results,
-            echo_queries,
+            TurnTasks {
+                new_tool_results,
+                call_tasks,
+                echo_queries,
+                subagents,
+            },
             tx,
         )
         .await;
@@ -93,25 +105,208 @@ pub(crate) fn run_turn_with(
     rx.boxed()
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Which tasks a turn's messages go to.
+struct TurnTasks {
+    new_tool_results: Vec<api::request::input::ToolCallResult>,
+    /// The task each tool call is in, by tool-call id.
+    call_tasks: HashMap<String, String>,
+    /// This turn's user inputs, echoed into the task the reply goes to.
+    echo_queries: Vec<String>,
+    subagents: SubagentPlan,
+}
+
+/// What a turn does with CLI subagents. A command still running after the
+/// client stops waiting is handed to a subagent, the way Warp's own server
+/// does: the follow-up tool calls go in the subagent's subtask, and the client
+/// shows them on the command's block, with the approval prompt for typing into
+/// it.
+#[derive(Debug, Default, PartialEq)]
+struct SubagentPlan {
+    /// Subagents to end, each with how its command ended.
+    close: Vec<(request_parse::CliSubtask, String)>,
+    /// The subagent the reply goes to, if any.
+    target: Option<SubagentTarget>,
+    /// Whether the reply answers the user's message to that subagent (or the
+    /// user just handed the command back), so text alone keeps following it.
+    answers_user: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum SubagentTarget {
+    Existing(request_parse::CliSubtask),
+    /// A new subagent for a command, starting from `payload`.
+    New {
+        command_id: String,
+        payload: String,
+    },
+}
+
+fn plan_subagents(parsed: &request_parse::ParsedHistory) -> SubagentPlan {
+    use request_parse::UserQueryTarget;
+
+    // What this request's results say about the commands they're for.
+    let mut running: Vec<String> = Vec::new();
+    let mut ended: HashSet<String> = HashSet::new();
+    let mut latest: HashMap<String, String> = HashMap::new();
+    for result in &parsed.new_tool_results {
+        let (command_id, is_running) = match command_state(result) {
+            Some(CommandState::Running(id)) => (id, true),
+            Some(CommandState::Ended(Some(id))) => (id, false),
+            // The result doesn't say which command (it's gone): the call does
+            // (a read or write names one, maybe not the one being followed),
+            // or else the subagent it's in.
+            Some(CommandState::Ended(None)) => {
+                let call_id = &result.tool_call_id;
+                let subagent_command = || {
+                    let task_id = parsed.call_tasks.get(call_id)?;
+                    parsed
+                        .cli_subtasks
+                        .iter()
+                        .find(|subtask| subtask.task_id == *task_id)
+                        .map(|subtask| &subtask.command_id)
+                };
+                match parsed.call_commands.get(call_id).or_else(subagent_command) {
+                    Some(id) => (id.clone(), false),
+                    None => continue,
+                }
+            }
+            None => continue,
+        };
+        if command_id.is_empty() {
+            continue;
+        }
+        running.retain(|id| *id != command_id);
+        if is_running {
+            ended.remove(&command_id);
+            running.push(command_id.clone());
+        } else {
+            ended.insert(command_id.clone());
+        }
+        latest.insert(command_id, decode_input_result(result).content);
+    }
+    // Commands that exited while the user had them, with no call to answer.
+    for (command_id, how) in &parsed.finished_commands {
+        running.retain(|id| id != command_id);
+        ended.insert(command_id.clone());
+        latest.insert(command_id.clone(), how.clone());
+    }
+
+    // A message from the user to the agent takes the conversation back from
+    // any subagent; otherwise a subagent lasts until its command ends.
+    let to_agent = parsed.user_query == Some(UserQueryTarget::Agent);
+    let mut plan = SubagentPlan::default();
+    let mut kept = Vec::new();
+    for subtask in &parsed.cli_subtasks {
+        if ended.contains(&subtask.command_id) {
+            let how = latest
+                .get(&subtask.command_id)
+                .map(String::as_str)
+                .unwrap_or("The command finished.");
+            plan.close
+                .push((subtask.clone(), ended_subagent(subtask, how)));
+        } else if to_agent {
+            // Like a snapshot replayed from history, a short record: the
+            // command_id is enough to pick it up again.
+            let how = format!(
+                "Stopped following command {id} (it may still be running) when the user sent \
+                 a new message.",
+                id = subtask.command_id,
+            );
+            plan.close
+                .push((subtask.clone(), ended_subagent(subtask, &how)));
+        } else {
+            kept.push(subtask);
+        }
+    }
+    let existing = |command_id: &str| {
+        kept.iter()
+            .rev()
+            .find(|subtask| subtask.command_id == command_id)
+            .map(|subtask| SubagentTarget::Existing((*subtask).clone()))
+    };
+
+    plan.target = match &parsed.user_query {
+        Some(UserQueryTarget::Agent) => None,
+        // The user asked about a command the agent isn't following yet.
+        Some(UserQueryTarget::NewCliSubagent { command_id, brief }) => {
+            Some(existing(command_id).unwrap_or_else(|| SubagentTarget::New {
+                command_id: command_id.clone(),
+                payload: brief.clone(),
+            }))
+        }
+        // The user wrote to the subagent, or a command reported back.
+        Some(UserQueryTarget::CliSubagent) | None => match running.last() {
+            Some(command_id) => Some(existing(command_id).unwrap_or_else(|| SubagentTarget::New {
+                command_id: command_id.clone(),
+                payload: String::new(),
+            })),
+            // Nothing new about the command (the subagent used another tool):
+            // keep going where the last subagent left off.
+            None => kept
+                .last()
+                .map(|subtask| SubagentTarget::Existing((*subtask).clone())),
+        },
+    };
+    // The user's message came with this request, or the subagent hasn't
+    // answered it yet (it looked at the command first).
+    // The user gave the command back while it runs (the client resumes the
+    // conversation): a reply with nothing more to do keeps following it,
+    // rather than handing it straight back.
+    let handed_back = parsed.handed_back
+        || parsed.new_tool_results.iter().any(|result| {
+            use api::request::input::tool_call_result::Result as R;
+            use api::transfer_shell_command_control_to_user_result::Result as T;
+            matches!(&result.result, Some(R::TransferShellCommandControlToUser(transfer))
+            if matches!(transfer.result, Some(T::LongRunningCommandSnapshot(_))))
+        });
+    plan.answers_user = match &plan.target {
+        None => false,
+        Some(SubagentTarget::Existing(subtask)) if subtask.awaiting_answer || handed_back => true,
+        Some(SubagentTarget::Existing(_) | SubagentTarget::New { .. }) => matches!(
+            parsed.user_query,
+            Some(UserQueryTarget::CliSubagent | UserQueryTarget::NewCliSubagent { .. })
+        ),
+    };
+    plan
+}
+
+/// How a subagent ended, after what was said in it: the client stops sending
+/// its subtask, so this is all later requests have of it.
+fn ended_subagent(subtask: &request_parse::CliSubtask, how: &str) -> String {
+    if subtask.transcript.is_empty() {
+        how.to_string()
+    } else {
+        format!(
+            "While following command {id}:\n{transcript}\n\n{how}",
+            id = subtask.command_id,
+            transcript = subtask.transcript,
+        )
+    }
+}
+
 async fn drive(
     provider: Box<dyn providers::Provider>,
     registry: ToolRegistry,
     conversation: Conversation,
     conversation_id: String,
-    target_task_id: Option<String>,
-    new_tool_results: Vec<api::request::input::ToolCallResult>,
-    echo_queries: Vec<String>,
+    root_task_id: Option<String>,
+    turn: TurnTasks,
     tx: mpsc::UnboundedSender<Result<api::ResponseEvent, anyhow::Error>>,
 ) {
     let request_id = request_parse::new_id();
     let run_id = request_parse::new_id();
+    let TurnTasks {
+        new_tool_results,
+        call_tasks,
+        echo_queries,
+        subagents,
+    } = turn;
 
     // 1. Stream init.
     let _ = tx.unbounded_send(Ok(wire::init_event(&conversation_id, &request_id, &run_id)));
 
-    // 2. Resolve the task to attach messages to, creating one if needed.
-    let task_id = match target_task_id {
+    // 2. Resolve the root task, creating one if needed.
+    let root_task_id = match root_task_id {
         Some(id) => id,
         None => {
             let id = request_parse::new_id();
@@ -122,34 +317,88 @@ async fn drive(
 
     // 2b. Record the tool results this request brought in the task, right after
     //     their tool calls, so later requests replay each call with its result.
-    if !new_tool_results.is_empty() {
-        let actions = new_tool_results
-            .iter()
-            .map(|result| {
-                let message_id = request_parse::new_id();
-                wire::add_message(
-                    &task_id,
-                    wire::tool_call_result_message(&message_id, result, &request_id),
-                )
-            })
-            .collect();
-        let _ = tx.unbounded_send(Ok(wire::client_actions(actions)));
-    }
+    //     Sent in one batch with step 3, so a subagent whose command ended
+    //     can't be left open by a stream cut off in between.
+    let mut actions: Vec<_> = new_tool_results
+        .iter()
+        .map(|result| {
+            let message_id = request_parse::new_id();
+            let task_id = call_tasks
+                .get(&result.tool_call_id)
+                .unwrap_or(&root_task_id);
+            wire::add_message(
+                task_id,
+                wire::tool_call_result_message(&message_id, result, &request_id),
+            )
+        })
+        .collect();
 
-    // 2c. Echo this turn's user inputs into the task so the persisted proto
+    // 3. End subagents whose command is done (or that the user's message
+    //    takes over from). Then hand a still-running command to a subagent.
+    //    The reply goes to that subagent, or to the root, after the user's
+    //    message.
+    for (subtask, payload) in &subagents.close {
+        let message_id = request_parse::new_id();
+        actions.push(wire::add_message(
+            &root_task_id,
+            wire::subagent_result_message(&message_id, &subtask.call_id, payload, &request_id),
+        ));
+    }
+    // The reply's task, and if it's a subagent's, the subagent call and the
+    // command it follows.
+    let answers_user = subagents.answers_user;
+    let (task_id, subagent) = match subagents.target {
+        Some(SubagentTarget::Existing(subtask)) => (subtask.task_id.clone(), Some(subtask)),
+        Some(SubagentTarget::New {
+            command_id,
+            payload,
+        }) => {
+            let subtask_id = request_parse::new_id();
+            let message_id = request_parse::new_id();
+            let call_id = request_parse::new_id();
+            actions.push(wire::add_message(
+                &root_task_id,
+                wire::cli_subagent_call_message(
+                    &message_id,
+                    &call_id,
+                    &subtask_id,
+                    &command_id,
+                    &payload,
+                    &request_id,
+                ),
+            ));
+            actions.push(wire::create_subtask(&subtask_id, &root_task_id));
+            let subtask = request_parse::CliSubtask {
+                task_id: subtask_id.clone(),
+                command_id,
+                call_id,
+                transcript: String::new(),
+                awaiting_answer: false,
+            };
+            (subtask_id, Some(subtask))
+        }
+        None => (root_task_id.clone(), None),
+    };
+    // Echo this turn's user inputs into that task so the persisted proto
     // carries the full exchange (inputs never enter the task otherwise -- the
     // app's live exchange is in-memory only).
     for query in &echo_queries {
         let message_id = request_parse::new_id();
-        let _ = tx.unbounded_send(Ok(wire::client_actions(vec![wire::add_message(
+        actions.push(wire::add_message(
             &task_id,
             wire::user_query_message(&message_id, query, &request_id),
-        )])));
+        ));
+    }
+    if !actions.is_empty() {
+        let _ = tx.unbounded_send(Ok(wire::client_actions(actions)));
     }
 
-    // 3. Stream the assistant turn.
+    // 4. Stream the assistant turn.
     let assistant_message_id = request_parse::new_id();
     let mut started_text = false;
+    let mut reply_text = String::new();
+    let mut called_tool = false;
+    let mut skipped_call = false;
     // Tool-call ids must be unique across the conversation: results are paired
     // with their calls by id, and some backends number calls per response, so
     // they reuse ids ("run_shell_command:1") from turn to turn.
@@ -162,6 +411,7 @@ async fn drive(
                 if delta.is_empty() {
                     continue;
                 }
+                reply_text.push_str(&delta);
                 let action = if started_text {
                     wire::append_text(&task_id, &assistant_message_id, &delta)
                 } else {
@@ -175,12 +425,15 @@ async fn drive(
             }
             ProviderEvent::ToolCall { id, name, input } => match registry.encode(&name, &input) {
                 Some(tool) => {
-                    let id = if id.is_empty() || tool_call_ids.contains(&id) {
+                    // A subagent's calls leave the history once it ends, so an id
+                    // reused from one could collide; give them fresh ones.
+                    let id = if id.is_empty() || tool_call_ids.contains(&id) || subagent.is_some() {
                         request_parse::new_id()
                     } else {
                         id
                     };
                     tool_call_ids.insert(id.clone());
+                    called_tool = true;
                     let message_id = request_parse::new_id();
                     let message = wire::tool_call_message(&message_id, &id, tool, &request_id);
                     let _ = tx.unbounded_send(Ok(wire::client_actions(vec![wire::add_message(
@@ -212,6 +465,7 @@ async fn drive(
                         )
                     };
                     let _ = tx.unbounded_send(Ok(wire::client_actions(vec![action])));
+                    skipped_call = true;
                 }
             },
             ProviderEvent::Done => break,
@@ -222,7 +476,60 @@ async fn drive(
         }
     }
 
-    // 4. Finish.
+    // 5. A subagent that stops without a next step would leave the command
+    //    marked as followed, with nothing following it. If its call was
+    //    skipped (the note says why), or it just answered the user, it goes
+    //    back to waiting for the command. Otherwise, hand the command to the
+    //    user, with what the model said; failing that, end the subagent.
+    if let (Some(subtask), false) = (subagent, called_tool) {
+        let answered = !reply_text.trim().is_empty();
+        let reason = match reply_text.trim() {
+            "" => "The agent stopped following this command.",
+            text => text,
+        };
+        let message_id = request_parse::new_id();
+        let action = if skipped_call || (answers_user && answered) {
+            // The wait after an answer is marked, so the answer stands.
+            let tool_call_id = if skipped_call {
+                request_parse::new_id()
+            } else {
+                format!("{ANSWERED_WAIT_ID_PREFIX}{}", request_parse::new_id())
+            };
+            wire::add_message(
+                &task_id,
+                wire::tool_call_message(
+                    &message_id,
+                    &tool_call_id,
+                    wait_for(&subtask.command_id),
+                    &request_id,
+                ),
+            )
+        } else if registry.offers(BUILTIN_TRANSFER_TO_USER) {
+            let tool_call_id = request_parse::new_id();
+            wire::add_message(
+                &task_id,
+                wire::tool_call_message(
+                    &message_id,
+                    &tool_call_id,
+                    transfer_to_user(reason),
+                    &request_id,
+                ),
+            )
+        } else {
+            wire::add_message(
+                &root_task_id,
+                wire::subagent_result_message(
+                    &message_id,
+                    &subtask.call_id,
+                    &ended_subagent(&subtask, reason),
+                    &request_id,
+                ),
+            )
+        };
+        let _ = tx.unbounded_send(Ok(wire::client_actions(vec![action])));
+    }
+
+    // 6. Finish.
     let _ = tx.unbounded_send(Ok(wire::finished_done()));
 }
 

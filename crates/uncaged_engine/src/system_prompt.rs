@@ -55,8 +55,33 @@ pub fn build(request: &api::Request, tools: &[ToolSpec]) -> String {
         prompt.push_str(
             "\n\nThe terminal runs one command at a time. If a command's result says it is still \
              running, don't run another command: wait for it with `read_shell_command_output` \
-             until it finishes. If it is waiting for input (a prompt, a password) or needs \
-             stopping, tell the user what to type or to stop it; you can't type into it.",
+             until it finishes.",
+        );
+        // Offered only to a CLI subagent (see `ToolRegistry::pty_writes`).
+        if tools
+            .iter()
+            .any(|tool| tool.name == "write_to_long_running_shell_command")
+        {
+            prompt.push_str(
+                " If it is waiting for input (a prompt, a password) or needs stopping, answer or \
+                 stop it with `write_to_long_running_shell_command`.",
+            );
+        } else {
+            prompt.push_str(
+                " If it is waiting for input (a prompt, a password) or needs stopping, tell the \
+                 user what to type or to stop it; you can't type into it.",
+            );
+        }
+    }
+    // Only offered to a CLI subagent following a running command.
+    if tools
+        .iter()
+        .any(|tool| tool.name == "transfer_shell_command_control_to_user")
+    {
+        prompt.push_str(
+            "\n\nIf a running command needs something only the user can give, or you're done \
+             with it while it keeps running, hand it to them with \
+             `transfer_shell_command_control_to_user`.",
         );
     }
 

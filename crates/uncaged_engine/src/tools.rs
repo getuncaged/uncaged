@@ -29,8 +29,11 @@ const BUILTIN_GREP: &str = "grep";
 const BUILTIN_FILE_GLOB: &str = "file_glob";
 // Follow up on a command still running after the client stopped waiting for it
 // (it reports a `LongRunningShellCommandSnapshot` with a `command_id`).
-const BUILTIN_READ_SHELL_OUTPUT: &str = "read_shell_command_output";
+pub(crate) const BUILTIN_READ_SHELL_OUTPUT: &str = "read_shell_command_output";
 const BUILTIN_WRITE_TO_SHELL: &str = "write_to_long_running_shell_command";
+/// Hand a running command to the user (offered only while the agent follows
+/// one, as a CLI subagent).
+pub(crate) const BUILTIN_TRANSFER_TO_USER: &str = "transfer_shell_command_control_to_user";
 /// The longest wait the client honours for one read.
 const MAX_WAIT_SECONDS: f64 = 120.0;
 // Not a PTY/filesystem tool: calling this emits a `SuggestPrompt` the client
@@ -47,27 +50,37 @@ struct McpToolRef {
 pub struct ToolRegistry {
     pub specs: Vec<ToolSpec>,
     mcp: HashMap<String, McpToolRef>,
-    /// Whether the model may type into a running command. Off for now: the
-    /// client shows the Allow / Take over approval for such a write only in a
-    /// CLI subagent's view, which the engine doesn't open yet, so a write from
-    /// the main conversation waited forever for an approval nobody could give
-    /// (#66). The model asks the user to answer or stop the command instead.
-    /// #67 brings writes back inside a subagent.
+    /// Whether the model may type into a running command: only in a CLI
+    /// subagent. The client shows the Allow / Take over approval for such a
+    /// write only in a subagent's view, so a write from the main conversation
+    /// waits forever for an approval nobody can give (#66). There the model
+    /// asks the user to answer or stop the command instead.
     pub(crate) pty_writes: bool,
 }
 
 impl ToolRegistry {
     /// Build the registry from the request's advertised tool capabilities and
-    /// MCP context.
-    pub fn build(request: &api::Request) -> Self {
+    /// MCP context. A CLI subagent (`for_cli_subagent`) gets the tools the
+    /// client lists for one, which are the ones its view can show.
+    pub fn build(request: &api::Request, for_cli_subagent: bool) -> Self {
         let mut specs = Vec::new();
         let mut mcp = HashMap::new();
 
-        let supported: Vec<i32> = request
-            .settings
-            .as_ref()
-            .map(|s| s.supported_tools.clone())
+        let settings = request.settings.as_ref();
+        let agent_tools = settings
+            .map(|s| s.supported_tools.as_slice())
             .unwrap_or_default();
+        let cli_agent_tools = settings
+            .map(|s| s.supported_cli_agent_tools.as_slice())
+            .unwrap_or_default();
+        // Handing a command to the user is only for a subagent following one.
+        // Without a list for subagents, one gets the agent's tools.
+        let (supported, supports_transfer) = if for_cli_subagent && !cli_agent_tools.is_empty() {
+            let transfer = api::ToolType::TransferShellCommandControlToUser as i32;
+            (cli_agent_tools, cli_agent_tools.contains(&transfer))
+        } else {
+            (agent_tools, false)
+        };
 
         // Only expose a built-in if the client said it supports it. `ToolType`
         // values are proto enum i32s; compare against the known variants.
@@ -97,14 +110,18 @@ impl ToolRegistry {
         if supports(api::ToolType::ReadShellCommandOutput) {
             specs.push(spec_read_shell_output());
         }
-        let pty_writes = false;
+        let pty_writes = for_cli_subagent;
         if pty_writes && supports(api::ToolType::WriteToLongRunningShellCommand) {
             specs.push(spec_write_to_shell());
+        }
+        if supports_transfer {
+            specs.push(spec_transfer_to_user());
         }
 
         // MCP tools: forward name/description/schema verbatim, remember which
         // server each came from so we can populate `CallMCPTool.server_id`.
-        if let Some(ctx) = &request.mcp_context {
+        // (A CLI subagent can't call them.)
+        if let Some(ctx) = request.mcp_context.as_ref().filter(|_| !for_cli_subagent) {
             for server in &ctx.servers {
                 for tool in &server.tools {
                     let schema = tool
@@ -134,10 +151,19 @@ impl ToolRegistry {
         }
     }
 
+    /// Whether the model is offered the tool called `name`.
+    pub fn offers(&self, name: &str) -> bool {
+        self.specs.iter().any(|spec| spec.name == name)
+    }
+
     /// Encode a model `tool_use` into the Warp `ToolCall` oneof payload, so the
-    /// client can execute it natively. Returns `None` for an unknown tool.
+    /// client can execute it natively. Returns `None` for an unknown tool, or one
+    /// not offered this turn (a CLI subagent gets only some of them).
     pub fn encode(&self, name: &str, input: &Value) -> Option<api::message::tool_call::Tool> {
         use api::message::tool_call as tc;
+        if !self.offers(name) {
+            return None;
+        }
         match name {
             BUILTIN_RUN_SHELL => Some(tc::Tool::RunShellCommand(tc::RunShellCommand {
                 command: str_field(input, "command"),
@@ -220,6 +246,7 @@ impl ToolRegistry {
                     },
                 ))
             }
+            BUILTIN_TRANSFER_TO_USER => Some(transfer_to_user(&str_field(input, "reason"))),
             // `label` is optional in the schema; an empty string maps to the
             // proto's "no label" (the client falls back to showing `prompt`).
             BUILTIN_SUGGEST_PROMPT => Some(tc::Tool::SuggestPrompt(tc::SuggestPrompt {
@@ -336,6 +363,9 @@ pub fn decode_tool_call(call: &api::message::ToolCall) -> ToolUse {
                 }),
             )
         }
+        Some(Tool::TransferShellCommandControlToUser(t)) => {
+            (BUILTIN_TRANSFER_TO_USER, json!({ "reason": t.reason }))
+        }
         Some(Tool::CallMcpTool(m)) => (
             m.name.as_str(),
             m.args.as_ref().map(struct_to_json).unwrap_or(json!({})),
@@ -362,6 +392,9 @@ pub fn decode_history_result(result: &api::message::ToolCallResult) -> ToolResul
         Some(R::CallMcpTool(r)) => format_mcp(r),
         Some(R::ReadShellCommandOutput(r)) => format_read_shell_output(r, Replay::History),
         Some(R::WriteToLongRunningShellCommand(r)) => format_write_to_shell(r, Replay::History),
+        Some(R::TransferShellCommandControlToUser(r)) => {
+            format_transfer_to_user(r, Replay::History)
+        }
         Some(other) => (format!("{other:?}"), false),
         None => ("(no result)".to_string(), false),
     };
@@ -387,6 +420,7 @@ pub fn decode_input_result(result: &api::request::input::ToolCallResult) -> Tool
         Some(R::CallMcpTool(r)) => format_mcp(r),
         Some(R::ReadShellCommandOutput(r)) => format_read_shell_output(r, Replay::Live),
         Some(R::WriteToLongRunningShellCommand(r)) => format_write_to_shell(r, Replay::Live),
+        Some(R::TransferShellCommandControlToUser(r)) => format_transfer_to_user(r, Replay::Live),
         Some(other) => (format!("{other:?}"), false),
         None => ("(no result)".to_string(), false),
     };
@@ -397,12 +431,115 @@ pub fn decode_input_result(result: &api::request::input::ToolCallResult) -> Tool
     }
 }
 
+/// What a shell result says about the command it's about.
+#[derive(Debug, PartialEq)]
+pub enum CommandState {
+    /// Still running; the id the agent follows it by.
+    Running(String),
+    /// Finished, or no longer there. The id, when the result names it.
+    Ended(Option<String>),
+}
+
+/// The state of the command `result` reports on, if it's a result for one.
+/// A finished `run_shell_command` isn't one: it was never followed up.
+pub fn command_state(result: &api::request::input::ToolCallResult) -> Option<CommandState> {
+    use api::request::input::tool_call_result::Result as R;
+    match &result.result {
+        Some(R::RunShellCommand(r)) => {
+            use api::run_shell_command_result::Result as S;
+            match &r.result {
+                Some(S::LongRunningCommandSnapshot(s)) => {
+                    Some(CommandState::Running(s.command_id.clone()))
+                }
+                Some(S::CommandFinished(_)) | Some(S::PermissionDenied(_)) | None => None,
+            }
+        }
+        Some(R::ReadShellCommandOutput(r)) => {
+            use api::read_shell_command_output_result::Result as S;
+            match &r.result {
+                Some(S::LongRunningCommandSnapshot(s)) => {
+                    Some(CommandState::Running(s.command_id.clone()))
+                }
+                Some(S::CommandFinished(f)) => Some(ended(&f.command_id)),
+                Some(S::Error(_)) => Some(CommandState::Ended(None)),
+                None => None,
+            }
+        }
+        Some(R::WriteToLongRunningShellCommand(r)) => {
+            use api::write_to_long_running_shell_command_result::Result as S;
+            match &r.result {
+                Some(S::LongRunningCommandSnapshot(s)) => {
+                    Some(CommandState::Running(s.command_id.clone()))
+                }
+                Some(S::CommandFinished(f)) => Some(ended(&f.command_id)),
+                Some(S::Error(_)) => Some(CommandState::Ended(None)),
+                None => None,
+            }
+        }
+        Some(R::TransferShellCommandControlToUser(r)) => {
+            use api::transfer_shell_command_control_to_user_result::Result as S;
+            match &r.result {
+                Some(S::LongRunningCommandSnapshot(s)) => {
+                    Some(CommandState::Running(s.command_id.clone()))
+                }
+                Some(S::CommandFinished(f)) => Some(ended(&f.command_id)),
+                Some(S::Error(_)) => Some(CommandState::Ended(None)),
+                None => None,
+            }
+        }
+        Some(_) | None => None,
+    }
+}
+
+fn ended(command_id: &str) -> CommandState {
+    CommandState::Ended((!command_id.is_empty()).then(|| command_id.to_string()))
+}
+
+/// The command the user asked about while it runs: its `command_id`, and what
+/// the model is told about it (the full snapshot when `replay` is `Live`, the
+/// short record kept in the subagent call otherwise).
+pub fn running_command_brief(
+    running: &api::RunningShellCommand,
+    replay: Replay,
+) -> Option<(String, String)> {
+    let snapshot = running.snapshot.as_ref()?;
+    if snapshot.command_id.is_empty() {
+        return None;
+    }
+    let (text, _) = format_snapshot(&running.command, snapshot, replay);
+    Some((
+        snapshot.command_id.clone(),
+        format!("The user is asking about this command, running in their terminal:\n{text}"),
+    ))
+}
+
+/// A finished CLI subagent, as the model sees it: one wait on the command,
+/// answered with the subagent's summary of how it ended.
+pub fn cli_subagent_as_tool_call(
+    tool_call_id: &str,
+    command_id: &str,
+    payload: &str,
+) -> (ToolUse, ToolResult) {
+    (
+        ToolUse {
+            id: tool_call_id.to_string(),
+            name: BUILTIN_READ_SHELL_OUTPUT.to_string(),
+            input: json!({ "command_id": command_id }),
+        },
+        ToolResult {
+            id: tool_call_id.to_string(),
+            content: payload.to_string(),
+            is_error: false,
+        },
+    )
+}
+
 // ---- result formatters (Warp result proto -> human/model-readable text) ----
 
 /// Whether a result is being shown to the model for the first time (this
 /// request's input) or replayed from the conversation's history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Replay {
+pub enum Replay {
     Live,
     History,
 }
@@ -448,6 +585,67 @@ fn format_write_to_shell(
         Some(R::Error(e)) => format_shell_error(e),
         None => ("(no result)".to_string(), false),
     }
+}
+
+fn format_transfer_to_user(
+    r: &api::TransferShellCommandControlToUserResult,
+    replay: Replay,
+) -> (String, bool) {
+    use api::transfer_shell_command_control_to_user_result::Result as R;
+    match &r.result {
+        Some(R::CommandFinished(f)) => {
+            let (text, is_error) = format_finished("", f);
+            (
+                format!("The command finished while the user had it.\n{text}"),
+                is_error,
+            )
+        }
+        Some(R::LongRunningCommandSnapshot(s)) => {
+            let (text, is_error) = format_snapshot("", s, replay);
+            (
+                format!("The user handed the command back to you.\n{text}"),
+                is_error,
+            )
+        }
+        Some(R::Error(e)) => format_shell_error(e),
+        None => ("(no result)".to_string(), false),
+    }
+}
+
+/// The tool call that hands the running command to the user, with `reason`
+/// shown to them.
+pub fn transfer_to_user(reason: &str) -> api::message::tool_call::Tool {
+    api::message::tool_call::Tool::TransferShellCommandControlToUser(
+        api::message::tool_call::TransferShellCommandControlToUser {
+            reason: reason.to_string(),
+        },
+    )
+}
+
+/// The tool-call id prefix of the wait the engine adds after a CLI subagent
+/// answers the user, so the answer isn't taken back by a tool call after it.
+pub const ANSWERED_WAIT_ID_PREFIX: &str = "uncaged-answered-";
+
+/// The command a `read_shell_command_output` or
+/// `write_to_long_running_shell_command` call follows up on.
+pub fn followed_command_id(call: &api::message::ToolCall) -> Option<&str> {
+    use api::message::tool_call::Tool;
+    match &call.tool {
+        Some(Tool::ReadShellCommandOutput(r)) => Some(&r.command_id),
+        Some(Tool::WriteToLongRunningShellCommand(w)) => Some(&w.command_id),
+        Some(_) | None => None,
+    }
+}
+
+/// The tool call that waits for command `command_id` to finish.
+pub fn wait_for(command_id: &str) -> api::message::tool_call::Tool {
+    use api::message::tool_call::read_shell_command_output::Delay;
+    api::message::tool_call::Tool::ReadShellCommandOutput(
+        api::message::tool_call::ReadShellCommandOutput {
+            command_id: command_id.to_string(),
+            delay: Some(Delay::OnCompletion(())),
+        },
+    )
 }
 
 /// `$ command`, when the result names it.
@@ -510,8 +708,7 @@ fn format_snapshot(
              {screen}{cursor}:\n{output}\n\n\
              The terminal can't run another command until this one finishes. Use \
              `{BUILTIN_READ_SHELL_OUTPUT}` with command_id \"{id}\" to wait for it or check on \
-             it. If it is waiting for input or should be stopped, tell the user what to type or \
-             to stop it.",
+             it.",
             command_line(command),
             id = s.command_id,
             output = s.output,
@@ -755,6 +952,28 @@ fn spec_write_to_shell() -> ToolSpec {
                 }
             },
             "required": ["command_id", "input"]
+        }),
+    }
+}
+
+fn spec_transfer_to_user() -> ToolSpec {
+    ToolSpec {
+        name: BUILTIN_TRANSFER_TO_USER.into(),
+        description: "Hand the running command you're following to the user: when it needs \
+            something only they can give (a password, a choice), or when you're done with it \
+            but it keeps running. They can take it over or decline. Returns the command's \
+            state when they hand it back or it finishes."
+            .into(),
+        schema: json!({
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "description": "Shown to the user: what you need from them, or why you're \
+                        handing it over."
+                }
+            },
+            "required": ["reason"]
         }),
     }
 }

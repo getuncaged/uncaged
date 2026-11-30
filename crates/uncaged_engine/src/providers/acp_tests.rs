@@ -49,3 +49,32 @@ fn only_existing_absolute_folders_are_used() {
     );
     assert_eq!(usable_directory(None), None);
 }
+
+#[test]
+fn a_turn_from_tool_results_prompts_with_them() {
+    use crate::model::ToolResult;
+    let mut conversation = Conversation {
+        system_prompt: String::new(),
+        messages: vec![NeutralMsg::User("is the build done?".into())],
+        tools: vec![],
+    };
+    assert_eq!(latest_prompt(&conversation), "is the build done?");
+
+    // The engine waited on the command after the agent answered: the agent
+    // hears how that went, not the old question again.
+    conversation.messages.push(NeutralMsg::Assistant {
+        text: Some("Not yet.".into()),
+        tool_uses: vec![],
+    });
+    conversation
+        .messages
+        .push(NeutralMsg::ToolResults(vec![ToolResult {
+            id: "wait-1".into(),
+            content: "Command finished with exit code 0.".into(),
+            is_error: false,
+        }]));
+    assert_eq!(
+        latest_prompt(&conversation),
+        "Command finished with exit code 0."
+    );
+}

@@ -143,7 +143,7 @@ impl AcpProvider {
         conversation: Conversation,
         tx: &mpsc::UnboundedSender<ProviderEvent>,
     ) -> anyhow::Result<()> {
-        let prompt_text = latest_user_text(&conversation);
+        let prompt_text = latest_prompt(&conversation);
         let slot = slot_for(&self.conversation_id);
         let mut guard = slot.lock().await;
 
@@ -485,6 +485,23 @@ fn extract_chunk_text(message: &Value) -> Option<String> {
     }
     let text = update.get("content")?.get("text")?.as_str()?;
     Some(text.to_string())
+}
+
+/// What to send the agent this turn: the user's latest message, or, when the
+/// turn starts from tool results (the engine's own wait on a running command),
+/// those results, so the agent hears what happened instead of the old message
+/// again.
+fn latest_prompt(conversation: &Conversation) -> String {
+    match conversation.messages.last() {
+        Some(NeutralMsg::ToolResults(results)) => results
+            .iter()
+            .map(|result| result.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        Some(NeutralMsg::User(_) | NeutralMsg::Assistant { .. }) | None => {
+            latest_user_text(conversation)
+        }
+    }
 }
 
 fn latest_user_text(conversation: &Conversation) -> String {
