@@ -1,6 +1,10 @@
-# Branch strategy (decided 2026-08-21)
+# Branch strategy
 
-**This branch is the split.** `uncaged-0.3` is the divergence line from the Warp codebase
+**Since 2026-11-30, `main` is the line.** `uncaged-0.3` was merged into it, so `main` holds
+the released app and releases are cut from it. `uncaged-0.3` is kept as a pointer to the same
+history. The history below (2026-08-21) explains why the split existed.
+
+**This branch was the split.** `uncaged-0.3` was the divergence line from the Warp codebase
 (it absorbs `test-combined` plus the theme-editor guard, the CI fix, and the Warp-identity
 removal; versioned 0.3.0, unreleased):
 nothing on it merges to `main` and nothing releases until the split is deliberate and named.

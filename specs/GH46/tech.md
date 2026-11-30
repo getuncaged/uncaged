@@ -1,8 +1,8 @@
 # GH46: Tech Spec — Per-connection reasoning effort for Uncaged models
 
-## Status on `uncaged-0.3` (maintainer note)
+## Status on the release line (maintainer note)
 
-This spec was written against `main`, which no release is built from. `uncaged-0.3`, the release branch, already has a first version of effort:
+This spec was written against the old `main` (before `uncaged-0.3` was merged into it on 2026-11-30). The release line already has a first version of effort:
 
 - `Connection.effort: Option<Effort>` in the roster, set from the model menu's effort control (`connections::set_effort`, `app/src/uncaged.rs`).
 - A fixed `Effort` enum (Low, Medium, High, Extra high, Max) with per-wire level tables (`config.rs`, `Effort::levels_for`):
@@ -18,7 +18,7 @@ So phase 1's storage, sending and picker exist in a simpler form, and phase 2's 
 - the one-time retry without the parameter when a provider rejects it;
 - ACP `configOptions` for agents other than Claude Code.
 
-Re-base the line references below on `uncaged-0.3` when implementing.
+Re-base the line references below on the current `main` when implementing.
 
 ## Context
 

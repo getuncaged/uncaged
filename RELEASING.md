@@ -133,7 +133,7 @@ gh release edit vX.Y.Z --notes-file docs/releases/vX.Y.Z.md
   cargo clippy -p uncaged -p uncaged_engine --all-targets --tests -- -D warnings -A dead_code -A clippy::doc_lazy_continuation -A clippy::useless_conversion
   cargo clippy -p uncaged -p uncaged_engine --all-targets --all-features --tests -- -D warnings -A dead_code -A clippy::doc_lazy_continuation -A clippy::useless_conversion
   ```
-- The latest Uncaged CI run on `uncaged-0.3` is green, including the Linux and Windows
+- The latest Uncaged CI run on `main` is green, including the Linux and Windows
   jobs (best-effort, so they don't block, but a red one there is a platform-only break).
 - `cargo nextest run --no-fail-fast --workspace`:
   unit tests all pass. Integration tests that need SSH targets / containers or

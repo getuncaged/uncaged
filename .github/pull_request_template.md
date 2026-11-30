@@ -1,5 +1,4 @@
 ## Description
-<!-- Uncaged releases are built from the `uncaged-0.3` branch. Please open your PR against `uncaged-0.3`, not `main`. -->
 
 ## Linked Issue
 <!--
