@@ -176,9 +176,13 @@ pub fn tool_call_message(
 /// result in its history only when the server adds it to the task (as Warp's
 /// own server does); without it, later requests replay the call with no
 /// result, which OpenAI-compatible and Anthropic backends reject.
+///
+/// It carries this request's id and a timestamp like every other message the
+/// engine adds: a restored conversation splits exchanges on the request id.
 pub fn tool_call_result_message(
     message_id: &str,
     result: &api::request::input::ToolCallResult,
+    request_id: &str,
 ) -> api::Message {
     api::Message {
         id: message_id.to_string(),
@@ -189,6 +193,8 @@ pub fn tool_call_result_message(
                 ..Default::default()
             },
         )),
+        request_id: request_id.to_string(),
+        timestamp: Some(now_timestamp()),
         ..Default::default()
     }
 }

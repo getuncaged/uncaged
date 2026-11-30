@@ -132,7 +132,7 @@ async fn drive(
                 let message_id = request_parse::new_id();
                 wire::add_message(
                     &task_id,
-                    wire::tool_call_result_message(&message_id, result),
+                    wire::tool_call_result_message(&message_id, result, &request_id),
                 )
             })
             .collect();

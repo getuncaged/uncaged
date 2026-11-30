@@ -746,6 +746,7 @@ fn a_new_tool_result_is_reported_for_recording_once() {
     recorded.push(wire::tool_call_result_message(
         "m-1",
         &shell_result("tc-1", "a.txt"),
+        "req-1",
     ));
     let parsed = request_parse::parse(&tool_results_request(
         recorded,
@@ -758,7 +759,7 @@ fn a_new_tool_result_is_reported_for_recording_once() {
 #[test]
 fn a_recorded_tool_result_reads_back_the_same() {
     let input = shell_result("tc-1", "a.txt");
-    let message = wire::tool_call_result_message("m-1", &input);
+    let message = wire::tool_call_result_message("m-1", &input, "req-1");
     let Some(api::message::Message::ToolCallResult(recorded)) = &message.message else {
         panic!("expected a tool call result message: {message:?}");
     };
@@ -900,7 +901,11 @@ async fn a_reused_tool_call_id_is_replaced_so_both_results_survive() {
     let mut history = vec![
         user_query("list files"),
         shell_call("run_shell_command:1", "ls"),
-        wire::tool_call_result_message("m-1", &shell_result("run_shell_command:1", "a.txt")),
+        wire::tool_call_result_message(
+            "m-1",
+            &shell_result("run_shell_command:1", "a.txt"),
+            "req-1",
+        ),
         agent_text("There is one file."),
     ];
 

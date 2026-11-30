@@ -129,19 +129,15 @@ fn lower_input(
     // that brings in finished results can also carry attachments.
     use api::request::input::Type;
     use api::request::input::user_inputs::user_input::Input as I;
-    match &input.r#type {
-        Some(Type::UserInputs(user_inputs)) => {
-            for item in &user_inputs.inputs {
-                if let Some(I::ToolCallResult(tr)) = &item.input {
-                    push_input_result(builder, tr, seen_result_ids, new_tool_results);
-                }
+    if let Some(Type::UserInputs(user_inputs)) = &input.r#type {
+        for item in &user_inputs.inputs {
+            if let Some(I::ToolCallResult(tr)) = &item.input {
+                push_input_result(builder, tr, seen_result_ids, new_tool_results);
             }
         }
+    } else if let Some(Type::ToolCallResult(tr)) = &input.r#type {
         // Deprecated direct form, still handled defensively.
-        Some(Type::ToolCallResult(tr)) => {
-            push_input_result(builder, tr, seen_result_ids, new_tool_results)
-        }
-        _ => {}
+        push_input_result(builder, tr, seen_result_ids, new_tool_results);
     }
 
     if let Some(ctx) = &input.context {
@@ -274,8 +270,17 @@ fn push_input_result(
         return;
     }
     seen_result_ids.insert(result.id.clone());
+    // Record only a result that answers a call in the history. An orphan is
+    // dropped by the pairing pass anyway, and recording it would keep it in
+    // the task for good.
+    let answers_a_call = builder.messages.iter().any(|message| match message {
+        NeutralMsg::Assistant { tool_uses, .. } => tool_uses.iter().any(|u| u.id == result.id),
+        NeutralMsg::User(_) | NeutralMsg::ToolResults(_) => false,
+    });
     builder.push_tool_result(result);
-    new_tool_results.push(tr.clone());
+    if answers_a_call {
+        new_tool_results.push(tr.clone());
+    }
 }
 
 /// Push a user message unless it exactly duplicates the last user message
