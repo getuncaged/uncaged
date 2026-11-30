@@ -54,7 +54,10 @@ fn validate_url_rejects_other_schemes() {
 fn validate_url_rejects_malformed_strings() {
     assert_eq!(validate_url("not a url"), Err("Invalid URL"));
     assert_eq!(validate_url("https://"), Err("Invalid URL"));
-    assert_eq!(validate_url("file:///etc/passwd"), Err("URL must include a host"));
+    assert_eq!(
+        validate_url("file:///etc/passwd"),
+        Err("URL must include a host")
+    );
 }
 
 #[test]

@@ -394,8 +394,8 @@ fn custom_endpoints_get_distinct_ids_and_labels() {
 
     connections::add("custom").unwrap();
     connections::add("custom").unwrap();
-    let added = connections::add_configured("custom", custom_fields("", "http://gpu:8000/v1", ""))
-        .unwrap();
+    let added =
+        connections::add_configured("custom", custom_fields("", "http://gpu:8000/v1", "")).unwrap();
 
     let r = connections::load();
     let ids: Vec<&str> = r.connections.iter().map(|c| c.id.as_str()).collect();
@@ -433,9 +433,14 @@ fn add_configured_writes_once_and_activates_only_what_can_run() {
         connections::add_configured("custom", custom_fields("vLLM", "http://gpu:8000/v1", ""))
             .unwrap();
     assert!(ready.active);
-    assert_eq!(connections::load().active_id.as_deref(), Some(ready.id.as_str()));
+    assert_eq!(
+        connections::load().active_id.as_deref(),
+        Some(ready.id.as_str())
+    );
     match config::read_persisted().unwrap().provider {
-        ProviderConfig::OpenAiCompatible { base_url, model, .. } => {
+        ProviderConfig::OpenAiCompatible {
+            base_url, model, ..
+        } => {
             assert_eq!(base_url, "http://gpu:8000/v1");
             assert_eq!(model, "qwen");
         }
@@ -454,7 +459,10 @@ fn connect_on_an_existing_connection_that_cannot_run_keeps_the_active_one() {
 
     assert_eq!(id, "openai");
     assert_eq!(connections::load().active_id.as_deref(), Some("lmstudio"));
-    assert!(config::read_persisted().is_some(), "the running model keeps running");
+    assert!(
+        config::read_persisted().is_some(),
+        "the running model keeps running"
+    );
 }
 
 #[test]
@@ -534,8 +542,14 @@ fn a_stored_key_is_never_sent_to_another_server() {
         .is_err()
     );
     let after = connections::load();
-    assert_eq!(after.get("openai").unwrap().base_url, before.get("openai").unwrap().base_url);
-    assert_eq!(after.get("openai").unwrap().api_key.as_deref(), Some("sk-openai"));
+    assert_eq!(
+        after.get("openai").unwrap().base_url,
+        before.get("openai").unwrap().base_url
+    );
+    assert_eq!(
+        after.get("openai").unwrap().api_key.as_deref(),
+        Some("sk-openai")
+    );
 }
 
 #[test]

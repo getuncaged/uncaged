@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::{write_private_atomic, FileLock};
+use super::{FileLock, write_private_atomic};
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -73,7 +73,12 @@ fn the_file_is_private_and_a_symlink_keeps_pointing_at_it() {
 
     write_private_atomic(&link, b"new").unwrap();
 
-    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
     let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
