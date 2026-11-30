@@ -1762,7 +1762,9 @@ impl AISettingsPageView {
             })
             .flatten();
         let seed = crate::uncaged::preset_seed(preset_id);
-        if existing.is_none() && !(seed.usable && !seed.needs_key) {
+        // Local runtimes and CLI agents can run as soon as they're added.
+        let needs_setup = !seed.usable || seed.needs_key;
+        if existing.is_none() && needs_setup {
             self.open_uncaged_connection_editor(
                 &seed,
                 PendingUncagedConnection::New(preset_id.to_string()),
