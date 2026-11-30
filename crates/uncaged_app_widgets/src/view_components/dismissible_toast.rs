@@ -72,10 +72,8 @@ impl<A: Action + Clone> DismissibleToastStack<A> {
     }
 
     /// Put a new ephemeral toast in the front of the stack.
-    /// The toast will go away when:
-    /// - the configurable timeout is reached
-    /// - the toast is manually dismissed
-    /// whichever comes first.
+    /// The toast goes away when the configurable timeout is reached or when it
+    /// is dismissed, whichever comes first.
     pub fn add_ephemeral_toast(&mut self, toast: DismissibleToast<A>, ctx: &mut ViewContext<Self>) {
         let uuid = Uuid::new_v4();
         let abort_handle = ctx.spawn_abortable(
