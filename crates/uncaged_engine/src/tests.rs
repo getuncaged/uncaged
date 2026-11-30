@@ -1317,14 +1317,25 @@ fn read_files_results_show_the_files_contents() {
                 })),
             },
         )),
-        ..Default::default()
     };
 
     let decoded = crate::tools::decode_input_result(&result);
 
-    assert!(decoded.content.contains("===== build.sh ====="), "{}", decoded.content);
-    assert!(decoded.content.contains("cargo build"), "{}", decoded.content);
+    assert!(
+        decoded.content.contains("===== build.sh ====="),
+        "{}",
+        decoded.content
+    );
+    assert!(
+        decoded.content.contains("cargo build"),
+        "{}",
+        decoded.content
+    );
     assert!(decoded.content.contains("logo.png"), "{}", decoded.content);
-    assert!(decoded.content.contains("binary file, 4 bytes"), "{}", decoded.content);
+    assert!(
+        decoded.content.contains("binary file, 4 bytes"),
+        "{}",
+        decoded.content
+    );
     assert!(!decoded.is_error);
 }
