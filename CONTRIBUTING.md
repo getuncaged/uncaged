@@ -57,11 +57,11 @@ To open a spec PR:
 
 ## Opening a Code PR
 
-1. Branch from `master`.
+1. Branch from `uncaged-0.3`. Releases are built from it. `main` is an older mirror of upstream Warp and doesn't contain current Uncaged.
 2. Implement the change and add tests (see [Testing](#testing)).
 3. Run `./script/presubmit` and fix any failures before pushing.
-4. Open a PR using the [pull request template](.github/pull_request_template.md).
-5. Keep the PR focused on a single logical change and merge `master` in before the PR enters review.
+4. Open a PR against `uncaged-0.3` using the [pull request template](.github/pull_request_template.md).
+5. Keep the PR focused on a single logical change and merge `uncaged-0.3` in before the PR enters review.
 
 **You must include proof of [manual testing](#manual-testing)**. For small, isolated, and visual changes, you should include **before and after screenshots**. For larger, broad, or interactive changes, you should also include a **narrated screen recording**.
 
