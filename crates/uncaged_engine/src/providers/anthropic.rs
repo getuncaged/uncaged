@@ -185,6 +185,22 @@ fn build_tools(conversation: &Conversation) -> Vec<Value> {
         .collect()
 }
 
+/// A tool-call id in the form Anthropic accepts (`^[a-zA-Z0-9_-]+$`). Other
+/// providers issue ids like Kimi's `run_shell_command:1`, which stay in the
+/// conversation's history; without this, switching that conversation to an
+/// Anthropic connection would fail with a 400.
+fn tool_id(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 /// Lower neutral messages into Anthropic's role/content-block format, merging
 /// consecutive same-role turns (Anthropic requires strict alternation).
 fn build_messages(messages: &[NeutralMsg]) -> Vec<Value> {
@@ -215,7 +231,7 @@ fn build_messages(messages: &[NeutralMsg]) -> Vec<Value> {
                 for call in tool_uses {
                     blocks.push(json!({
                         "type": "tool_use",
-                        "id": call.id,
+                        "id": tool_id(&call.id),
                         "name": call.name,
                         "input": call.input,
                     }));
@@ -230,7 +246,7 @@ fn build_messages(messages: &[NeutralMsg]) -> Vec<Value> {
                     .map(|r| {
                         json!({
                             "type": "tool_result",
-                            "tool_use_id": r.id,
+                            "tool_use_id": tool_id(&r.id),
                             "content": r.content,
                             "is_error": r.is_error,
                         })
@@ -245,3 +261,7 @@ fn build_messages(messages: &[NeutralMsg]) -> Vec<Value> {
         .map(|(role, content)| json!({ "role": role, "content": content }))
         .collect()
 }
+
+#[cfg(test)]
+#[path = "anthropic_tests.rs"]
+mod tests;
