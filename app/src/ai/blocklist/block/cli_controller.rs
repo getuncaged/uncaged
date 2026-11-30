@@ -228,7 +228,18 @@ impl CLISubagentController {
                             controller.read(ctx, |controller, _| controller.is_inline())
                         });
 
-                    if is_inline_agent_view {
+                    // The agent may still be working on this command: a pending
+                    // `read_shell_command_output` that waits for it to finish
+                    // completes with the result now, and the agent then replies.
+                    // Cancelling here would drop that reply (#55), so only end a
+                    // conversation that has nothing in flight.
+                    let agent_still_working = conversation_id.as_ref().is_some_and(|id| {
+                        BlocklistAIHistoryModel::as_ref(ctx)
+                            .conversation(id)
+                            .is_some_and(|conversation| conversation.status().is_in_progress())
+                    });
+
+                    if is_inline_agent_view && !agent_still_working {
                         // Mark conversation as successfully completed BEFORE exiting agent view.
                         // The command finished naturally, so this is a successful completion.
                         if let Some(conversation_id) = conversation_id {
