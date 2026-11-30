@@ -2767,6 +2767,113 @@ async fn a_subagent_call_that_cant_be_used_leaves_a_note_and_keeps_waiting() {
 }
 
 #[tokio::test]
+async fn a_second_skipped_call_in_a_row_hands_the_command_over() {
+    let history = vec![
+        user_query("start the server"),
+        shell_call("tc-1", "npm start"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    let run_curl = |id: &str| {
+        then_done(tool_call(
+            id,
+            "run_shell_command",
+            json!({ "command": "curl localhost:3000" }),
+        ))
+    };
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            run_curl("tc-2"),
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+    // The engine's wait after the first skip.
+    let wait_id = |client: &FakeClient| {
+        client
+            .task(&subtask_id)
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| match &m.message {
+                Some(api::message::Message::ToolCall(call)) => Some(call.tool_call_id.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let first_wait = wait_id(&client);
+    assert!(
+        first_wait.starts_with(crate::tools::SKIPPED_WAIT_ID_PREFIX),
+        "{first_wait}"
+    );
+    assert!(transfers(client.task(&subtask_id)).is_empty());
+
+    // The wait returns with the command still running, and the model tries
+    // the same call again: the command goes to the user.
+    client
+        .turn(
+            offering_transfer(tool_results_request(
+                vec![],
+                vec![still_running(&first_wait)],
+            )),
+            run_curl("tc-3"),
+        )
+        .await;
+    let subtask = client.task(&subtask_id);
+    assert_eq!(transfers(subtask).len(), 1, "{subtask:#?}");
+    assert!(!client.subagent_calls()[0].1);
+}
+
+#[tokio::test]
+async fn a_message_or_a_hand_back_after_a_skipped_call_starts_the_count_again() {
+    let history = vec![
+        user_query("start the server"),
+        shell_call("tc-1", "npm start"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    let run_curl = |id: &str| {
+        then_done(tool_call(
+            id,
+            "run_shell_command",
+            json!({ "command": "curl localhost:3000" }),
+        ))
+    };
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            run_curl("tc-2"),
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+    let waits_after_a_skip = |client: &FakeClient| {
+        matches!(
+            client.task(&subtask_id).messages.last().and_then(|m| m.message.as_ref()),
+            Some(api::message::Message::ToolCall(call))
+                if call.tool_call_id.starts_with(crate::tools::SKIPPED_WAIT_ID_PREFIX)
+        )
+    };
+    assert!(waits_after_a_skip(&client));
+
+    // The user writes to the subagent; the model's next call is skipped too,
+    // but it's the first since the message, so the agent keeps waiting.
+    client
+        .turn(message_to_subagent("try curl"), run_curl("tc-3"))
+        .await;
+    let subtask = client.task(&subtask_id);
+    assert!(transfers(subtask).is_empty(), "{subtask:#?}");
+    assert!(!client.subagent_calls()[0].1);
+    assert!(waits_after_a_skip(&client), "{subtask:#?}");
+
+    // The same after the user takes the command over and gives it back.
+    client
+        .turn(resume_with(Some(build_block(None))), run_curl("tc-4"))
+        .await;
+    let subtask = client.task(&subtask_id);
+    assert!(transfers(subtask).is_empty(), "{subtask:#?}");
+    assert!(!client.subagent_calls()[0].1);
+    assert!(waits_after_a_skip(&client), "{subtask:#?}");
+}
+
+#[tokio::test]
 async fn the_prompt_mentions_handing_over_only_to_a_subagent() {
     const HAND_OVER: &str = "hand it to them with `transfer_shell_command_control_to_user`";
     const ONE_AT_A_TIME: &str = "The terminal runs one command at a time.";

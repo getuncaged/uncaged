@@ -624,7 +624,16 @@ pub fn transfer_to_user(reason: &str) -> api::message::tool_call::Tool {
 
 /// The tool-call id prefix of the wait the engine adds after a CLI subagent
 /// answers the user, so the answer isn't taken back by a tool call after it.
+///
+/// The engine keeps no state between requests, and the id is the one part of
+/// a tool call the client sends back unchanged (and never shows), so the
+/// prefix is how a later request tells this wait from the model's own reads.
 pub const ANSWERED_WAIT_ID_PREFIX: &str = "uncaged-answered-";
+
+/// The tool-call id prefix of the wait the engine adds after a CLI subagent's
+/// tool call was skipped (see [`ANSWERED_WAIT_ID_PREFIX`] for why a prefix).
+/// A second skip in a row hands the command over instead of waiting again.
+pub const SKIPPED_WAIT_ID_PREFIX: &str = "uncaged-skipped-";
 
 /// The command a `read_shell_command_output` or
 /// `write_to_long_running_shell_command` call follows up on.

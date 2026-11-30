@@ -17,8 +17,8 @@ use crate::model::{Conversation, NeutralMsg};
 use crate::proto::api;
 use crate::providers::ProviderEvent;
 use crate::tools::{
-    ANSWERED_WAIT_ID_PREFIX, BUILTIN_TRANSFER_TO_USER, CommandState, ToolRegistry, command_state,
-    decode_input_result, transfer_to_user, wait_for,
+    ANSWERED_WAIT_ID_PREFIX, BUILTIN_TRANSFER_TO_USER, CommandState, SKIPPED_WAIT_ID_PREFIX,
+    ToolRegistry, command_state, decode_input_result, transfer_to_user, wait_for,
 };
 use crate::{providers, request_parse, system_prompt, wire};
 
@@ -267,6 +267,18 @@ fn plan_subagents(parsed: &request_parse::ParsedHistory) -> SubagentPlan {
             Some(UserQueryTarget::CliSubagent | UserQueryTarget::NewCliSubagent { .. })
         ),
     };
+    // A message from the user, or the command given back, starts the count of
+    // skipped calls again: neither is in the subtask yet.
+    let fresh_input = handed_back
+        || matches!(
+            parsed.user_query,
+            Some(UserQueryTarget::CliSubagent | UserQueryTarget::NewCliSubagent { .. })
+        );
+    if let Some(SubagentTarget::Existing(subtask)) = &mut plan.target
+        && fresh_input
+    {
+        subtask.waiting_after_skip = false;
+    }
     plan
 }
 
@@ -374,6 +386,7 @@ async fn drive(
                 call_id,
                 transcript: String::new(),
                 awaiting_answer: false,
+                waiting_after_skip: false,
             };
             (subtask_id, Some(subtask))
         }
@@ -479,8 +492,10 @@ async fn drive(
     // 5. A subagent that stops without a next step would leave the command
     //    marked as followed, with nothing following it. If its call was
     //    skipped (the note says why), or it just answered the user, it goes
-    //    back to waiting for the command. Otherwise, hand the command to the
-    //    user, with what the model said; failing that, end the subagent.
+    //    back to waiting for the command. Otherwise, or after a second skip
+    //    in a row (a wait can last two minutes, and the model would keep
+    //    trying), hand the command to the user, with what the model said;
+    //    failing that, end the subagent.
     if let (Some(subtask), false) = (subagent, called_tool) {
         let answered = !reply_text.trim().is_empty();
         let reason = match reply_text.trim() {
@@ -488,13 +503,16 @@ async fn drive(
             text => text,
         };
         let message_id = request_parse::new_id();
-        let action = if skipped_call || (answers_user && answered) {
-            // The wait after an answer is marked, so the answer stands.
-            let tool_call_id = if skipped_call {
-                request_parse::new_id()
+        let wait_after_skip = skipped_call && !subtask.waiting_after_skip;
+        let action = if wait_after_skip || (answers_user && answered) {
+            // The wait is marked, so the answer stands, or so a second skip
+            // hands the command over.
+            let prefix = if wait_after_skip {
+                SKIPPED_WAIT_ID_PREFIX
             } else {
-                format!("{ANSWERED_WAIT_ID_PREFIX}{}", request_parse::new_id())
+                ANSWERED_WAIT_ID_PREFIX
             };
+            let tool_call_id = format!("{prefix}{}", request_parse::new_id());
             wire::add_message(
                 &task_id,
                 wire::tool_call_message(

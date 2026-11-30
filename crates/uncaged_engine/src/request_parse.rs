@@ -10,8 +10,9 @@ use std::collections::{HashMap, HashSet};
 use crate::model::{Conversation, NeutralMsg, answer_tool_calls};
 use crate::proto::api;
 use crate::tools::{
-    ANSWERED_WAIT_ID_PREFIX, Replay, cli_subagent_as_tool_call, decode_history_result,
-    decode_input_result, decode_tool_call, followed_command_id, running_command_brief,
+    ANSWERED_WAIT_ID_PREFIX, Replay, SKIPPED_WAIT_ID_PREFIX, cli_subagent_as_tool_call,
+    decode_history_result, decode_input_result, decode_tool_call, followed_command_id,
+    running_command_brief,
 };
 
 pub struct ParsedHistory {
@@ -200,6 +201,9 @@ pub struct CliSubtask {
     /// Whether the user's latest message in it has no reply yet: the agent
     /// may look at the command first and answer on a later step.
     pub awaiting_answer: bool,
+    /// Whether its latest step was the engine's wait after a skipped call,
+    /// with no message from the user since: another skip hands it over.
+    pub waiting_after_skip: bool,
 }
 
 /// Who the user's message is for.
@@ -244,8 +248,19 @@ fn cli_subagent(call: &api::message::ToolCall) -> Option<CliSubagentCall<'_>> {
                 command_id: &cli.command_id,
                 payload: &subagent.payload,
             }),
-            _ => None,
+            // Only a CLI subagent follows a command; the engine starts no others.
+            Some(
+                Metadata::Cli(_)
+                | Metadata::Research(_)
+                | Metadata::Advice(_)
+                | Metadata::ComputerUse(_)
+                | Metadata::Summarization(_)
+                | Metadata::ConversationSearch(_)
+                | Metadata::WarpDocumentationSearch(_),
+            )
+            | None => None,
         },
+        // Every other tool (`Tool` has dozens of variants).
         _ => None,
     }
 }
@@ -283,6 +298,22 @@ fn awaiting_answer(task: &api::Task) -> bool {
         matches!(&message.message, Some(M::ToolCall(call))
             if call.tool_call_id.starts_with(ANSWERED_WAIT_ID_PREFIX))
     })
+}
+
+/// Whether the latest step in `task`, since the user's latest message, is the
+/// wait the engine added after a skipped call.
+fn waiting_after_skip(task: &api::Task) -> bool {
+    use api::message::Message as M;
+    let latest = task
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match &message.message {
+            Some(M::ToolCall(call)) => Some(call.tool_call_id.starts_with(SKIPPED_WAIT_ID_PREFIX)),
+            Some(M::UserQuery(query)) if !query.query.is_empty() => Some(false),
+            _ => None,
+        });
+    latest.unwrap_or(false)
 }
 
 /// Walks the tasks a request carries, lowering their messages in order.
@@ -337,6 +368,7 @@ impl<'a> TaskWalk<'a, '_> {
                                         call_id: call_id.to_string(),
                                         transcript: transcript(subtask),
                                         awaiting_answer: awaiting_answer(subtask),
+                                        waiting_after_skip: waiting_after_skip(subtask),
                                     });
                                 }
                             }
@@ -405,11 +437,22 @@ fn user_query_target(input: &api::request::Input) -> Option<UserQueryTarget> {
                         }
                         queries.extend(&cli.user_query);
                     }
-                    _ => {}
+                    // Not a message from the user.
+                    Some(
+                        I::ToolCallResult(_)
+                        | I::MessagesReceivedFromAgents(_)
+                        | I::EventsFromAgents(_)
+                        | I::PassiveSuggestionResult(_)
+                        | I::OrchestrationConfigUpdate(_)
+                        | I::ConversationHandoff(_),
+                    )
+                    | None => {}
                 }
             }
         }
         Some(Type::UserQuery(query)) => queries.push(query),
+        // The other input types (a resume, passive suggestions, onboarding…)
+        // carry no message from the user.
         _ => {}
     }
     queries.retain(|query| !query.query.is_empty());
@@ -504,7 +547,16 @@ fn lower_input(
                             push_user_deduped(builder, &uq.query);
                         }
                     }
-                    _ => {}
+                    // Results went first, above; the rest aren't messages from the user.
+                    Some(
+                        I::ToolCallResult(_)
+                        | I::MessagesReceivedFromAgents(_)
+                        | I::EventsFromAgents(_)
+                        | I::PassiveSuggestionResult(_)
+                        | I::OrchestrationConfigUpdate(_)
+                        | I::ConversationHandoff(_),
+                    )
+                    | None => {}
                 }
             }
         }
