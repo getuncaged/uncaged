@@ -188,7 +188,30 @@ async fn drive(
                     )])));
                 }
                 None => {
-                    tracing::warn!("uncaged: model called unknown tool `{name}`, ignoring");
+                    // Say so instead of dropping the call silently: otherwise the
+                    // turn just ends and the agent looks stuck. The note stays in
+                    // the conversation, so the model sees it on the next turn.
+                    tracing::warn!(
+                        "uncaged: model called unknown tool `{name}` or gave it invalid arguments, ignoring"
+                    );
+                    let note = format!(
+                        "\n\n(Skipped a `{name}` call: that tool isn't available or its \
+                         arguments were invalid.)"
+                    );
+                    let action = if started_text {
+                        wire::append_text(&task_id, &assistant_message_id, &note)
+                    } else {
+                        started_text = true;
+                        wire::add_message(
+                            &task_id,
+                            wire::agent_text_message(
+                                &assistant_message_id,
+                                note.trim_start(),
+                                &request_id,
+                            ),
+                        )
+                    };
+                    let _ = tx.unbounded_send(Ok(wire::client_actions(vec![action])));
                 }
             },
             ProviderEvent::Done => break,

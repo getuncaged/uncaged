@@ -47,6 +47,18 @@ pub fn build(request: &api::Request, tools: &[ToolSpec]) -> String {
         }
     }
 
+    // Only when the client offers the follow-up tools (see tools.rs).
+    if tools
+        .iter()
+        .any(|tool| tool.name == "read_shell_command_output")
+    {
+        prompt.push_str(
+            "\n\nThe terminal runs one command at a time. If a command's result says it is still \
+             running, don't run another command: wait for it with `read_shell_command_output` \
+             (or answer or stop it with `write_to_long_running_shell_command`) until it finishes.",
+        );
+    }
+
     if !tools.is_empty() {
         prompt.push_str("\n\n## Tools available this turn\n");
         for tool in tools {
