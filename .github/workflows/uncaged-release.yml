@@ -111,7 +111,7 @@ jobs:
       # on every run (key pins both versions).
       - name: Cache cargo-bundle + cargo-about binaries
         id: cache-cargo-tools
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/cargo-bundle
@@ -209,7 +209,7 @@ jobs:
       # Cache the installed binary so cargo-about is not rebuilt on every run.
       - name: Cache cargo-about binary
         id: cache-cargo-about
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-about*
           key: cargo-about-0.8.4-ubuntu-latest-${{ runner.arch }}
@@ -337,7 +337,7 @@ jobs:
       # Cache the installed binary so cargo-about is not rebuilt on every run.
       - name: Cache cargo-about binary
         id: cache-cargo-about
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-about*
           key: cargo-about-0.8.4-ubuntu-24.04-arm-${{ runner.arch }}
@@ -435,7 +435,7 @@ jobs:
       # Cache the installed binary so cargo-about is not rebuilt on every run.
       - name: Cache cargo-about binary
         id: cache-cargo-about
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-about*
           key: cargo-about-0.8.4-windows-latest-${{ runner.arch }}
@@ -522,7 +522,7 @@ jobs:
       # Cache the installed binary so cargo-about is not rebuilt on every run.
       - name: Cache cargo-about binary
         id: cache-cargo-about
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-about*
           key: cargo-about-0.8.4-windows-latest-${{ runner.arch }}
