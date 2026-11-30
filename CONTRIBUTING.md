@@ -85,6 +85,8 @@ cargo run            # build and run Uncaged
 ./script/presubmit   # fmt, clippy, and tests
 ```
 
+A debug build keeps its own settings, history and caches (on macOS in `~/.uncaged-dev` and `dev.uncaged.Uncaged-dev`), so it never touches an installed Uncaged's data. Model connections (`~/.uncaged/engine.json` and `connections.json`) are still shared, so your models work in it. Set `UNCAGED_CONFIG` and `UNCAGED_CONNECTIONS` to separate those too, or `WARP_DATA_PROFILE=` (empty) to run on the installed app's data on purpose.
+
 To produce a macOS app bundle:
 
 ```bash
