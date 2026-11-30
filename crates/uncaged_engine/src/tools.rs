@@ -233,7 +233,7 @@ impl ToolRegistry {
                 // `input()` takes as part of the answer.)
                 let bytes = match input.get("mode").map(Value::as_str) {
                     None | Some(Some("line")) => format!("{text}\r"),
-                    Some(Some("raw")) => text.to_string(),
+                    Some(Some("raw")) => unescape_keys(text),
                     Some(_) => return None,
                 };
                 Some(tc::Tool::WriteToLongRunningShellCommand(
@@ -929,6 +929,42 @@ fn spec_read_shell_output() -> ToolSpec {
     }
 }
 
+/// Raw input with the control keys a model spelled out as escapes, `\u0003` or
+/// `\x03` (Ctrl-C), turned into those characters. Models often send the
+/// escape itself, as text, instead of the character it stands for. Only
+/// control keys: `\x41` in, say, a Windows path stays as typed.
+fn unescape_keys(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let digits = match rest.as_bytes().get(1) {
+            Some(b'x') => 2,
+            Some(b'u') => 4,
+            _ => 0,
+        };
+        let key = rest
+            .get(2..2 + digits)
+            .filter(|hex| digits > 0 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .and_then(char::from_u32)
+            .filter(char::is_ascii_control);
+        match key {
+            Some(key) => {
+                out.push(key);
+                rest = &rest[2 + digits..];
+            }
+            None => {
+                out.push('\\');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn spec_write_to_shell() -> ToolSpec {
     ToolSpec {
         name: BUILTIN_WRITE_TO_SHELL.into(),
@@ -948,7 +984,8 @@ fn spec_write_to_shell() -> ToolSpec {
                     "type": "string",
                     "enum": ["line", "raw"],
                     "description": "\"line\" (default) types the text and presses Enter; \
-                        \"raw\" sends it exactly as given (for control keys)."
+                        \"raw\" sends it as given, for control keys (an escape like \\u0003 \
+                        or \\x03 is sent as that character)."
                 }
             },
             "required": ["command_id", "input"]

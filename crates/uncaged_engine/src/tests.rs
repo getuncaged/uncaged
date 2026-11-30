@@ -1163,6 +1163,17 @@ fn write_to_long_running_shell_command_sends_keys() {
     let interrupt = encode(json!({ "command_id": "block-7", "input": "\u{3}", "mode": "raw" }));
     assert_eq!(interrupt.input, [3]);
     assert_eq!(interrupt.mode.and_then(|m| m.mode), Some(M::Raw(())));
+    // Models often spell the key out as an escape, as text.
+    for spelled in [r"\u0003", r"\x03"] {
+        let interrupt = encode(json!({ "command_id": "block-7", "input": spelled, "mode": "raw" }));
+        assert_eq!(interrupt.input, [3], "{spelled}");
+    }
+    // Anything else after a backslash is sent as it is.
+    let text = encode(json!({ "command_id": "block-7", "input": r"a\b\x0\u12", "mode": "raw" }));
+    assert_eq!(text.input, br"a\b\x0\u12");
+    // Including an escape for a key that isn't a control key.
+    let text = encode(json!({ "command_id": "block-7", "input": r"C:\x41\u00e9", "mode": "raw" }));
+    assert_eq!(text.input, br"C:\x41\u00e9");
 
     // A malformed call writes nothing.
     for input in [
