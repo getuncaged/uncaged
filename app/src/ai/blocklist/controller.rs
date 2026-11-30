@@ -2315,6 +2315,10 @@ impl BlocklistAIController {
                             log::warn!(
                                 "Could not find conversation for response stream: {stream_id:?}"
                             );
+                            // Still stop tracking the stream, or a later cancel
+                            // finds it, does nothing and skips its fallback.
+                            self.in_flight_response_streams.cleanup_stream(&stream_id);
+                            ctx.unsubscribe_from_model(response_stream);
                             return;
                         };
                         id
@@ -2325,6 +2329,10 @@ impl BlocklistAIController {
                 let Some(conversation) = history_model.as_ref(ctx).conversation(&conversation_id)
                 else {
                     log::warn!("Conversation not found.");
+                    if cancellation.is_none() {
+                        self.in_flight_response_streams.cleanup_stream(&stream_id);
+                    }
+                    ctx.unsubscribe_from_model(response_stream);
                     return;
                 };
                 let new_exchange_ids = conversation.new_exchange_ids_for_response(&stream_id);
@@ -2333,9 +2341,13 @@ impl BlocklistAIController {
                 let mut actions_to_queue = vec![];
 
                 for new_exchange_id in new_exchange_ids {
+                    // One missing exchange mustn't abandon the rest: the other
+                    // exchanges' actions still need queuing and the stream still
+                    // needs its cleanup below, or the conversation stays
+                    // "Thinking..." (#42).
                     let Some(exchange) = conversation.exchange_with_id(new_exchange_id) else {
                         log::warn!("Exchange not found.");
-                        return;
+                        continue;
                     };
                     was_passive_request |= exchange.has_passive_request();
                     is_any_exchange_unfinished |= !exchange.output_status.is_finished();
