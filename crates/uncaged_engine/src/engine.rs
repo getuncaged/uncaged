@@ -494,8 +494,8 @@ async fn drive(
     //    skipped (the note says why), or it just answered the user, it goes
     //    back to waiting for the command. Otherwise, or after a second skip
     //    in a row (a wait can last two minutes, and the model would keep
-    //    trying), hand the command to the user, with what the model said;
-    //    failing that, end the subagent.
+    //    trying), hand the command to the user; failing that, end the
+    //    subagent with what the model said.
     if let (Some(subtask), false) = (subagent, called_tool) {
         let answered = !reply_text.trim().is_empty();
         let reason = match reply_text.trim() {
@@ -529,7 +529,9 @@ async fn drive(
                 wire::tool_call_message(
                     &message_id,
                     &tool_call_id,
-                    transfer_to_user(reason),
+                    // Not `reason`: the card sits under the model's reply,
+                    // which would show twice.
+                    transfer_to_user(HANDED_OVER_REASON),
                     &request_id,
                 ),
             )
@@ -550,6 +552,10 @@ async fn drive(
     // 6. Finish.
     let _ = tx.unbounded_send(Ok(wire::finished_done()));
 }
+
+/// Why the engine hands a command to the user when the subagent stops
+/// without a next step (shown on the hand-over card).
+const HANDED_OVER_REASON: &str = "It's still running, and the agent is done with it.";
 
 /// The ids of the tool calls already in `conversation`.
 fn used_tool_call_ids(conversation: &Conversation) -> HashSet<String> {

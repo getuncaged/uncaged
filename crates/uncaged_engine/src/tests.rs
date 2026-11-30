@@ -1731,9 +1731,10 @@ async fn a_subagent_that_stops_hands_the_command_to_the_user() {
         )
         .await;
     let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+    // The card sits under the model's reply, so it doesn't repeat it.
     assert_eq!(
         transfers(client.task(&subtask_id)),
-        vec!["The server is up."]
+        vec!["It's still running, and the agent is done with it."]
     );
     assert!(
         !client.subagent_calls()[0].1,
