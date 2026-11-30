@@ -8,6 +8,14 @@ use uncaged_core::AppId;
 
 // Simple wrapper around uncaged::run() for Warp OSS builds.
 fn main() -> Result<()> {
+    // A debug build keeps its own settings, database and caches (the `dev`
+    // data profile), so running one can't change an installed Uncaged's data
+    // (#40). Set WARP_DATA_PROFILE to use another profile, or to an empty value
+    // to use the installed app's data on purpose. This runs before any other
+    // thread exists.
+    if cfg!(debug_assertions) && std::env::var_os("WARP_DATA_PROFILE").is_none() {
+        std::env::set_var("WARP_DATA_PROFILE", "dev");
+    }
     let mut state = ChannelState::new(
         Channel::Oss,
         ChannelConfig {

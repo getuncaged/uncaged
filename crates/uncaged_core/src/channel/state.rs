@@ -126,9 +126,13 @@ impl ChannelState {
     ///
     /// This is a debugging tool for isolating development instances of Warp, and is not
     /// supported in release builds.
+    ///
+    /// An empty `WARP_DATA_PROFILE` means no profile.
     pub fn data_profile() -> Option<String> {
         if cfg!(debug_assertions) {
-            std::env::var("WARP_DATA_PROFILE").ok()
+            std::env::var("WARP_DATA_PROFILE")
+                .ok()
+                .filter(|profile| !profile.is_empty())
         } else {
             None
         }

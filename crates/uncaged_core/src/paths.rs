@@ -74,15 +74,27 @@ pub fn warp_home_mcp_config_file_path() -> Option<PathBuf> {
     warp_home_config_dir().map(|warp_config_dir| warp_config_dir.join(".mcp.json"))
 }
 
-/// Returns the macOS config directory name for the current channel.
+/// Returns the macOS config directory name for the current channel and data
+/// profile.
 ///
 /// Stable uses `.warp`, while other channels include a channel suffix
-/// (e.g., `.warp-dev`, `.warp-local`).
+/// (e.g., `.warp-dev`, `.warp-local`). A data profile (debug builds only) adds
+/// its own suffix, as in [`warp_home_config_dir_name`], so a debug build
+/// doesn't share `settings.toml` with an installed app.
 ///
 /// These suffixes are persisted on disk as directory names and must not be
 /// changed once established, or existing user data will be orphaned.
 #[cfg(target_os = "macos")]
 fn macos_config_dir_name() -> String {
+    let base_dir_name = macos_channel_config_dir_name();
+    match ChannelState::data_profile() {
+        Some(data_profile) => format!("{base_dir_name}-{data_profile}"),
+        None => base_dir_name,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_channel_config_dir_name() -> String {
     match ChannelState::channel() {
         Channel::Stable => WARP_CONFIG_DIR.to_owned(),
         Channel::Preview => format!("{WARP_CONFIG_DIR}-preview"),
