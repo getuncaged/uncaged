@@ -173,20 +173,23 @@ impl Roster {
         self.connections.iter().find(|c| c.id == id)
     }
 
-    /// A readable, unique id for a new connection seeded from `base`.
+    /// A readable, unique id for a new connection seeded from `base`:
+    /// "custom", "custom-2", "custom-3", ...
     fn unique_id(&self, base: &str) -> String {
         let base = if base.trim().is_empty() {
             "model"
         } else {
             base
         };
-        if self.get(base).is_none() {
-            return base.to_string();
-        }
-        (2..)
-            .map(|n| format!("{base}-{n}"))
-            .find(|candidate| self.get(candidate).is_none())
-            .unwrap_or_else(|| base.to_string())
+        first_free(base, "-", |candidate| self.get(candidate).is_some())
+    }
+
+    /// A unique label for a new connection, so several connections from one
+    /// preset (custom endpoints) stay distinguishable: "Custom", "Custom 2", ...
+    fn unique_label(&self, base: &str) -> String {
+        first_free(base, " ", |candidate| {
+            self.connections.iter().any(|c| c.label == candidate)
+        })
     }
 
     /// The first connection created from a given preset, if any.
@@ -195,8 +198,9 @@ impl Roster {
     }
 
     /// Collapse duplicate connections that share a preset — the active one wins,
-    /// else the first seen — preserving order and `active_id`. `custom` is exempt
-    /// (multiple distinct custom endpoints are legitimate). Returns whether any
+    /// else the first seen — preserving order and `active_id`. Presets that
+    /// [allow multiple](catalog::allows_multiple) connections are exempt
+    /// (several custom endpoints are legitimate). Returns whether any
     /// duplicate was removed. This repairs rosters dirtied before the
     /// one-connection-per-preset rule existed.
     fn dedupe_by_preset(&mut self) -> bool {
@@ -205,7 +209,7 @@ impl Roster {
         // Decide which id to keep for each non-custom preset (active wins).
         let mut keep: HashMap<String, String> = HashMap::new();
         for c in &self.connections {
-            if c.preset == "custom" {
+            if catalog::allows_multiple(&c.preset) {
                 continue;
             }
             let is_active = active.as_deref() == Some(c.id.as_str());
@@ -215,7 +219,8 @@ impl Roster {
         }
         let before = self.connections.len();
         self.connections.retain(|c| {
-            c.preset == "custom" || keep.get(&c.preset).map(String::as_str) == Some(c.id.as_str())
+            catalog::allows_multiple(&c.preset)
+                || keep.get(&c.preset).map(String::as_str) == Some(c.id.as_str())
         });
         // Defensive: if the active id was somehow dropped, repoint to a survivor.
         if let Some(a) = &active
@@ -246,86 +251,202 @@ pub fn roster_path() -> PathBuf {
         .join("connections.json")
 }
 
-/// Read the roster from disk (missing / unparseable → empty).
-pub fn load() -> Roster {
+/// Read the roster from disk. A missing file is an empty roster; a file that
+/// can't be read or parsed is an error, so that nothing ever writes over it.
+fn read() -> anyhow::Result<Roster> {
     let path = roster_path();
-    let Ok(contents) = std::fs::read_to_string(&path) else {
-        return Roster::default();
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Roster::default()),
+        Err(err) => anyhow::bail!("{} couldn't be read: {err}", path.display()),
     };
-    match serde_json::from_str::<Roster>(&contents) {
-        Ok(r) => r,
-        Err(err) => {
-            tracing::warn!("uncaged: failed to parse {}: {err}", path.display());
-            Roster::default()
-        }
-    }
+    serde_json::from_str::<Roster>(&contents).map_err(|err| {
+        anyhow::anyhow!(
+            "{} couldn't be read ({err}). Fix or remove the file; Uncaged won't overwrite it.",
+            path.display()
+        )
+    })
+}
+
+/// Read the roster for display. A file that can't be read shows as empty (and
+/// is logged); it is left as it is on disk.
+pub fn load() -> Roster {
+    read().unwrap_or_else(|err| {
+        tracing::warn!("uncaged: {err}");
+        Roster::default()
+    })
 }
 
 fn write(roster: &Roster) -> anyhow::Result<()> {
-    let path = roster_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let json = serde_json::to_string_pretty(roster)?;
+    crate::fsutil::write_private_atomic(&roster_path(), json.as_bytes())
+}
+
+/// Seed an empty roster from an existing `engine.json`, and collapse
+/// duplicates left by older versions. Returns whether anything changed.
+fn seed_and_repair(roster: &mut Roster) -> bool {
+    if !roster.connections.is_empty() {
+        // Self-heal any pre-existing duplicates (one connection per preset).
+        return roster.dedupe_by_preset();
     }
-    std::fs::write(&path, serde_json::to_string_pretty(roster)?)?;
-    Ok(())
+    let Some(existing) = config::read_persisted() else {
+        return false;
+    };
+    let conn = connection_from_config(&existing, roster);
+    roster.active_id = Some(conn.id.clone());
+    roster.connections.push(conn);
+    true
+}
+
+/// Change the roster: under the roster lock, read it (failing if the file is
+/// unreadable), apply `change`, write it and project the active connection into
+/// `engine.json`. Nothing is written if `change` fails.
+fn modify<T>(change: impl FnOnce(&mut Roster) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let _lock = crate::fsutil::FileLock::acquire(&roster_path())?;
+    let mut roster = read()?;
+    seed_and_repair(&mut roster);
+    let value = change(&mut roster)?;
+    write(&roster)?;
+    project(&roster)?;
+    Ok(value)
 }
 
 /// Read the roster, first-run-seeding it from an existing `engine.json` so a
 /// setup made by hand (or by the `uncaged-setup` script) shows up in the UI.
-/// Never rewrites `engine.json`.
+/// Never rewrites `engine.json`, and never writes over a roster file that
+/// couldn't be read.
 pub fn load_or_seed() -> Roster {
-    let mut roster = load();
-    if !roster.connections.is_empty() {
-        // Self-heal any pre-existing duplicates (one connection per preset).
-        if roster.dedupe_by_preset() {
-            let _ = write(&roster);
-            let _ = project(&roster);
+    let mut roster = match read() {
+        Ok(roster) => roster,
+        Err(err) => {
+            tracing::warn!("uncaged: {err}");
+            return Roster::default();
         }
-        return roster;
-    }
-    if let Some(existing) = config::read_persisted() {
-        let conn = connection_from_config(&existing, &roster);
-        roster.active_id = Some(conn.id.clone());
-        roster.connections.push(conn);
-        let _ = write(&roster);
+    };
+    let was_empty = roster.connections.is_empty();
+    if seed_and_repair(&mut roster) {
+        // Persist the repair under the lock. A seeded roster needs no projection
+        // (it came from `engine.json`); a deduplicated one does.
+        let persisted = if was_empty {
+            crate::fsutil::FileLock::acquire(&roster_path()).and_then(|_lock| {
+                let mut on_disk = read()?;
+                seed_and_repair(&mut on_disk);
+                write(&on_disk)
+            })
+        } else {
+            modify(|_| Ok(()))
+        };
+        if let Err(err) = persisted {
+            tracing::warn!("uncaged: couldn't save the connections roster: {err}");
+        }
     }
     roster
+}
+
+/// Push a connection built from `preset`, with a unique id and label, and make
+/// it active if `activate`. Returns its id.
+fn push_new(
+    roster: &mut Roster,
+    preset: &Preset,
+    edit: impl FnOnce(&mut Connection) -> anyhow::Result<()>,
+    activate: impl FnOnce(&Connection, bool) -> bool,
+) -> anyhow::Result<String> {
+    let id = roster.unique_id(preset.id);
+    let mut conn = Connection::from_preset(preset, id.clone());
+    edit(&mut conn)?;
+    if conn.label.trim().is_empty() || conn.label == preset.label {
+        conn.label = roster.unique_label(preset.label);
+    }
+    let first = roster.connections.is_empty();
+    let make_active = activate(&conn, first);
+    roster.connections.push(conn);
+    if make_active {
+        roster.active_id = Some(id.clone());
+    }
+    Ok(id)
 }
 
 /// Add a new connection from a catalog preset. Becomes active if it's the first
 /// one. Returns the new connection's id.
 pub fn add(preset_id: &str) -> anyhow::Result<String> {
     let preset = catalog::preset_by_id(preset_id);
-    let mut roster = load_or_seed();
-    let id = roster.unique_id(preset.id);
-    let conn = Connection::from_preset(preset, id.clone());
-    let first = roster.connections.is_empty();
-    roster.connections.push(conn);
-    if first {
-        roster.active_id = Some(id.clone());
-    }
-    write(&roster)?;
-    project(&roster)?;
-    Ok(id)
+    modify(|roster| push_new(roster, preset, |_| Ok(()), |_, first| first))
+}
+
+/// The fields the connection editor saves.
+#[derive(Debug, Clone, Default)]
+pub struct ConnectionFields {
+    pub label: String,
+    pub base_url: String,
+    pub model: String,
+    /// `Some(non-empty)` sets the key, `Some("")` keeps the stored one (none for a
+    /// new connection), and `None` clears it.
+    pub api_key: Option<String>,
+    /// argv for a CLI agent (ignored for HTTP providers).
+    pub cli_command: Vec<String>,
+}
+
+/// What [`add_configured`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Added {
+    pub id: String,
+    /// Whether the new connection is now the active one. It is only when it can
+    /// run, so saving an incomplete one never stops the running model.
+    pub active: bool,
+}
+
+/// Add a connection from a preset with the editor's fields, in one write. The
+/// editor opened by Connect works on an unsaved draft and calls this on Save,
+/// so cancelling it leaves the roster untouched (#41).
+pub fn add_configured(preset_id: &str, fields: ConnectionFields) -> anyhow::Result<Added> {
+    let preset = catalog::preset_by_id(preset_id);
+    modify(|roster| {
+        let id = push_new(
+            roster,
+            preset,
+            |conn| apply_fields(conn, fields).map(|_| ()),
+            |conn, _| conn.usable(),
+        )?;
+        let active = roster.active_id.as_deref() == Some(id.as_str());
+        Ok(Added { id, active })
+    })
 }
 
 /// Connect a preset, but never create a duplicate: if a connection for that
-/// preset already exists, make it active and return its id instead of adding a
-/// second row. `custom` is exempt (each custom endpoint is distinct), so it
-/// always adds. This is what the "Connect" buttons call, so re-clicking an
-/// already-connected preset simply switches to it.
+/// preset already exists, return its id instead of adding a second row, and
+/// switch to it if it can run (switching to one that can't would stop the
+/// running model, #45). Presets that [allow multiple](catalog::allows_multiple)
+/// connections always add. This is what the "Connect" buttons call for presets
+/// that need no setup.
 pub fn connect_or_focus(preset_id: &str) -> anyhow::Result<String> {
-    if preset_id != "custom" {
-        let roster = load_or_seed();
-        if let Some(existing) = roster.find_by_preset(preset_id).map(|c| c.id.clone()) {
-            set_active(&existing)?;
-            return Ok(existing);
+    let preset = catalog::preset_by_id(preset_id);
+    modify(|roster| {
+        if !catalog::allows_multiple(preset_id)
+            && let Some(existing) = roster.find_by_preset(preset_id)
+        {
+            let id = existing.id.clone();
+            if existing.usable() {
+                roster.active_id = Some(id.clone());
+            }
+            return Ok(id);
         }
-    }
-    add(preset_id)
+        push_new(roster, preset, |_| Ok(()), |_, first| first)
+    })
 }
 
-/// Overwrite the editable fields of a connection.
+/// What [`update`] did besides writing the given fields.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UpdateOutcome {
+    /// The stored API key was dropped because the URL now points at a different
+    /// server and no new key was entered.
+    pub key_cleared: bool,
+}
+
+/// Overwrite a connection's editable fields from the editor.
+///
+/// Refuses (writing nothing) to move a connection that needs a key to a
+/// different server without a new key: the stored key is never sent to
+/// another server, so the result couldn't run.
 pub fn update(
     id: &str,
     label: String,
@@ -333,72 +454,128 @@ pub fn update(
     model: String,
     api_key: Option<String>,
     cli_command: Vec<String>,
-) -> anyhow::Result<()> {
-    let mut roster = load_or_seed();
-    if let Some(conn) = roster.connections.iter_mut().find(|c| c.id == id) {
-        conn.label = label;
-        conn.model = model;
-        // A CLI agent is customized through its command line (its editable lever),
-        // not a URL/key: store the edited argv and keep base_url empty. An HTTP
-        // provider is the mirror image — the URL is its base_url and it has no
-        // command. Routing by the connection's own wire keeps each path from
-        // clobbering the other's field.
-        if conn.wire == "cli" {
-            conn.cli_command = cli_command;
-        } else {
-            conn.base_url = base_url;
-            // A `Some("")` from a cleared field means "leave the stored key"; only
-            // a non-empty value replaces it, and `None` is an explicit clear.
-            match api_key {
-                Some(k) if !k.trim().is_empty() => conn.api_key = Some(k),
-                Some(_) => {}
-                None => conn.api_key = None,
-            }
-        }
+) -> anyhow::Result<UpdateOutcome> {
+    modify(|roster| {
+        let Some(conn) = roster.connections.iter_mut().find(|c| c.id == id) else {
+            anyhow::bail!("That connection no longer exists.");
+        };
+        apply_fields(
+            conn,
+            ConnectionFields {
+                label,
+                base_url,
+                model,
+                api_key,
+                cli_command,
+            },
+        )
+    })
+}
+
+/// Write the editor's fields onto `conn`.
+fn apply_fields(conn: &mut Connection, fields: ConnectionFields) -> anyhow::Result<UpdateOutcome> {
+    let mut outcome = UpdateOutcome::default();
+    conn.label = fields.label.trim().to_string();
+    conn.model = fields.model.trim().to_string();
+    // A CLI agent is customized through its command line (its editable lever),
+    // not a URL/key: store the edited argv and keep base_url empty. An HTTP
+    // provider is the mirror image — the URL is its base_url and it has no
+    // command. Routing by the connection's own wire keeps each path from
+    // clobbering the other's field.
+    if conn.wire == "cli" {
+        conn.cli_command = fields.cli_command;
+        return Ok(outcome);
     }
-    write(&roster)?;
-    project(&roster)?;
-    Ok(())
+    let base_url = fields.base_url.trim().to_string();
+    // A stored key belongs to the server it was entered for. If the URL now
+    // points somewhere else, drop it rather than send it there; a key typed
+    // with the new URL is kept below.
+    let keep_stored_key = matches!(&fields.api_key, Some(k) if k.trim().is_empty());
+    let effective = |url: &str| {
+        if url.trim().is_empty() && conn.wire == "anthropic" {
+            config::ANTHROPIC_DEFAULT_BASE_URL.to_string()
+        } else {
+            url.trim().to_string()
+        }
+    };
+    let moved = base_url != conn.base_url.trim()
+        && !same_server(&effective(&conn.base_url), &effective(&base_url));
+    if keep_stored_key && conn.api_key.is_some() && moved {
+        if conn.needs_key {
+            anyhow::bail!(
+                "Enter the API key for the new server. A saved key is only sent to the server \
+                 it was entered for."
+            );
+        }
+        conn.api_key = None;
+        outcome.key_cleared = true;
+    }
+    conn.base_url = base_url;
+    match fields.api_key {
+        Some(k) if !k.trim().is_empty() => conn.api_key = Some(k.trim().to_string()),
+        Some(_) => {}
+        None => conn.api_key = None,
+    }
+    Ok(outcome)
+}
+
+/// `base` if it isn't `taken`, else the first free `{base}{sep}{n}` for n >= 2.
+fn first_free(base: &str, sep: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..)
+        .map(|n| format!("{base}{sep}{n}"))
+        .find(|candidate| !taken(candidate))
+        .expect("an unbounded range always has a free candidate")
+}
+
+/// Whether two base URLs point at the same server: equal scheme, host and port
+/// (default ports normalized). A URL that doesn't parse never matches, so a
+/// stored key is dropped rather than risked.
+fn same_server(a: &str, b: &str) -> bool {
+    let origin = |url: &str| reqwest::Url::parse(url.trim()).ok().map(|u| u.origin());
+    let (Some(a), Some(b)) = (origin(a), origin(b)) else {
+        return false;
+    };
+    a.is_tuple() && a == b
 }
 
 /// Set how hard a connection's model should think (`None` = the model's default).
 pub fn set_effort(id: &str, effort: Option<Effort>) -> anyhow::Result<()> {
-    let mut roster = load_or_seed();
-    if let Some(conn) = roster.connections.iter_mut().find(|c| c.id == id) {
-        conn.effort = effort;
-    }
-    write(&roster)?;
-    project(&roster)?;
-    Ok(())
+    modify(|roster| {
+        if let Some(conn) = roster.connections.iter_mut().find(|c| c.id == id) {
+            conn.effort = effort;
+        }
+        Ok(())
+    })
 }
 
 /// Remove a connection. If it was active, the first remaining usable connection
 /// (or the first remaining, or none) becomes active.
 pub fn remove(id: &str) -> anyhow::Result<()> {
-    let mut roster = load_or_seed();
-    roster.connections.retain(|c| c.id != id);
-    if roster.active_id.as_deref() == Some(id) {
-        roster.active_id = roster
-            .connections
-            .iter()
-            .find(|c| c.usable())
-            .or_else(|| roster.connections.first())
-            .map(|c| c.id.clone());
-    }
-    write(&roster)?;
-    project(&roster)?;
-    Ok(())
+    modify(|roster| {
+        roster.connections.retain(|c| c.id != id);
+        if roster.active_id.as_deref() == Some(id) {
+            roster.active_id = roster
+                .connections
+                .iter()
+                .find(|c| c.usable())
+                .or_else(|| roster.connections.first())
+                .map(|c| c.id.clone());
+        }
+        Ok(())
+    })
 }
 
 /// Make a connection the active one and project it into `engine.json`.
 pub fn set_active(id: &str) -> anyhow::Result<()> {
-    let mut roster = load_or_seed();
-    if roster.get(id).is_some() {
-        roster.active_id = Some(id.to_string());
-    }
-    write(&roster)?;
-    project(&roster)?;
-    Ok(())
+    modify(|roster| {
+        if roster.get(id).is_some() {
+            roster.active_id = Some(id.to_string());
+        }
+        Ok(())
+    })
 }
 
 /// Sync `engine.json` to the roster's active connection: enable + write it if

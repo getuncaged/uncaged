@@ -119,6 +119,15 @@ const CONTENT_FONT_SIZE: f32 = 12.;
 /// buttons — a roster that large is effectively never hit in practice.
 const UNCAGED_MAX_CONN_ROWS: usize = 16;
 
+/// What the connection editor is saving to.
+#[derive(Clone, Debug)]
+enum PendingUncagedConnection {
+    /// A saved roster connection, by id.
+    Existing(String),
+    /// An unsaved draft of a catalog preset, added to the roster on Save.
+    New(String),
+}
+
 /// Leading brand-icon size for connection rows and gallery tiles (kept
 /// identical so the same provider mark never renders at two sizes on one page).
 const UNCAGED_ICON_SIZE: f32 = 18.;
@@ -569,13 +578,13 @@ pub struct AISettingsPageView {
 
     // Uncaged "Connect a model": one "Connect" button per catalog preset (in
     // flattened catalog order), plus fixed pools of per-row "Use"/"Edit"
-    // buttons indexed against the live roster. `pending_uncaged_connection_id`
-    // routes the shared endpoint modal's save/remove to the roster instead of
-    // Warp's custom endpoints while a connection is being configured.
+    // buttons indexed against the live roster. `pending_uncaged_connection`
+    // routes the shared endpoint modal's save/remove to the roster while a
+    // connection is being configured.
     uncaged_connect_buttons: Vec<ViewHandle<ActionButton>>,
     uncaged_use_buttons: Vec<ViewHandle<ActionButton>>,
     uncaged_edit_buttons: Vec<ViewHandle<ActionButton>>,
-    pending_uncaged_connection_id: Option<String>,
+    pending_uncaged_connection: Option<PendingUncagedConnection>,
 
     // In-flight fallback exchange for a pasted SuperGrok authorization code.
     // This stores only the PKCE verifier clone needed by the manual path while
@@ -1668,7 +1677,7 @@ impl AISettingsPageView {
             uncaged_connect_buttons,
             uncaged_use_buttons,
             uncaged_edit_buttons,
-            pending_uncaged_connection_id: None,
+            pending_uncaged_connection: None,
             #[cfg(not(target_family = "wasm"))]
             grok_oauth_attempt: None,
             #[cfg(not(target_family = "wasm"))]
@@ -1739,8 +1748,30 @@ impl AISettingsPageView {
     }
 
     /// Connect a catalog preset. No-key local models and CLI agents go live
-    /// immediately; anything that needs a key opens the editor to collect it.
+    /// immediately. Anything that needs a key or an endpoint opens the editor on
+    /// an unsaved draft, and the connection is only added on Save, so Cancel
+    /// leaves the roster as it was (#41). A preset that is already connected
+    /// (other than a custom endpoint, which can be added again, #38) opens or
+    /// switches to the existing connection instead.
     fn uncaged_connect_preset(&mut self, preset_id: &str, ctx: &mut ViewContext<Self>) {
+        let existing = (!crate::uncaged::preset_allows_multiple(preset_id))
+            .then(|| {
+                crate::uncaged::connections()
+                    .into_iter()
+                    .find(|c| c.preset == preset_id)
+            })
+            .flatten();
+        let seed = crate::uncaged::preset_seed(preset_id);
+        // Local runtimes and CLI agents can run as soon as they're added.
+        let needs_setup = !seed.usable || seed.needs_key;
+        if existing.is_none() && needs_setup {
+            self.open_uncaged_connection_editor(
+                &seed,
+                PendingUncagedConnection::New(preset_id.to_string()),
+                ctx,
+            );
+            return;
+        }
         match crate::uncaged::connect(preset_id) {
             Ok(id) => match crate::uncaged::connections()
                 .into_iter()
@@ -1751,10 +1782,13 @@ impl AISettingsPageView {
                     self.uncaged_toast(format!("Connected {} — ready to use.", conn.label), ctx);
                     ctx.notify();
                 }
-                Some(conn) => self.open_uncaged_connection_editor(&conn, ctx),
+                Some(conn) => {
+                    let pending = PendingUncagedConnection::Existing(conn.id.clone());
+                    self.open_uncaged_connection_editor(&conn, pending, ctx)
+                }
                 None => ctx.notify(),
             },
-            Err(err) => self.uncaged_toast(err, ctx),
+            Err(err) => self.uncaged_error_toast(err, ctx),
         }
     }
 
@@ -1769,7 +1803,7 @@ impl AISettingsPageView {
                 self.uncaged_toast(format!("Now using {}.", conn.label), ctx);
                 ctx.notify();
             }
-            Err(err) => self.uncaged_toast(err, ctx),
+            Err(err) => self.uncaged_error_toast(err, ctx),
         }
     }
 
@@ -1779,18 +1813,20 @@ impl AISettingsPageView {
         let Some(conn) = conns.get(index).cloned() else {
             return;
         };
-        self.open_uncaged_connection_editor(&conn, ctx);
+        let pending = PendingUncagedConnection::Existing(conn.id.clone());
+        self.open_uncaged_connection_editor(&conn, pending, ctx);
     }
 
-    /// Open the shared endpoint modal prefilled from a roster connection, and
-    /// arm `pending_uncaged_connection_id` so its save/remove route to the
-    /// roster rather than Warp's custom endpoints.
+    /// Open the shared endpoint modal prefilled from a roster connection (or a
+    /// preset's unsaved draft), and arm `pending_uncaged_connection` so its
+    /// save/remove route to the roster.
     fn open_uncaged_connection_editor(
         &mut self,
         conn: &crate::uncaged::ConnectionView,
+        pending: PendingUncagedConnection,
         ctx: &mut ViewContext<Self>,
     ) {
-        self.pending_uncaged_connection_id = Some(conn.id.clone());
+        self.pending_uncaged_connection = Some(pending);
         // A CLI agent has no URL/key — its lever is the command line, so put the
         // command into the field the modal shows (relabeled "Command" below) and
         // tell the modal it's a CLI so it hides the key and skips URL validation.
@@ -1825,11 +1861,13 @@ impl AISettingsPageView {
         ctx.notify();
     }
 
-    /// Persist edits from the modal back onto a roster connection and activate
-    /// it. A blank key means "keep whatever is stored".
+    /// Persist the modal's fields: onto the roster connection being edited, or
+    /// as a new connection for a draft opened by Connect. The connection becomes
+    /// active only if it can run, so saving an incomplete one never stops the
+    /// running model. A blank key means "keep whatever is stored".
     fn commit_uncaged_connection(
         &mut self,
-        id: &str,
+        pending: &PendingUncagedConnection,
         name: &str,
         url: &str,
         api_key: &str,
@@ -1843,11 +1881,16 @@ impl AISettingsPageView {
         // For a CLI connection the modal's URL field actually holds the command
         // line, so split it into argv and store it as the command (leaving the
         // base_url empty); for an API connection the URL is the base_url as before.
-        let is_cli = crate::uncaged::connections()
-            .iter()
-            .find(|c| c.id == id)
-            .map(|c| c.wire == "cli")
-            .unwrap_or(false);
+        let is_cli = match pending {
+            PendingUncagedConnection::Existing(id) => crate::uncaged::connections()
+                .iter()
+                .find(|c| &c.id == id)
+                .map(|c| c.wire == "cli")
+                .unwrap_or(false),
+            PendingUncagedConnection::New(preset_id) => {
+                crate::uncaged::preset_seed(preset_id).wire == "cli"
+            }
+        };
         let (base_url, cli_command) = if is_cli {
             (
                 String::new(),
@@ -1856,15 +1899,53 @@ impl AISettingsPageView {
         } else {
             (url.to_string(), Vec::new())
         };
-        // `Some("")` is the roster's "keep the stored key" sentinel (unused for CLI).
-        let key = Some(api_key.to_string());
-        let result =
-            crate::uncaged::update(id, name.to_string(), base_url, model, key, cli_command)
-                .and_then(|()| crate::uncaged::activate(id));
-        self.hide_custom_endpoint_modal(ctx);
+        let result = match pending {
+            PendingUncagedConnection::Existing(id) => {
+                // `Some("")` is the roster's "keep the stored key" sentinel (unused for CLI).
+                crate::uncaged::update(
+                    id,
+                    name.to_string(),
+                    base_url,
+                    model,
+                    Some(api_key.to_string()),
+                    cli_command,
+                )
+                .and_then(|key_cleared| {
+                    let usable = crate::uncaged::connections()
+                        .iter()
+                        .any(|c| &c.id == id && c.usable);
+                    if usable {
+                        crate::uncaged::activate(id)?;
+                    }
+                    Ok((usable, key_cleared))
+                })
+            }
+            PendingUncagedConnection::New(preset_id) => crate::uncaged::add_configured(
+                preset_id,
+                name.to_string(),
+                base_url,
+                model,
+                api_key.to_string(),
+                cli_command,
+            )
+            .map(|(_, active)| (active, false)),
+        };
         match result {
-            Ok(()) => self.uncaged_toast("Model connected.".to_string(), ctx),
-            Err(err) => self.uncaged_toast(err, ctx),
+            Ok((true, _)) => {
+                self.hide_custom_endpoint_modal(ctx);
+                self.uncaged_toast("Model connected.".to_string(), ctx);
+            }
+            Ok((false, key_cleared)) => {
+                self.hide_custom_endpoint_modal(ctx);
+                let message = if key_cleared {
+                    "Saved. The stored key was for a different server, so add a key for this one."
+                } else {
+                    "Saved, but it can't run yet: add the missing model, endpoint or key."
+                };
+                self.uncaged_error_toast(message.to_string(), ctx);
+            }
+            // Keep the editor open so nothing typed is lost.
+            Err(err) => self.uncaged_error_toast(err, ctx),
         }
         ctx.notify();
     }
@@ -1875,7 +1956,7 @@ impl AISettingsPageView {
         self.hide_custom_endpoint_modal(ctx);
         match result {
             Ok(()) => self.uncaged_toast("Model removed.".to_string(), ctx),
-            Err(err) => self.uncaged_toast(err, ctx),
+            Err(err) => self.uncaged_error_toast(err, ctx),
         }
         ctx.notify();
     }
@@ -1888,9 +1969,18 @@ impl AISettingsPageView {
         });
     }
 
+    /// Like [`Self::uncaged_toast`], but marked as an error.
+    fn uncaged_error_toast(&mut self, message: String, ctx: &mut ViewContext<Self>) {
+        let window_id = ctx.window_id();
+        crate::ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+            let toast = crate::view_components::DismissibleToast::error(message);
+            toast_stack.add_ephemeral_toast(toast, window_id, ctx);
+        });
+    }
+
     fn hide_custom_endpoint_modal(&mut self, ctx: &mut ViewContext<Self>) {
         // Closing the modal ends any in-progress Uncaged connection edit.
-        self.pending_uncaged_connection_id = None;
+        self.pending_uncaged_connection = None;
         self.custom_endpoint_modal_state.close(ctx);
         ctx.emit(AISettingsPageEvent::HideModal);
         ctx.notify();
@@ -1925,9 +2015,9 @@ impl AISettingsPageView {
             } => {
                 // Uncaged has no custom inference entitlement, so the modal only
                 // configures roster connections.
-                match self.pending_uncaged_connection_id.clone() {
-                    Some(id) => {
-                        self.commit_uncaged_connection(&id, name, url, api_key, models, ctx)
+                match self.pending_uncaged_connection.clone() {
+                    Some(pending) => {
+                        self.commit_uncaged_connection(&pending, name, url, api_key, models, ctx)
                     }
                     None => self.hide_custom_endpoint_modal(ctx),
                 }
@@ -1938,14 +2028,21 @@ impl AISettingsPageView {
                 api_key,
                 models,
                 ..
-            } => match self.pending_uncaged_connection_id.clone() {
-                Some(id) => self.commit_uncaged_connection(&id, name, url, api_key, models, ctx),
+            } => match self.pending_uncaged_connection.clone() {
+                Some(pending) => {
+                    self.commit_uncaged_connection(&pending, name, url, api_key, models, ctx)
+                }
                 None => self.hide_custom_endpoint_modal(ctx),
             },
             CustomEndpointModalEvent::RemoveEndpoint { .. } => {
-                match self.pending_uncaged_connection_id.clone() {
-                    Some(id) => self.remove_uncaged_connection(&id, ctx),
-                    None => self.hide_custom_endpoint_modal(ctx),
+                match self.pending_uncaged_connection.clone() {
+                    Some(PendingUncagedConnection::Existing(id)) => {
+                        self.remove_uncaged_connection(&id, ctx)
+                    }
+                    // A draft was never saved, so there's nothing to remove.
+                    Some(PendingUncagedConnection::New(_)) | None => {
+                        self.hide_custom_endpoint_modal(ctx)
+                    }
                 }
             }
         }
@@ -6356,8 +6453,11 @@ impl ConnectModelWidget {
                     .map(|b| b.as_ref(app).render(app));
                 preset_idx += 1;
 
-                let is_active = active_preset == Some(preset.id.as_str());
-                let is_connected = connected.contains(preset.id.as_str());
+                // A custom endpoint can be added any number of times, so its tile
+                // always offers Connect (#38).
+                let repeatable = crate::uncaged::preset_allows_multiple(&preset.id);
+                let is_active = !repeatable && active_preset == Some(preset.id.as_str());
+                let is_connected = !repeatable && connected.contains(preset.id.as_str());
 
                 // Title only — the section header already states the pill copy
                 // ("Your login"/"On-device"/"API key"); the right slot carries state.

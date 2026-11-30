@@ -348,12 +348,22 @@ pub const PRESETS: &[Preset] = &[
     },
 ];
 
+/// The id of the "any OpenAI-compatible server" escape-hatch preset.
+pub const CUSTOM_PRESET_ID: &str = "custom";
+
 /// Look a preset up by id, falling back to the `custom` escape hatch.
 pub fn preset_by_id(id: &str) -> &'static Preset {
     PRESETS
         .iter()
         .find(|p| p.id == id)
-        .unwrap_or_else(|| PRESETS.iter().find(|p| p.id == "custom").unwrap())
+        .unwrap_or_else(|| PRESETS.iter().find(|p| p.id == CUSTOM_PRESET_ID).unwrap())
+}
+
+/// Whether a preset may back more than one saved connection. A named platform
+/// has one connection (connecting it again switches to it), but `custom` is a
+/// template: each custom endpoint is a different server (#38).
+pub fn allows_multiple(preset_id: &str) -> bool {
+    preset_id == CUSTOM_PRESET_ID
 }
 
 /// All presets belonging to a gallery section, in catalog order.

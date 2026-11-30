@@ -31,6 +31,7 @@ mod code_search;
 mod config;
 mod connections;
 mod engine;
+mod fsutil;
 mod model;
 mod models;
 mod proto;
@@ -47,7 +48,10 @@ mod live_tests;
 #[cfg(test)]
 mod tests;
 
-pub use catalog::{Group, PRESETS, Preset, Wire, preset_by_id, presets_in};
+pub use catalog::{
+    CUSTOM_PRESET_ID, Group, PRESETS, Preset, Wire, allows_multiple as preset_allows_multiple,
+    preset_by_id, presets_in,
+};
 pub use code_search::{
     SearchFn as CodeSearchFn, SearchRequest as CodeSearchRequest, start as start_code_search_server,
 };
@@ -57,7 +61,8 @@ pub use config::{
     config_path, reload, save,
 };
 pub use connections::{
-    Connection, Roster, add as add_connection, connect_or_focus, load as load_roster,
+    Added, Connection, ConnectionFields, Roster, UpdateOutcome, add as add_connection,
+    add_configured as add_configured_connection, connect_or_focus, load as load_roster,
     load_or_seed as roster, remove as remove_connection, set_active as set_active_connection,
     set_effort as set_connection_effort, update as update_connection,
 };

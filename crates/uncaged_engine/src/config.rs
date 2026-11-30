@@ -242,13 +242,12 @@ pub fn reload() {
 }
 
 /// Persists a config to disk and refreshes the in-memory cache.
+///
+/// The file holds the active connection's key, so it is written atomically and
+/// privately: a failed write leaves the previous config in place (#48).
 pub fn save(config: &UncagedConfig) -> anyhow::Result<()> {
-    let path = config_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let json = serde_json::to_string_pretty(config)?;
-    std::fs::write(&path, json)?;
+    crate::fsutil::write_private_atomic(&config_path(), json.as_bytes())?;
     reload();
     Ok(())
 }
