@@ -323,3 +323,53 @@ fn the_server_key_ignores_trailing_slashes_and_fills_anthropics_default() {
         "http://localhost:1234/v1"
     );
 }
+
+#[test]
+fn a_cli_agent_takes_its_advertised_levels_and_an_http_connection_its_discovered_ones() {
+    // Part 3's cache and part 6's advertised levels both feed part 1's order:
+    // manual, then discovered, then the built-in table.
+    let mut cache = ModelCache::default();
+    cache.record_success(
+        "anthropic-gh46",
+        ANTHROPIC,
+        vec![model("claude-a", Some(&["low", "medium", "high"]))],
+        1,
+    );
+    let mut http = connection("anthropic-gh46", "anthropic", "", "claude-a");
+    http.effort = Some("high".into());
+    let state = cache.effort_state(&http);
+    assert_eq!(state.levels, ["low", "medium", "high"]);
+    assert_eq!(state.source, Some(crate::effort::LevelSource::Discovered));
+
+    let mut codex = connection("codex-gh46", "codex", "", "gpt-5-codex");
+    codex.effort = Some("high".into());
+    // Before its first session the agent has advertised nothing.
+    assert!(cache.effort_state(&codex).levels.is_empty());
+    crate::acp_config::remember(
+        "codex-gh46",
+        &crate::acp_config::AgentConfig {
+            thought_level: Some(crate::acp_config::SelectOption {
+                id: "reasoning_effort".into(),
+                current_value: "medium".into(),
+                values: vec!["low".into(), "medium".into(), "high".into()],
+            }),
+            model: None,
+        },
+    );
+    let state = cache.effort_state(&codex);
+    assert_eq!(state.levels, ["low", "medium", "high"]);
+    assert_eq!(state.source, Some(crate::effort::LevelSource::Discovered));
+    assert_eq!(state.effective.as_deref(), Some("high"));
+
+    // The manual field still comes first for both.
+    http.effort_levels = vec!["low".into()];
+    codex.effort_levels = vec!["low".into()];
+    assert_eq!(
+        cache.effort_state(&http).source,
+        Some(crate::effort::LevelSource::Manual)
+    );
+    assert_eq!(
+        cache.effort_state(&codex).source,
+        Some(crate::effort::LevelSource::Manual)
+    );
+}

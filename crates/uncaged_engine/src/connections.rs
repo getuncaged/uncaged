@@ -157,33 +157,14 @@ impl Connection {
 
     /// This connection's effort, resolved for its current model: the levels it
     /// offers, the level to send and whether the saved choice was stepped down.
-    /// `discovered` is what the provider reported for the model, if anything, and
-    /// `rejected` whether the model rejected effort since the last refresh. The
-    /// [model cache](crate::model_cache::ModelCache::effort_state) fills both in.
+    /// The levels come in part 1's order: the manual field, then discovered levels,
+    /// then the built-in table. Discovered levels are what an HTTP provider reported
+    /// for the model (`discovered`, from the
+    /// [model cache](crate::model_cache::ModelCache::effort_state), which also says
+    /// whether the model `rejected` effort since the last refresh), or for a CLI
+    /// agent other than Claude Code, what its agent advertised at the connection's
+    /// last session ([`acp_config::resolve_effort`], #79).
     pub fn effort_state(&self, discovered: Option<&[String]>, rejected: bool) -> EffortState {
-        effort::resolve(&EffortInputs {
-            wire: &self.wire,
-            preset: &self.preset,
-            base_url: &self.base_url,
-            model: &self.model,
-            saved: self.effort.as_deref(),
-            manual: &self.effort_levels,
-            discovered,
-            style: self.effort_style,
-            rejected,
-        })
-    }
-
-    /// Whether this connection's effort goes to its agent as an ACP session config
-    /// option: a CLI agent other than Claude Code (#79).
-    pub fn effort_via_config_option(&self) -> bool {
-        acp_config::uses_config_option(&self.wire, &self.preset)
-    }
-
-    /// This connection's effort as far as it's known now: for a CLI agent other than
-    /// Claude Code, with the levels its agent advertised at the connection's last
-    /// session ([`acp_config::resolve_effort`]).
-    pub fn known_effort_state(&self) -> EffortState {
         acp_config::resolve_effort(
             &EffortInputs {
                 wire: &self.wire,
@@ -192,12 +173,18 @@ impl Connection {
                 model: &self.model,
                 saved: self.effort.as_deref(),
                 manual: &self.effort_levels,
-                discovered: None,
-                rejected: false,
+                discovered,
                 style: self.effort_style,
+                rejected,
             },
             &self.id,
         )
+    }
+
+    /// Whether this connection's effort goes to its agent as an ACP session config
+    /// option: a CLI agent other than Claude Code (#79).
+    pub fn effort_via_config_option(&self) -> bool {
+        acp_config::uses_config_option(&self.wire, &self.preset)
     }
 
     /// Project this connection onto the engine's single-provider config shape.
