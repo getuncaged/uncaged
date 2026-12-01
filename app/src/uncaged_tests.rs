@@ -72,6 +72,19 @@ fn a_model_with_no_known_levels_offers_default_only() {
 #[test]
 fn effort_held_back_by_the_replay_gate_is_not_offered_in_the_picker() {
     let view = effort_view(
+        "deepseek",
+        "openai_compatible",
+        "https://api.deepseek.com/v1",
+        "deepseek-reasoner",
+        Some("high"),
+        &[],
+    );
+    assert_eq!(levels(&view), ["Low", "Medium", "High"]);
+    assert!(view.held_back);
+    assert!(!view.offered());
+
+    // Claude on the Anthropic wire has passed, so its levels are offered.
+    let view = effort_view(
         "anthropic",
         "anthropic",
         "",
@@ -80,8 +93,8 @@ fn effort_held_back_by_the_replay_gate_is_not_offered_in_the_picker() {
         &[],
     );
     assert_eq!(levels(&view), ["Low", "Medium", "High", "XHigh", "Max"]);
-    assert!(view.held_back);
-    assert!(!view.offered());
+    assert!(!view.held_back);
+    assert!(view.offered());
 }
 
 #[test]

@@ -519,14 +519,14 @@ fn a_held_back_level_is_still_projected_for_the_request_builder_to_gate() {
     let _guard = ENV_LOCK.lock().unwrap();
     isolate();
     let mut edit = fields(
-        "Claude".into(),
-        String::new(),
-        "claude-opus-4-8".into(),
-        Some("sk-ant-test".into()),
+        "DeepSeek".into(),
+        "https://api.deepseek.com/v1".into(),
+        "deepseek-reasoner".into(),
+        Some("sk-test".into()),
         vec![],
     );
     edit.effort = Some("high".into());
-    let added = connections::add_configured("anthropic", edit).unwrap();
+    let added = connections::add_configured("deepseek", edit).unwrap();
     assert!(added.active);
     assert_eq!(projected_effort().as_deref(), Some("high"));
     let state = connections::load()

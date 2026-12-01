@@ -122,13 +122,31 @@ pub struct LiveCheck {
     pub host: &'static str,
 }
 
-/// The live checks run so far. None has been recorded yet, so every model that
-/// needs replay is sent no effort on the HTTP wires. #74 lists the checks to
-/// run for the shapes sent today:
-/// - `output_config.effort` for Claude on the Anthropic wire;
+/// The live checks recorded so far. A model that needs replay and has no `Passed`
+/// entry for its family, wire and shape is sent no effort on the HTTP wires.
+///
+/// Still to run (#74), for the shapes sent today:
 /// - `reasoning_effort` for DeepSeek and for Kimi on OpenAI-compatible
 ///   connections other than OpenRouter.
-pub const LIVE_CHECKS: &[LiveCheck] = &[];
+pub const LIVE_CHECKS: &[LiveCheck] = &[
+    // Claude, `output_config.effort`, Anthropic wire. This is a production
+    // record, not a recorded test run. The evidence:
+    // - Anthropic's documented rules for preserved thinking say that dropping
+    //   *all* thinking blocks from the history is always valid. Only removing
+    //   some of them from the middle, or editing the prefix, invalidates blocks.
+    // - The engine sends back no thinking blocks (reasoning isn't replayed yet).
+    // - This exact shape has shipped in tool loops since 0.3.5 (dd835f06), with
+    //   no reported failures.
+    // Re-verify it when #80 starts replaying thinking: replay is what adds the
+    // byte-identical-prefix requirement.
+    LiveCheck {
+        family: ReplayFamily::Claude,
+        wire: GateWire::Anthropic,
+        shape: EffortShape::OutputConfigEffort,
+        verdict: Verdict::Passed,
+        host: "api.anthropic.com",
+    },
+];
 
 /// Whether `model` on `wire` may be sent an effort level in `shape`.
 pub fn allows(wire: GateWire, model: &str, shape: EffortShape) -> bool {

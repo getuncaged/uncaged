@@ -61,30 +61,45 @@ fn with_default_the_body_is_unchanged() {
 }
 
 #[test]
-fn claude_is_sent_no_effort_until_output_config_passes_a_tool_loop() {
-    // Even with a level chosen (from any source), the gate holds it back.
-    let claude = provider("claude-opus-4-8", Some("high"));
-    assert_eq!(effort_for(&claude), None);
+fn claude_keeps_getting_output_config_effort() {
+    // `output_config.effort` is recorded as passed for Claude on this wire, so the
+    // level goes out as before, in the provider's own name.
+    let claude = provider("claude-opus-4-8", Some("xhigh"));
+    assert_eq!(effort_for(&claude).as_deref(), Some("xhigh"));
     let body = claude.request_body(&conversation(), effort_for(&claude).as_deref());
-    assert!(body.get("output_config").is_none());
+    assert_eq!(body["output_config"], json!({ "effort": "xhigh" }));
+}
 
-    // Once the shape has passed for Claude on this wire, the level goes out as
-    // `output_config.effort`, in the provider's own name.
-    let passed = [LiveCheck {
-        family: ReplayFamily::Claude,
-        wire: GateWire::Anthropic,
-        shape: EffortShape::OutputConfigEffort,
-        verdict: Verdict::Passed,
-        host: "test",
-    }];
-    assert!(replay_gate::allows_with(
-        &passed,
+#[test]
+fn without_a_pass_claude_would_be_sent_no_effort() {
+    // The gate itself: with no recorded check, or a failed one, nothing is sent.
+    let claude = provider("claude-opus-4-8", Some("high"));
+    assert!(!replay_gate::allows_with(
+        &[],
         GateWire::Anthropic,
         &claude.model,
         EffortShape::OutputConfigEffort
     ));
-    let body = claude.request_body(&conversation(), Some("xhigh"));
-    assert_eq!(body["output_config"], json!({ "effort": "xhigh" }));
+    let failed = [LiveCheck {
+        family: ReplayFamily::Claude,
+        wire: GateWire::Anthropic,
+        shape: EffortShape::OutputConfigEffort,
+        verdict: Verdict::Failed,
+        host: "test",
+    }];
+    assert!(!replay_gate::allows_with(
+        &failed,
+        GateWire::Anthropic,
+        &claude.model,
+        EffortShape::OutputConfigEffort
+    ));
+}
+
+#[test]
+fn deepseek_and_kimi_on_the_anthropic_wire_stay_held_back() {
+    for model in ["deepseek-chat", "kimi-k2-thinking"] {
+        assert_eq!(effort_for(&provider(model, Some("high"))), None, "{model}");
+    }
 }
 
 #[test]

@@ -227,12 +227,22 @@ fn a_saved_claude_code_level_still_resolves_to_the_same_level() {
 
 #[test]
 fn models_that_need_replay_are_held_back_whatever_the_levels_source() {
-    // Claude on the Anthropic wire, from the built-in table.
+    // Claude on the Anthropic wire has passed with `output_config.effort`.
     let mut from = inputs("anthropic", "anthropic", "claude-sonnet-4-5");
     from.saved = Some("high");
     let state = resolve(&from);
     assert_eq!(state.effective.as_deref(), Some("high"));
-    assert!(state.held_back);
+    assert!(!state.held_back);
+
+    // Claude on OpenRouter hasn't: a pass covers only the wire tested.
+    let mut from = inputs(
+        "openai_compatible",
+        "openrouter",
+        "anthropic/claude-sonnet-4-5",
+    );
+    from.base_url = "https://openrouter.ai/api/v1";
+    from.saved = Some("high");
+    assert!(resolve(&from).held_back);
 
     // DeepSeek on a custom connection, from the manual field, matched by its ID.
     let manual = strings(&["low", "high"]);
