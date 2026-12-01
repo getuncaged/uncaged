@@ -403,7 +403,9 @@ fn parse_builds_coalesced_deduped_conversation() {
     assert_eq!(parsed.messages.len(), 3);
     assert!(matches!(parsed.messages[0], NeutralMsg::User(ref t) if t == "list files"));
     match &parsed.messages[1] {
-        NeutralMsg::Assistant { text, tool_uses } => {
+        NeutralMsg::Assistant {
+            text, tool_uses, ..
+        } => {
             assert_eq!(text.as_deref(), Some("Sure."));
             assert_eq!(tool_uses.len(), 1);
             assert_eq!(tool_uses[0].id, "tc-1");
@@ -709,6 +711,7 @@ fn a_missing_result_gets_a_placeholder_and_stray_results_are_dropped() {
         NeutralMsg::Assistant {
             text: None,
             tool_uses: vec![call("a"), call("b")],
+            reasoning: Vec::new(),
         },
         NeutralMsg::ToolResults(vec![result("stray"), result("b")]),
         // A result with no tool call before it at all.
@@ -1348,4 +1351,220 @@ fn read_files_results_show_the_files_contents() {
         decoded.content
     );
     assert!(!decoded.is_error);
+}
+
+// ---- reasoning: shown, kept in the task, replayed ----
+
+/// Applies the engine's actions to a task's `messages` the way the client
+/// does (`app/src/ai/agent/task.rs`).
+fn apply_actions(actions: &[api::client_action::Action], messages: &mut Vec<api::Message>) {
+    use api::client_action::Action;
+    use uncaged_agent_api::field_mask;
+    for action in actions {
+        let (message, mask, merge): (_, _, fn(_, _, _) -> _) = match action {
+            Action::AddMessagesToTask(add) => {
+                messages.extend(add.messages.iter().cloned());
+                continue;
+            }
+            Action::AppendToMessageContent(append) => {
+                (&append.message, &append.mask, field_mask::append)
+            }
+            Action::UpdateTaskMessage(update) => {
+                (&update.message, &update.mask, field_mask::update)
+            }
+            _ => continue,
+        };
+        let (Some(message), Some(mask)) = (message, mask) else {
+            panic!("an update without a message or mask: {action:?}");
+        };
+        let existing = messages
+            .iter_mut()
+            .find(|existing| existing.id == message.id)
+            .expect("the updated message was added first");
+        *existing = merge(existing, message, mask).unwrap();
+    }
+}
+
+fn anthropic_thinking(signature: &str) -> crate::reasoning::ReasoningReplay {
+    use crate::reasoning::{ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire};
+    ReasoningReplay {
+        origin: ReasoningOrigin::new(
+            ReasoningWire::Anthropic,
+            "https://api.anthropic.com",
+            "claude-opus-5-5",
+        ),
+        payload: ReasoningPayload::AnthropicThinking {
+            signature: signature.into(),
+        },
+    }
+}
+
+/// The reasoning messages in `messages`.
+fn reasoning_messages(messages: &[api::Message]) -> Vec<&api::Message> {
+    messages
+        .iter()
+        .filter(|m| matches!(m.message, Some(api::message::Message::AgentReasoning(_))))
+        .collect()
+}
+
+#[tokio::test]
+async fn reasoning_is_shown_kept_in_the_task_and_replayed_with_its_tool_call() {
+    use crate::providers::ProviderEvent;
+    use prost::Message as _;
+
+    let replay = anthropic_thinking("EqQBCgIYAhIM1gbcDa9GJwZA");
+    let reply = vec![
+        ProviderEvent::ReasoningDelta("Let me ".into()),
+        ProviderEvent::ReasoningDelta("look – first.".into()),
+        ProviderEvent::ReasoningEnd(Some(replay.clone())),
+        ProviderEvent::TextDelta("Listing.".into()),
+        ProviderEvent::ToolCall {
+            id: "toolu_1".into(),
+            name: "run_shell_command".into(),
+            input: json!({ "command": "ls" }),
+        },
+        ProviderEvent::Done,
+    ];
+    let mut task = vec![user_query("list files")];
+    let (actions, _) = run_fake_turn(&follow_up_request(task.clone(), "list files"), reply).await;
+
+    // The reasoning streams into its own message, ahead of the reply.
+    let added: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            api::client_action::Action::AddMessagesToTask(add) => add.messages[0].message.as_ref(),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(
+            added[..],
+            [
+                api::message::Message::UserQuery(_),
+                api::message::Message::AgentReasoning(r),
+                api::message::Message::AgentOutput(_),
+                api::message::Message::ToolCall(_),
+            ] if r.reasoning == "Let me "
+        ),
+        "{actions:#?}"
+    );
+    assert!(
+        actions.iter().any(|action| matches!(
+            action,
+            api::client_action::Action::AppendToMessageContent(_)
+        )),
+        "{actions:#?}"
+    );
+    apply_actions(&actions, &mut task);
+    let shown = reasoning_messages(&task);
+    assert_eq!(shown.len(), 1, "{task:#?}");
+    let Some(api::message::Message::AgentReasoning(reasoning)) = &shown[0].message else {
+        unreachable!();
+    };
+    assert_eq!(reasoning.reasoning, "Let me look – first.");
+    assert!(reasoning.finished_duration.is_some());
+    assert_eq!(shown[0].server_message_data, replay.to_server_data());
+    assert!(!shown[0].request_id.is_empty());
+
+    // The client stores the task encoded; the replay data survives a restore.
+    let stored = api::Task {
+        id: "task-1".into(),
+        messages: task,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let restored = api::Task::decode(stored.as_slice()).unwrap().messages;
+
+    // The tool's result comes back: the thinking goes with the tool call.
+    let next = tool_results_request(restored, vec![shell_result("toolu_1", "a.txt")]);
+    let (_, conversation) = run_fake_turn(&next, says_done()).await;
+    assert_tool_calls_answered(&conversation.messages);
+    let Some(NeutralMsg::Assistant {
+        text,
+        tool_uses,
+        reasoning,
+    }) = conversation
+        .messages
+        .iter()
+        .find(|m| matches!(m, NeutralMsg::Assistant { .. }))
+    else {
+        panic!("no assistant turn: {:#?}", conversation.messages);
+    };
+    assert_eq!(text.as_deref(), Some("Listing."));
+    assert_eq!(tool_uses[0].id, "toolu_1");
+    assert_eq!(
+        reasoning,
+        &vec![crate::reasoning::Reasoning {
+            text: "Let me look – first.".into(),
+            replay,
+            after_tool_uses: 0,
+            after_text: false,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_block_without_text_still_carries_its_replay_data() {
+    use crate::providers::ProviderEvent;
+
+    let replay = anthropic_thinking("EqQBomitted");
+    let reply = vec![
+        ProviderEvent::ReasoningEnd(Some(replay.clone())),
+        ProviderEvent::TextDelta("Hi.".into()),
+        ProviderEvent::Done,
+    ];
+    let mut task = vec![user_query("hello")];
+    let (actions, _) = run_fake_turn(&follow_up_request(task.clone(), "hello"), reply).await;
+    apply_actions(&actions, &mut task);
+
+    let shown = reasoning_messages(&task);
+    assert_eq!(shown.len(), 1, "{task:#?}");
+    assert_eq!(shown[0].server_message_data, replay.to_server_data());
+
+    task.push(user_query("again"));
+    let (_, conversation) = run_fake_turn(&follow_up_request(task, "again"), says_done()).await;
+    let replayed: Vec<_> = conversation
+        .messages
+        .iter()
+        .flat_map(|m| match m {
+            NeutralMsg::Assistant { reasoning, .. } => reasoning.as_slice(),
+            NeutralMsg::User(_) | NeutralMsg::ToolResults(_) => &[],
+        })
+        .collect();
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(replayed[0].text, "");
+    assert_eq!(replayed[0].replay, replay);
+}
+
+#[tokio::test]
+async fn an_unfinished_block_is_shown_finished_but_not_replayed() {
+    use crate::providers::ProviderEvent;
+
+    let reply = vec![
+        ProviderEvent::ReasoningDelta("Hmm".into()),
+        ProviderEvent::TextDelta("Hi.".into()),
+        ProviderEvent::Done,
+    ];
+    let mut task = vec![user_query("hello")];
+    let (actions, _) = run_fake_turn(&follow_up_request(task.clone(), "hello"), reply).await;
+    apply_actions(&actions, &mut task);
+
+    let shown = reasoning_messages(&task);
+    assert_eq!(shown.len(), 1, "{task:#?}");
+    let Some(api::message::Message::AgentReasoning(reasoning)) = &shown[0].message else {
+        unreachable!();
+    };
+    assert!(reasoning.finished_duration.is_some());
+    assert!(shown[0].server_message_data.is_empty());
+
+    task.push(user_query("again"));
+    let (_, conversation) = run_fake_turn(&follow_up_request(task, "again"), says_done()).await;
+    assert!(
+        conversation.messages.iter().all(|m| match m {
+            NeutralMsg::Assistant { reasoning, .. } => reasoning.is_empty(),
+            NeutralMsg::User(_) | NeutralMsg::ToolResults(_) => true,
+        }),
+        "{:#?}",
+        conversation.messages
+    );
 }

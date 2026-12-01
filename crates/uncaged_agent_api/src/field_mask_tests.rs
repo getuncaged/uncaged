@@ -243,10 +243,68 @@ fn supported_paths_merge_as_expected() {
 fn unsupported_paths_are_rejected() {
     let destination = destination(agent_output("Hello"));
     let source = source(agent_output("!"));
-    for path in ["tool_call", "agent_output", "message.tool_call", "text", ""] {
+    for path in [
+        "tool_call",
+        "agent_output",
+        "agent_reasoning",
+        "message.tool_call",
+        "text",
+        "",
+    ] {
         let mask = mask(&[AGENT_OUTPUT_TEXT, path]);
         let error = FieldMaskError::UnsupportedPath(path.to_string());
         assert_eq!(update(&destination, &source, &mask), Err(error.clone()));
         assert_eq!(append(&destination, &source, &mask), Err(error));
     }
+}
+
+fn reasoning_with(text: &str, seconds: Option<i64>) -> Option<message::Message> {
+    Some(message::Message::AgentReasoning(message::AgentReasoning {
+        reasoning: text.to_string(),
+        finished_duration: seconds.map(|seconds| prost_types::Duration { seconds, nanos: 0 }),
+    }))
+}
+
+#[test]
+fn reasoning_text_streams_as_appends() {
+    let destination = destination(reasoning_with("Let me ", None));
+    let source = source(reasoning_with("think.", None));
+    let mask = mask(&["agent_reasoning.reasoning"]);
+
+    let appended = append(&destination, &source, &mask).unwrap();
+    assert_eq!(
+        appended,
+        Message {
+            message: reasoning_with("Let me think.", None),
+            ..destination.clone()
+        }
+    );
+
+    let updated = update(&destination, &source, &mask).unwrap();
+    assert_eq!(updated.message, reasoning_with("think.", None));
+
+    // A destination that isn't reasoning becomes reasoning, as with agent output.
+    let replaced = append(&self::destination(agent_output("Hi")), &source, &mask).unwrap();
+    assert_eq!(replaced.message, reasoning_with("think.", None));
+}
+
+#[test]
+fn finishing_reasoning_sets_its_duration_and_payload_and_keeps_its_text() {
+    let destination = destination(reasoning_with("Let me think.", None));
+    let mut source = source(reasoning_with("", Some(3)));
+    source.server_message_data = "replay-payload".to_string();
+    let mask = mask(&["agent_reasoning.finished_duration", "server_message_data"]);
+
+    let updated = update(&destination, &source, &mask).unwrap();
+    assert_eq!(
+        updated,
+        Message {
+            message: reasoning_with("Let me think.", Some(3)),
+            server_message_data: "replay-payload".to_string(),
+            ..destination.clone()
+        }
+    );
+    // Not a string: an append replaces the duration too.
+    let appended = append(&destination, &source, &mask).unwrap();
+    assert_eq!(appended.message, reasoning_with("Let me think.", Some(3)));
 }

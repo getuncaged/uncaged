@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 use crate::model::{Conversation, NeutralMsg, answer_tool_calls};
 use crate::proto::api;
+use crate::reasoning::ReasoningReplay;
 use crate::tools::{decode_history_result, decode_input_result, decode_tool_call};
 
 pub struct ParsedHistory {
@@ -102,8 +103,17 @@ fn lower_history_message(
             seen_result_ids.insert(result.id.clone());
             builder.push_tool_result(result);
         }
-        // Reasoning, summaries, todos, server events, etc. are not replayed to
-        // the model — they aren't part of the user-visible turn contract.
+        // Reasoning goes back with the assistant turn that produced it, when
+        // the engine recorded how to replay it (see `reasoning.rs`). Without
+        // that (an unfinished block, or one from Warp's server) it can't be
+        // sent back, so it's left out.
+        Some(M::AgentReasoning(ar)) => {
+            if let Some(replay) = ReasoningReplay::from_server_data(&message.server_message_data) {
+                builder.push_reasoning(ar.reasoning.clone(), replay);
+            }
+        }
+        // Summaries, todos, server events, etc. are not replayed to the
+        // model — they aren't part of the user-visible turn contract.
         _ => {}
     }
 }

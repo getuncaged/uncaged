@@ -15,12 +15,20 @@ use serde_json::Value;
 
 use crate::config::{ProviderConfig, UncagedConfig};
 use crate::model::Conversation;
+use crate::reasoning::ReasoningReplay;
 
 /// A normalized streaming event from any provider.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ProviderEvent {
     /// A chunk of assistant prose.
     TextDelta(String),
+    /// A chunk of the model's reasoning, for the reasoning block in progress
+    /// (the first chunk after [`ProviderEvent::ReasoningEnd`] starts a new one).
+    ReasoningDelta(String),
+    /// The reasoning block in progress is complete. A block can end without
+    /// any text (Anthropic's omitted display, a redacted block). Carries what
+    /// is needed to send the block back on later turns, if the stream gave it.
+    ReasoningEnd(Option<ReasoningReplay>),
     /// A fully-assembled tool call the model wants to make.
     ToolCall {
         id: String,

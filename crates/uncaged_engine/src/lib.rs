@@ -36,6 +36,7 @@ mod model;
 mod models;
 mod proto;
 mod providers;
+mod reasoning;
 mod request_parse;
 mod system_prompt;
 mod tools;

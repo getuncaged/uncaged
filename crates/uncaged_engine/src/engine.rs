@@ -7,6 +7,7 @@
 //! a fresh request, which is just another call into here.
 
 use std::collections::HashSet;
+use std::time::SystemTime;
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -154,10 +155,51 @@ async fn drive(
     // with their calls by id, and some backends number calls per response, so
     // they reuse ids ("run_shell_command:1") from turn to turn.
     let mut tool_call_ids = used_tool_call_ids(&conversation);
+    // The reasoning block streaming now, if any: its message and when it began.
+    let mut open_reasoning: Option<(String, SystemTime)> = None;
 
     let mut events = provider.stream(conversation);
     while let Some(event) = events.next().await {
         match event {
+            ProviderEvent::ReasoningDelta(delta) => {
+                if delta.is_empty() {
+                    continue;
+                }
+                let action = match &open_reasoning {
+                    Some((message_id, _)) => wire::append_reasoning(&task_id, message_id, &delta),
+                    None => {
+                        let message_id = request_parse::new_id();
+                        let message =
+                            wire::agent_reasoning_message(&message_id, &delta, &request_id);
+                        open_reasoning = Some((message_id, SystemTime::now()));
+                        wire::add_message(&task_id, message)
+                    }
+                };
+                let _ = tx.unbounded_send(Ok(wire::client_actions(vec![action])));
+            }
+            ProviderEvent::ReasoningEnd(replay) => {
+                // A block with no text (omitted or redacted) still gets a
+                // message: it carries what's needed to send the block back.
+                let mut actions = Vec::new();
+                let (message_id, started) = open_reasoning.take().unwrap_or_else(|| {
+                    let message_id = request_parse::new_id();
+                    actions.push(wire::add_message(
+                        &task_id,
+                        wire::agent_reasoning_message(&message_id, "", &request_id),
+                    ));
+                    (message_id, SystemTime::now())
+                });
+                let server_data = replay
+                    .map(|replay| replay.to_server_data())
+                    .unwrap_or_default();
+                actions.push(wire::finish_reasoning(
+                    &task_id,
+                    &message_id,
+                    started.elapsed().unwrap_or_default(),
+                    server_data,
+                ));
+                let _ = tx.unbounded_send(Ok(wire::client_actions(actions)));
+            }
             ProviderEvent::TextDelta(delta) => {
                 if delta.is_empty() {
                     continue;
@@ -220,6 +262,17 @@ async fn drive(
                 return;
             }
         }
+    }
+
+    // A reasoning block the provider never closed is shown as finished, but
+    // can't be replayed.
+    if let Some((message_id, started)) = open_reasoning {
+        let _ = tx.unbounded_send(Ok(wire::client_actions(vec![wire::finish_reasoning(
+            &task_id,
+            &message_id,
+            started.elapsed().unwrap_or_default(),
+            String::new(),
+        )])));
     }
 
     // 4. Finish.

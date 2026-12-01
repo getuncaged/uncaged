@@ -8,6 +8,8 @@
 
 use serde_json::Value;
 
+use crate::reasoning::{Reasoning, ReasoningReplay};
+
 /// A single turn in the neutral conversation, already coalesced so that an
 /// assistant turn carries both its text and any tool calls, and tool results
 /// are grouped — the shape both Anthropic and OpenAI expect.
@@ -15,10 +17,13 @@ use serde_json::Value;
 pub enum NeutralMsg {
     /// Something the user (or Warp, on the user's behalf) said.
     User(String),
-    /// What the model produced last turn: optional prose plus zero or more tool calls.
+    /// What the model produced last turn: optional prose plus zero or more
+    /// tool calls, and the reasoning blocks to send back with them, in the
+    /// order the model produced them.
     Assistant {
         text: Option<String>,
         tool_uses: Vec<ToolUse>,
+        reasoning: Vec<Reasoning>,
     },
     /// Results of tool calls the client executed locally, paired by id.
     ToolResults(Vec<ToolResult>),
@@ -84,6 +89,7 @@ impl Conversation {
             _ => self.messages.push(NeutralMsg::Assistant {
                 text: Some(text.into()),
                 tool_uses: Vec::new(),
+                reasoning: Vec::new(),
             }),
         }
     }
@@ -94,6 +100,36 @@ impl Conversation {
             _ => self.messages.push(NeutralMsg::Assistant {
                 text: None,
                 tool_uses: vec![tool_use],
+                reasoning: Vec::new(),
+            }),
+        }
+    }
+
+    /// Adds a reasoning block to the assistant turn, after the tool calls the
+    /// turn already has (the task keeps messages in the order the model
+    /// produced them).
+    pub fn push_reasoning(&mut self, text: impl Into<String>, replay: ReasoningReplay) {
+        let text = text.into();
+        match self.messages.last_mut() {
+            Some(NeutralMsg::Assistant {
+                text: turn_text,
+                tool_uses,
+                reasoning,
+            }) => reasoning.push(Reasoning {
+                text,
+                replay,
+                after_tool_uses: tool_uses.len(),
+                after_text: turn_text.is_some(),
+            }),
+            _ => self.messages.push(NeutralMsg::Assistant {
+                text: None,
+                tool_uses: Vec::new(),
+                reasoning: vec![Reasoning {
+                    text,
+                    replay,
+                    after_tool_uses: 0,
+                    after_text: false,
+                }],
             }),
         }
     }
@@ -121,7 +157,11 @@ pub fn answer_tool_calls(messages: Vec<NeutralMsg>) -> Vec<NeutralMsg> {
     let mut messages = messages.into_iter().peekable();
     while let Some(message) = messages.next() {
         match message {
-            NeutralMsg::Assistant { text, tool_uses } if !tool_uses.is_empty() => {
+            NeutralMsg::Assistant {
+                text,
+                tool_uses,
+                reasoning,
+            } if !tool_uses.is_empty() => {
                 let mut recorded = match messages
                     .next_if(|m| matches!(m, NeutralMsg::ToolResults(_)))
                 {
@@ -151,7 +191,11 @@ pub fn answer_tool_calls(messages: Vec<NeutralMsg>) -> Vec<NeutralMsg> {
                         orphan.id
                     );
                 }
-                out.push(NeutralMsg::Assistant { text, tool_uses });
+                out.push(NeutralMsg::Assistant {
+                    text,
+                    tool_uses,
+                    reasoning,
+                });
                 out.push(NeutralMsg::ToolResults(results));
             }
             NeutralMsg::ToolResults(results) => {
