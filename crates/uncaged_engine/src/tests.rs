@@ -240,6 +240,49 @@ fn passive_suggestion_request_prompts_for_a_tool_call() {
     );
 }
 
+/// An ordinary turn doesn't offer `suggest_prompt`, even when the client
+/// supports it: the client would hold the turn open until the user acted on
+/// the chip (#89).
+#[test]
+fn an_ordinary_turn_does_not_offer_suggest_prompt() {
+    use api::request::input::{UserInputs, user_inputs};
+
+    let request = api::Request {
+        input: Some(api::request::Input {
+            r#type: Some(api::request::input::Type::UserInputs(UserInputs {
+                inputs: vec![user_inputs::UserInput {
+                    input: Some(user_inputs::user_input::Input::UserQuery(
+                        api::request::input::UserQuery {
+                            query: "what's in this folder?".into(),
+                            ..Default::default()
+                        },
+                    )),
+                }],
+            })),
+            ..Default::default()
+        }),
+        settings: Some(api::request::Settings {
+            supported_tools: vec![
+                api::ToolType::RunShellCommand as i32,
+                api::ToolType::SuggestPrompt as i32,
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let registry = ToolRegistry::build(&request, false);
+    let names: Vec<&str> = registry.specs.iter().map(|s| s.name.as_str()).collect();
+    assert!(
+        names.contains(&"run_shell_command"),
+        "the turn's other tools are missing: {names:?}"
+    );
+    assert!(
+        !names.contains(&"suggest_prompt"),
+        "suggest_prompt offered on an ordinary turn: {names:?}"
+    );
+}
+
 #[test]
 fn encode_apply_file_diffs() {
     let registry = ToolRegistry::build(&api::Request::default(), false);
@@ -3437,8 +3480,9 @@ fn reasoning_messages(messages: &[api::Message]) -> Vec<&api::Message> {
 
 #[tokio::test]
 async fn reasoning_is_shown_kept_in_the_task_and_replayed_with_its_tool_call() {
-    use crate::providers::ProviderEvent;
     use prost::Message as _;
+
+    use crate::providers::ProviderEvent;
 
     let replay = anthropic_thinking("EqQBCgIYAhIM1gbcDa9GJwZA");
     let reply = vec![
