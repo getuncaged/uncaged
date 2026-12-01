@@ -56,15 +56,26 @@ fn reads_the_thought_level_and_model_options() {
     let config = parse(&session_new_result());
     let thought = config.thought_level.expect("a thought_level option");
     assert_eq!(thought.id, "reasoning_effort");
-    assert_eq!(thought.current_value, "default");
+    assert_eq!(thought.current_value.as_deref(), Some("default"));
     // The agent's own "default" is Default already, so it isn't a level.
     assert_eq!(thought.values, ["low", "medium", "high"]);
     assert_eq!(thought.levels(), ["low", "medium", "high"]);
 
     let model = config.model.expect("a model option");
     assert_eq!(model.id, "model");
-    assert_eq!(model.current_value, "gpt-5-codex");
+    assert_eq!(model.current_value.as_deref(), Some("gpt-5-codex"));
     assert_eq!(model.values, ["gpt-5-codex", "gpt-5"]);
+}
+
+#[test]
+fn a_missing_current_value_is_unknown_not_empty() {
+    let config = AgentConfig::parse(Some(&json!([{
+        "id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+        "options": [{ "value": "low" }, { "value": "high" }]
+    }])));
+    let thought = config.thought_level.expect("a thought_level option");
+    assert_eq!(thought.current_value, None);
+    assert_eq!(thought.values, ["low", "high"]);
 }
 
 #[test]
@@ -159,7 +170,7 @@ fn values_that_mean_default_merge_into_default() {
 fn the_value_sent_is_the_choice_in_the_agents_spelling() {
     let option = SelectOption {
         id: "effort".into(),
-        current_value: "Medium".into(),
+        current_value: Some("Medium".into()),
         values: vec!["Low".into(), "Medium".into(), "High".into()],
     };
     assert_eq!(option.levels(), ["low", "medium", "high"]);

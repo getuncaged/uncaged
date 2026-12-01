@@ -373,7 +373,7 @@ fn a_cli_agent_takes_its_advertised_levels_and_an_http_connection_its_discovered
         &crate::acp_config::AgentConfig {
             thought_level: Some(crate::acp_config::SelectOption {
                 id: "reasoning_effort".into(),
-                current_value: "medium".into(),
+                current_value: Some("medium".into()),
                 values: vec!["low".into(), "medium".into(), "high".into()],
             }),
             model: None,

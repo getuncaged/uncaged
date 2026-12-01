@@ -54,7 +54,8 @@ struct AcpSession {
     /// The session config options the agent advertised, as of its latest answer.
     config: AgentConfig,
     /// The thought-level option's value when the session opened, put back when the
-    /// choice returns to Default.
+    /// choice returns to Default. `None` when the agent didn't report one: then
+    /// nothing is put back.
     initial_thought_level: Option<String>,
     /// Monotonic JSON-RPC request id — must keep climbing for the life of the
     /// session so responses can be matched unambiguously.
@@ -326,7 +327,7 @@ impl AcpProvider {
             initial_thought_level: config
                 .thought_level
                 .as_ref()
-                .map(|option| option.current_value.clone()),
+                .and_then(|option| option.current_value.clone()),
             config,
             next_id: 3,
         };
@@ -355,7 +356,7 @@ impl AcpProvider {
             .filter(|option| option.values.iter().any(|value| value == model))
             .map(|option| (option.id.clone(), option.current_value.clone()));
         match option {
-            Some((_, current)) if current == model => {}
+            Some((_, current)) if current.as_deref() == Some(model) => {}
             Some((config_id, _)) => {
                 set_config_option(session, &config_id, model, tx).await;
                 self.remember_options(session);

@@ -385,6 +385,36 @@ done
     }
 
     #[tokio::test]
+    async fn back_to_default_sends_nothing_when_the_agent_never_said_its_value() {
+        // A thought-level option without a `currentValue`.
+        let agent = FakeAgent::new(json!([{
+            "id": "reasoning_effort", "name": "Reasoning effort",
+            "category": "thought_level", "type": "select",
+            "options": [
+                { "value": "low", "name": "Low" },
+                { "value": "medium", "name": "Medium" }
+            ]
+        }]));
+        let turns = Turns::new("acp-tests-no-current-value");
+        let at_medium = provider(&agent, AcpEffort::ConfigOption, Some("medium"));
+        turns.run(&at_medium).await;
+        let at_default = AcpProvider {
+            effort: None,
+            ..at_medium.clone()
+        };
+        turns.run(&at_default).await;
+
+        // The level was set; going back to Default has no value to put back, so
+        // nothing is sent (not an empty value).
+        let values: Vec<Value> = agent
+            .params_of("session/set_config_option")
+            .into_iter()
+            .map(|params| params["value"].clone())
+            .collect();
+        assert_eq!(values, [json!("medium")]);
+    }
+
+    #[tokio::test]
     async fn a_model_the_option_does_not_offer_goes_through_set_model() {
         let agent = FakeAgent::new(codex_like_options());
         let turns = Turns::new("acp-tests-unlisted-model");

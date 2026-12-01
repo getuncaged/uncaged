@@ -37,8 +37,9 @@ pub const MODEL: &str = "model";
 pub struct SelectOption {
     /// The option's id, sent back as `configId`.
     pub id: String,
-    /// The value the agent runs with until it's changed.
-    pub current_value: String,
+    /// The value the agent runs with until it's changed; `None` when the agent
+    /// didn't say, so it can't be put back.
+    pub current_value: Option<String>,
     /// The values the agent offers, in its order. For a thought level, without a
     /// value that itself means the agent's default, which is Default already.
     pub values: Vec<String>,
@@ -110,8 +111,7 @@ fn select_option(option: &Value, merge_default: bool) -> Option<SelectOption> {
     let current_value = option
         .get("currentValue")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+        .map(str::to_string);
     let mut values = Vec::new();
     for entry in option.get("options")?.as_array()? {
         // A group holds its own flat list; a flat entry is a value.
