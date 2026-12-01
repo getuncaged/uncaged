@@ -8,9 +8,9 @@ use futures::stream::BoxStream;
 use serde_json::{Value, json};
 
 use super::sse::SseDecoder;
-use super::{Provider, ProviderEvent, effort_fallback};
-use crate::config::Effort;
+use super::{Provider, ProviderEvent, effort_fallback, request_effort};
 use crate::model::{Conversation, NeutralMsg};
+use crate::replay_gate::{EffortShape, GateWire};
 
 #[derive(Clone)]
 pub struct AnthropicProvider {
@@ -18,7 +18,7 @@ pub struct AnthropicProvider {
     pub model: String,
     pub base_url: String,
     pub max_tokens: u32,
-    pub effort: Option<Effort>,
+    pub effort: Option<String>,
 }
 
 impl Provider for AnthropicProvider {
@@ -35,6 +35,23 @@ impl Provider for AnthropicProvider {
 }
 
 impl AnthropicProvider {
+    /// The Messages request body. `effort` is the level to send, already past
+    /// the replay gate; `None` leaves the body as it was before effort.
+    fn request_body(&self, conversation: &Conversation, effort: Option<&str>) -> Value {
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "system": conversation.system_prompt,
+            "messages": build_messages(&conversation.messages),
+            "tools": build_tools(conversation),
+            "stream": true,
+        });
+        if let Some(effort) = effort {
+            body["output_config"] = json!({ "effort": effort });
+        }
+        body
+    }
+
     async fn send(&self, body: &Value) -> anyhow::Result<reqwest::Response> {
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
         Ok(reqwest::Client::new()
@@ -52,20 +69,14 @@ impl AnthropicProvider {
         conversation: Conversation,
         tx: &mpsc::UnboundedSender<ProviderEvent>,
     ) -> anyhow::Result<()> {
-        let mut body = json!({
-            "model": self.model,
-            "max_tokens": self.max_tokens,
-            "system": conversation.system_prompt,
-            "messages": build_messages(&conversation.messages),
-            "tools": build_tools(&conversation),
-            "stream": true,
-        });
-        let effort = self
-            .effort
-            .filter(|_| !effort_fallback::known_unsupported(&self.base_url, &self.model));
-        if let Some(effort) = effort {
-            body["output_config"] = json!({ "effort": effort.anthropic_value() });
-        }
+        let effort = request_effort(
+            self.effort.as_deref(),
+            GateWire::Anthropic,
+            EffortShape::OutputConfigEffort,
+            &self.base_url,
+            &self.model,
+        );
+        let mut body = self.request_body(&conversation, effort.as_deref());
 
         let mut response = self.send(&body).await?;
         if !response.status().is_success() {

@@ -50,18 +50,79 @@ pub struct ConnectionView {
     /// or custom endpoints).
     pub models: Vec<String>,
     pub cli_command: Vec<String>,
-    /// How hard the model thinks, as the engine's value ("low" … "max"); `None` is the
-    /// model's own default.
-    pub effort: Option<String>,
-    /// The effort levels this connection's wire accepts, as `(value, label)`. Empty for a CLI
-    /// agent, which picks its own.
-    pub effort_levels: Vec<(String, String)>,
+    /// The connection's effort, resolved for its current model.
+    pub effort: EffortView,
+    /// The editor's manual **Effort levels**, as saved.
+    pub manual_effort_levels: Vec<String>,
     pub needs_key: bool,
     pub local: bool,
     /// "Ready" | "Needs key" | "Incomplete".
     pub status: String,
     pub usable: bool,
     pub is_active: bool,
+}
+
+/// A connection's effort for its current model, as the picker and editor show it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EffortView {
+    /// The saved choice, in the provider's own name ("high", "xhigh", …); `None` is
+    /// Default, which sends nothing. Kept across model switches.
+    pub saved: Option<String>,
+    /// How the saved choice shows ("XHigh"), or "Default".
+    pub saved_label: String,
+    /// The levels the current model supports, in order, as `(value, label)`. Empty when
+    /// none are known.
+    pub levels: Vec<(String, String)>,
+    /// Whether `levels` came from the connection's manual field.
+    pub manual: bool,
+    /// The level sent for the current model; `None` sends nothing.
+    pub effective: Option<String>,
+    /// How the sent level shows ("High"), or "Default".
+    pub effective_label: String,
+    /// The saved choice isn't supported by the current model, so `effective` is lower.
+    pub adjusted: bool,
+    /// Effort isn't sent to this model yet: it needs its reasoning replayed in tool loops,
+    /// and its request shape hasn't passed a tool loop (the replay gate, #74).
+    pub held_back: bool,
+}
+
+impl EffortView {
+    /// Whether the picker offers an effort menu: the model has known levels, and effort
+    /// isn't held back for it.
+    pub fn offered(&self) -> bool {
+        !self.levels.is_empty() && !self.held_back
+    }
+
+    /// The label of a level value, or "Default" for `None`.
+    pub fn label_of(&self, value: Option<&str>) -> String {
+        match value {
+            None => DEFAULT_EFFORT_LABEL.to_string(),
+            Some(value) => self
+                .levels
+                .iter()
+                .find(|(level, _)| level == value)
+                .map(|(_, label)| label.clone())
+                .unwrap_or_else(|| value.to_string()),
+        }
+    }
+}
+
+/// How Default (send nothing) shows in the picker and editor.
+pub const DEFAULT_EFFORT_LABEL: &str = "Default";
+
+/// The fields the connection editor saves.
+#[derive(Clone, Debug, Default)]
+pub struct ConnectionEdit {
+    pub label: String,
+    pub base_url: String,
+    pub model: String,
+    /// `Some(non-empty)` sets the key, `Some("")` keeps the stored one, `None` clears it.
+    pub api_key: Option<String>,
+    pub cli_command: Vec<String>,
+    /// The effort choice; `None` is Default.
+    pub effort: Option<String>,
+    /// The manual **Effort levels**; empty for none.
+    pub effort_levels: Vec<String>,
 }
 
 // ── provider branding ───────────────────────────────────────────────────────
@@ -157,7 +218,7 @@ pub fn set_engine_active_for_test(active: Option<bool>) {
 // ── native implementation ───────────────────────────────────────────────────
 #[cfg(not(target_family = "wasm"))]
 mod imp {
-    use super::{CatalogSection, ConnectionView, PresetView};
+    use super::{CatalogSection, ConnectionEdit, ConnectionView, EffortView, PresetView};
 
     /// Whether the local Uncaged engine is configured and active.
     pub fn engine_active() -> bool {
@@ -238,12 +299,6 @@ mod imp {
         if !c.model.trim().is_empty() && !models.iter().any(|m| m == &c.model) {
             models.insert(0, c.model.clone());
         }
-        let effort_value = |effort: uncaged_engine::Effort| {
-            serde_json::to_value(effort)
-                .ok()
-                .and_then(|value| value.as_str().map(str::to_string))
-                .unwrap_or_default()
-        };
         ConnectionView {
             id: c.id.clone(),
             preset: c.preset.clone(),
@@ -254,16 +309,82 @@ mod imp {
             model: c.model.clone(),
             models,
             cli_command: c.cli_command.clone(),
-            effort: c.effort.map(effort_value),
-            effort_levels: uncaged_engine::Effort::levels_for(&c.wire, &c.preset)
-                .iter()
-                .map(|&effort| (effort_value(effort), effort.label().to_string()))
-                .collect(),
+            effort: effort_view_of(c.effort_state(None)),
+            manual_effort_levels: c.effort_levels.clone(),
             needs_key: c.needs_key,
             local: c.local,
             status: c.status().to_string(),
             usable: c.usable(),
             is_active: active_id == Some(c.id.as_str()),
+        }
+    }
+
+    fn effort_label(level: Option<&str>) -> String {
+        level
+            .map(uncaged_engine::effort_label)
+            .unwrap_or_else(|| super::DEFAULT_EFFORT_LABEL.to_string())
+    }
+
+    fn effort_view_of(state: uncaged_engine::EffortState) -> EffortView {
+        EffortView {
+            saved_label: effort_label(state.saved.as_deref()),
+            levels: state
+                .levels
+                .iter()
+                .map(|level| (level.clone(), uncaged_engine::effort_label(level)))
+                .collect(),
+            manual: state.source == Some(uncaged_engine::LevelSource::Manual),
+            effective_label: effort_label(state.effective.as_deref()),
+            saved: state.saved,
+            effective: state.effective,
+            adjusted: state.adjusted,
+            held_back: state.held_back,
+        }
+    }
+
+    /// The effort the editor shows while it's being filled in: what a connection from
+    /// `preset` over `wire` to `base_url`, running `model` with `saved` and the manual
+    /// levels typed so far, would offer and send.
+    pub fn effort_view(
+        preset: &str,
+        wire: &str,
+        base_url: &str,
+        model: &str,
+        saved: Option<&str>,
+        manual_levels: &[String],
+    ) -> EffortView {
+        effort_view_of(uncaged_engine::resolve_effort(
+            &uncaged_engine::EffortInputs {
+                wire,
+                preset,
+                base_url,
+                model: model.trim(),
+                saved,
+                manual: manual_levels,
+                discovered: None,
+            },
+        ))
+    }
+
+    /// Parse the editor's **Effort levels** field (`low, medium, high`).
+    pub fn parse_effort_levels(text: &str) -> Vec<String> {
+        uncaged_engine::parse_effort_levels(text)
+    }
+
+    /// The **Effort levels** field's text for a saved list.
+    pub fn format_effort_levels(levels: &[String]) -> String {
+        uncaged_engine::format_effort_levels(levels)
+    }
+
+    fn connection_fields(edit: ConnectionEdit) -> uncaged_engine::ConnectionFields {
+        uncaged_engine::ConnectionFields {
+            label: edit.label,
+            base_url: edit.base_url,
+            model: edit.model,
+            api_key: edit.api_key,
+            cli_command: edit.cli_command,
+            effort: edit.effort,
+            effort_levels: edit.effort_levels,
         }
     }
 
@@ -305,26 +426,10 @@ mod imp {
 
     /// Add a connection from a preset with the editor's fields, in one write.
     /// Returns its id and whether it became active (only if it can run).
-    pub fn add_configured(
-        preset_id: &str,
-        label: String,
-        base_url: String,
-        model: String,
-        api_key: String,
-        cli_command: Vec<String>,
-    ) -> Result<(String, bool), String> {
-        let result = uncaged_engine::add_configured_connection(
-            preset_id,
-            uncaged_engine::ConnectionFields {
-                label,
-                base_url,
-                model,
-                api_key: Some(api_key),
-                cli_command,
-            },
-        )
-        .map(|added| (added.id, added.active))
-        .map_err(|e| e.to_string());
+    pub fn add_configured(preset_id: &str, edit: ConnectionEdit) -> Result<(String, bool), String> {
+        let result = uncaged_engine::add_configured_connection(preset_id, connection_fields(edit))
+            .map(|added| (added.id, added.active))
+            .map_err(|e| e.to_string());
         super::invalidate_active_provider_icon();
         result
     }
@@ -347,29 +452,23 @@ mod imp {
     /// `Some(non-empty)` replaces the stored key and `Some("")` keeps it.
     /// Returns true if the stored key was dropped because the URL moved to a
     /// different server.
-    pub fn update(
-        id: &str,
-        label: String,
-        base_url: String,
-        model: String,
-        api_key: Option<String>,
-        cli_command: Vec<String>,
-    ) -> Result<bool, String> {
-        let result =
-            uncaged_engine::update_connection(id, label, base_url, model, api_key, cli_command)
-                .map(|outcome| outcome.key_cleared)
-                .map_err(|e| e.to_string());
+    pub fn update(id: &str, edit: ConnectionEdit) -> Result<bool, String> {
+        let result = uncaged_engine::update_connection(id, connection_fields(edit))
+            .map(|outcome| outcome.key_cleared)
+            .map_err(|e| e.to_string());
         super::invalidate_active_provider_icon();
         result
     }
-    /// Set how hard the connection's model thinks; `None` restores the model's default.
+    /// Switch a connection to another model, keeping everything else (its effort choice
+    /// included, so switching back restores it).
+    pub fn set_model(id: &str, model: &str) -> Result<(), String> {
+        let result = uncaged_engine::set_connection_model(id, model).map_err(|e| e.to_string());
+        super::invalidate_active_provider_icon();
+        result
+    }
+    /// Set how hard the connection's model thinks: a level name, or `None` (Default),
+    /// which sends nothing.
     pub fn set_effort(id: &str, effort: Option<&str>) -> Result<(), String> {
-        let effort = effort
-            .map(|value| {
-                serde_json::from_value::<uncaged_engine::Effort>(serde_json::json!(value))
-                    .map_err(|e| e.to_string())
-            })
-            .transpose()?;
         uncaged_engine::set_connection_effort(id, effort).map_err(|e| e.to_string())
     }
     /// Ask the connection's provider which models it serves and remember the answer, so
@@ -388,10 +487,26 @@ mod imp {
 
 #[cfg(target_family = "wasm")]
 mod imp {
-    use super::{CatalogSection, ConnectionView};
+    use super::{CatalogSection, ConnectionEdit, ConnectionView, EffortView};
 
     pub fn engine_active() -> bool {
         false
+    }
+    pub fn effort_view(
+        _preset: &str,
+        _wire: &str,
+        _base_url: &str,
+        _model: &str,
+        _saved: Option<&str>,
+        _manual_levels: &[String],
+    ) -> EffortView {
+        EffortView::default()
+    }
+    pub fn parse_effort_levels(_text: &str) -> Vec<String> {
+        Vec::new()
+    }
+    pub fn format_effort_levels(levels: &[String]) -> String {
+        levels.join(", ")
     }
     pub fn catalog_sections() -> Vec<CatalogSection> {
         Vec::new()
@@ -410,11 +525,7 @@ mod imp {
     }
     pub fn add_configured(
         _preset_id: &str,
-        _label: String,
-        _base_url: String,
-        _model: String,
-        _api_key: String,
-        _cli_command: Vec<String>,
+        _edit: ConnectionEdit,
     ) -> Result<(String, bool), String> {
         Err("The local engine is not available on this build.".to_string())
     }
@@ -424,14 +535,10 @@ mod imp {
     pub fn remove(_id: &str) -> Result<(), String> {
         Err("The local engine is not available on this build.".to_string())
     }
-    pub fn update(
-        _id: &str,
-        _label: String,
-        _base_url: String,
-        _model: String,
-        _api_key: Option<String>,
-        _cli_command: Vec<String>,
-    ) -> Result<bool, String> {
+    pub fn update(_id: &str, _edit: ConnectionEdit) -> Result<bool, String> {
+        Err("The local engine is not available on this build.".to_string())
+    }
+    pub fn set_model(_id: &str, _model: &str) -> Result<(), String> {
         Err("The local engine is not available on this build.".to_string())
     }
     pub fn set_effort(_id: &str, _effort: Option<&str>) -> Result<(), String> {
@@ -443,6 +550,11 @@ mod imp {
 }
 
 pub use imp::{
-    activate, add_configured, catalog_sections, connect, connections, discover_models,
-    engine_active, preset_allows_multiple, preset_seed, remove, set_effort, update,
+    activate, add_configured, catalog_sections, connect, connections, discover_models, effort_view,
+    engine_active, format_effort_levels, parse_effort_levels, preset_allows_multiple, preset_seed,
+    remove, set_effort, set_model, update,
 };
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "uncaged_tests.rs"]
+mod tests;

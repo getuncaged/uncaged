@@ -26,7 +26,8 @@ use uncaged_ui::{
 };
 
 use super::custom_inference_modal::{
-    CustomEndpointModal, CustomEndpointModalEvent, CustomEndpointModalViewState, EndpointKind,
+    CustomEndpointModal, CustomEndpointModalEvent, CustomEndpointModalViewState, EffortChoice,
+    EffortContext, EndpointKind,
 };
 use super::execution_profile_view::{ExecutionProfileView, ExecutionProfileViewEvent};
 use super::settings_page::{
@@ -126,6 +127,17 @@ enum PendingUncagedConnection {
     Existing(String),
     /// An unsaved draft of a catalog preset, added to the roster on Save.
     New(String),
+}
+
+/// The connection editor's fields, as its Save sends them.
+struct UncagedEditorFields<'a> {
+    name: &'a str,
+    /// The base URL, or a CLI agent's command line.
+    url: &'a str,
+    /// Blank keeps whatever key is stored.
+    api_key: &'a str,
+    models: &'a [(String, Option<String>, Option<String>)],
+    effort: &'a EffortChoice,
 }
 
 /// Leading brand-icon size for connection rows and gallery tiles (kept
@@ -1856,6 +1868,15 @@ impl AISettingsPageView {
         self.custom_endpoint_modal_state.set_kind(kind, ctx);
         self.custom_endpoint_modal_state
             .prefill(Some(&synthetic), Some(0), ctx);
+        self.custom_endpoint_modal_state.set_effort(
+            EffortContext {
+                preset: conn.preset.clone(),
+                wire: conn.wire.clone(),
+            },
+            conn.effort.saved.clone(),
+            &conn.manual_effort_levels,
+            ctx,
+        );
         self.custom_endpoint_modal_state.open(ctx);
         ctx.emit(AISettingsPageEvent::ShowModal);
         ctx.notify();
@@ -1868,12 +1889,16 @@ impl AISettingsPageView {
     fn commit_uncaged_connection(
         &mut self,
         pending: &PendingUncagedConnection,
-        name: &str,
-        url: &str,
-        api_key: &str,
-        models: &[(String, Option<String>, Option<String>)],
+        fields: UncagedEditorFields<'_>,
         ctx: &mut ViewContext<Self>,
     ) {
+        let UncagedEditorFields {
+            name,
+            url,
+            api_key,
+            models,
+            effort,
+        } = fields;
         let model = models
             .first()
             .map(|(n, _, _)| n.clone())
@@ -1899,18 +1924,19 @@ impl AISettingsPageView {
         } else {
             (url.to_string(), Vec::new())
         };
+        // `Some("")` is the roster's "keep the stored key" sentinel (unused for CLI).
+        let edit = crate::uncaged::ConnectionEdit {
+            label: name.to_string(),
+            base_url,
+            model,
+            api_key: Some(api_key.to_string()),
+            cli_command,
+            effort: effort.effort.clone(),
+            effort_levels: effort.levels.clone(),
+        };
         let result = match pending {
             PendingUncagedConnection::Existing(id) => {
-                // `Some("")` is the roster's "keep the stored key" sentinel (unused for CLI).
-                crate::uncaged::update(
-                    id,
-                    name.to_string(),
-                    base_url,
-                    model,
-                    Some(api_key.to_string()),
-                    cli_command,
-                )
-                .and_then(|key_cleared| {
+                crate::uncaged::update(id, edit).and_then(|key_cleared| {
                     let usable = crate::uncaged::connections()
                         .iter()
                         .any(|c| &c.id == id && c.usable);
@@ -1920,15 +1946,9 @@ impl AISettingsPageView {
                     Ok((usable, key_cleared))
                 })
             }
-            PendingUncagedConnection::New(preset_id) => crate::uncaged::add_configured(
-                preset_id,
-                name.to_string(),
-                base_url,
-                model,
-                api_key.to_string(),
-                cli_command,
-            )
-            .map(|(_, active)| (active, false)),
+            PendingUncagedConnection::New(preset_id) => {
+                crate::uncaged::add_configured(preset_id, edit).map(|(_, active)| (active, false))
+            }
         };
         match result {
             Ok((true, _)) => {
@@ -2012,28 +2032,32 @@ impl AISettingsPageView {
                 url,
                 api_key,
                 models,
+                effort,
+            }
+            | CustomEndpointModalEvent::SaveEndpoint {
+                name,
+                url,
+                api_key,
+                models,
+                effort,
+                ..
             } => {
                 // Uncaged has no custom inference entitlement, so the modal only
                 // configures roster connections.
                 match self.pending_uncaged_connection.clone() {
                     Some(pending) => {
-                        self.commit_uncaged_connection(&pending, name, url, api_key, models, ctx)
+                        let fields = UncagedEditorFields {
+                            name,
+                            url,
+                            api_key,
+                            models,
+                            effort,
+                        };
+                        self.commit_uncaged_connection(&pending, fields, ctx)
                     }
                     None => self.hide_custom_endpoint_modal(ctx),
                 }
             }
-            CustomEndpointModalEvent::SaveEndpoint {
-                name,
-                url,
-                api_key,
-                models,
-                ..
-            } => match self.pending_uncaged_connection.clone() {
-                Some(pending) => {
-                    self.commit_uncaged_connection(&pending, name, url, api_key, models, ctx)
-                }
-                None => self.hide_custom_endpoint_modal(ctx),
-            },
             CustomEndpointModalEvent::RemoveEndpoint { .. } => {
                 match self.pending_uncaged_connection.clone() {
                     Some(PendingUncagedConnection::Existing(id)) => {

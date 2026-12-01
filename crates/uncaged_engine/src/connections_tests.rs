@@ -50,6 +50,7 @@ fn usable_rules() {
         cli_command: vec!["claude-code-acp".into()],
         max_tokens: 8192,
         effort: None,
+        effort_levels: vec![],
         needs_key: false,
         local: true,
     };
@@ -70,6 +71,7 @@ fn usable_rules() {
         cli_command: vec![],
         max_tokens: 8192,
         effort: None,
+        effort_levels: vec![],
         needs_key: true,
         local: false,
     };
@@ -95,6 +97,7 @@ fn to_provider_maps_each_wire() {
         cli_command: vec![],
         max_tokens: 4096,
         effort: None,
+        effort_levels: vec![],
         needs_key: true,
         local: false,
     };
@@ -124,6 +127,7 @@ fn to_provider_maps_each_wire() {
         cli_command: vec!["gemini".into(), "--experimental-acp".into()],
         max_tokens: 8192,
         effort: None,
+        effort_levels: vec![],
         needs_key: false,
         local: true,
     };
@@ -175,11 +179,13 @@ fn roster_flow_projects_active_into_engine_json() {
     // Configure it -> becomes usable -> projected as Anthropic.
     connections::update(
         "anthropic",
-        "My Claude".into(),
-        String::new(),
-        "claude-opus-4-8".into(),
-        Some("sk-ant-live".into()),
-        vec![],
+        fields(
+            "My Claude".into(),
+            String::new(),
+            "claude-opus-4-8".into(),
+            Some("sk-ant-live".into()),
+            vec![],
+        ),
     )
     .unwrap();
     let engine = config::read_persisted().expect("engine.json rewritten once usable");
@@ -224,11 +230,13 @@ fn cli_connection_round_trips_edited_command() {
         .collect();
     connections::update(
         &id,
-        "My Claude".into(),
-        String::new(),
-        "opus".into(),
-        Some(String::new()),
-        edited.clone(),
+        fields(
+            "My Claude".into(),
+            String::new(),
+            "opus".into(),
+            Some(String::new()),
+            edited.clone(),
+        ),
     )
     .unwrap();
 
@@ -358,14 +366,14 @@ fn set_effort_projects_into_engine_json() {
     isolate();
     let id = connections::add("lmstudio").unwrap();
 
-    connections::set_effort(&id, Some(config::Effort::High)).unwrap();
+    connections::set_effort(&id, Some("high")).unwrap();
     assert_eq!(
-        connections::load().get(&id).unwrap().effort,
-        Some(config::Effort::High)
+        connections::load().get(&id).unwrap().effort.as_deref(),
+        Some("high")
     );
     match config::read_persisted().unwrap().provider {
         ProviderConfig::OpenAiCompatible { effort, .. } => {
-            assert_eq!(effort, Some(config::Effort::High))
+            assert_eq!(effort.as_deref(), Some("high"))
         }
         other => panic!("expected OpenAiCompatible, got {other:?}"),
     }
@@ -377,13 +385,183 @@ fn set_effort_projects_into_engine_json() {
     }
 }
 
+fn projected_effort() -> Option<String> {
+    match config::read_persisted().unwrap().provider {
+        ProviderConfig::Anthropic { effort, .. }
+        | ProviderConfig::OpenAiCompatible { effort, .. }
+        | ProviderConfig::Acp { effort, .. } => effort,
+    }
+}
+
+#[test]
+fn an_old_roster_loads_at_default_with_no_manual_levels() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let old = r#"{
+      "active_id": "claude-code",
+      "connections": [
+        {"id":"claude-code","preset":"claude-code","label":"Claude Code","wire":"cli","model":"sonnet","cli_command":["claude-code-acp"],"effort":"max","needs_key":false,"local":true},
+        {"id":"lmstudio","preset":"lmstudio","label":"LM Studio","wire":"openai_compatible","base_url":"http://localhost:1234/v1","model":"qwen","needs_key":false,"local":true}
+      ]
+    }"#;
+    std::fs::write(dir.join("connections.json"), old).unwrap();
+
+    let roster = connections::load();
+    let claude_code = roster.get("claude-code").unwrap();
+    assert_eq!(
+        claude_code.effort.as_deref(),
+        Some("max"),
+        "a saved level loads unchanged"
+    );
+    assert!(claude_code.effort_levels.is_empty());
+    let lmstudio = roster.get("lmstudio").unwrap();
+    assert_eq!(lmstudio.effort, None);
+    assert!(lmstudio.effort_levels.is_empty());
+}
+
+#[test]
+fn each_malformed_effort_field_falls_back_on_its_own() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let hand_edited = r#"{
+      "active_id": "a",
+      "connections": [
+        {"id":"a","preset":"custom","label":"A","wire":"openai_compatible","base_url":"http://gpu:8000/v1","model":"m","effort":7,"effort_levels":["low","high"]},
+        {"id":"b","preset":"custom","label":"B","wire":"openai_compatible","base_url":"http://gpu:8001/v1","model":"m","effort":"high","effort_levels":{"low":true}}
+      ]
+    }"#;
+    std::fs::write(dir.join("connections.json"), hand_edited).unwrap();
+
+    let roster = connections::load();
+    assert_eq!(roster.connections.len(), 2, "the rest of the roster loads");
+    let a = roster.get("a").unwrap();
+    assert_eq!(a.effort, None);
+    assert_eq!(a.effort_levels, vec!["low", "high"]);
+    let b = roster.get("b").unwrap();
+    assert_eq!(b.effort.as_deref(), Some("high"));
+    assert!(b.effort_levels.is_empty());
+}
+
+#[test]
+fn the_editor_saves_effort_and_manual_levels_and_a_round_trip_keeps_them() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    isolate();
+    let mut edit = custom_fields("vLLM", "http://gpu:8000/v1", "");
+    edit.effort = Some("Turbo".into());
+    edit.effort_levels = vec!["high".into(), "Turbo".into(), "low".into()];
+    let added = connections::add_configured("custom", edit).unwrap();
+
+    let conn = connections::load().get(&added.id).unwrap().clone();
+    assert_eq!(
+        conn.effort.as_deref(),
+        Some("Turbo"),
+        "unknown names stay verbatim"
+    );
+    assert_eq!(conn.effort_levels, vec!["low", "high", "Turbo"]);
+    assert_eq!(projected_effort().as_deref(), Some("Turbo"));
+
+    // Serializing and reading back keeps both fields.
+    let json = serde_json::to_string(&conn).unwrap();
+    let back: connections::Connection = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.effort, conn.effort);
+    assert_eq!(back.effort_levels, conn.effort_levels);
+
+    // A connection at Default with no levels writes neither field.
+    let plain =
+        connections::add_configured("custom", custom_fields("B", "http://b/v1", "")).unwrap();
+    let plain = serde_json::to_value(connections::load().get(&plain.id).unwrap()).unwrap();
+    assert!(plain.get("effort").is_none());
+    assert!(plain.get("effort_levels").is_none());
+}
+
+#[test]
+fn a_model_switch_keeps_the_choice_and_projects_the_step_down() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    isolate();
+    connections::add("openai").unwrap();
+    let mut edit = fields(
+        "OpenAI".into(),
+        "https://api.openai.com/v1".into(),
+        "gpt-5.2".into(),
+        Some("sk-test".into()),
+        vec![],
+    );
+    edit.effort = Some("xhigh".into());
+    connections::update("openai", edit).unwrap();
+    connections::set_active("openai").unwrap();
+    assert_eq!(projected_effort().as_deref(), Some("xhigh"));
+
+    connections::set_model("openai", "gpt-5").unwrap();
+    let conn = connections::load().get("openai").unwrap().clone();
+    assert_eq!(conn.model, "gpt-5");
+    assert_eq!(
+        conn.effort.as_deref(),
+        Some("xhigh"),
+        "the saved choice is kept"
+    );
+    assert_eq!(conn.base_url, "https://api.openai.com/v1");
+    assert_eq!(conn.api_key.as_deref(), Some("sk-test"));
+    assert_eq!(projected_effort().as_deref(), Some("high"));
+    let state = conn.effort_state(None);
+    assert!(state.adjusted);
+
+    // A model with no known levels sends nothing; switching back restores the choice.
+    connections::set_model("openai", "gpt-4o").unwrap();
+    assert_eq!(projected_effort(), None);
+    connections::set_model("openai", "gpt-5.2").unwrap();
+    assert_eq!(projected_effort().as_deref(), Some("xhigh"));
+}
+
+#[test]
+fn a_held_back_level_is_still_projected_for_the_request_builder_to_gate() {
+    // The gate is enforced where the request is built, not in `engine.json`, so a
+    // hand-edited `engine.json` can't get around it.
+    let _guard = ENV_LOCK.lock().unwrap();
+    isolate();
+    let mut edit = fields(
+        "DeepSeek".into(),
+        "https://api.deepseek.com/v1".into(),
+        "deepseek-reasoner".into(),
+        Some("sk-test".into()),
+        vec![],
+    );
+    edit.effort = Some("high".into());
+    let added = connections::add_configured("deepseek", edit).unwrap();
+    assert!(added.active);
+    assert_eq!(projected_effort().as_deref(), Some("high"));
+    let state = connections::load()
+        .get(&added.id)
+        .unwrap()
+        .effort_state(None);
+    assert!(state.held_back);
+}
+
 fn custom_fields(label: &str, url: &str, key: &str) -> connections::ConnectionFields {
+    fields(
+        label.into(),
+        url.into(),
+        "qwen".into(),
+        Some(key.into()),
+        vec![],
+    )
+}
+
+/// The editor's fields, with effort left at Default and no manual levels.
+fn fields(
+    label: String,
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+    cli_command: Vec<String>,
+) -> connections::ConnectionFields {
     connections::ConnectionFields {
-        label: label.into(),
-        base_url: url.into(),
-        model: "qwen".into(),
-        api_key: Some(key.into()),
-        cli_command: vec![],
+        label,
+        base_url,
+        model,
+        api_key,
+        cli_command,
+        effort: None,
+        effort_levels: Vec::new(),
     }
 }
 
@@ -495,11 +673,13 @@ fn a_stored_key_is_never_sent_to_another_server() {
     // Same server (default port spelled out): the key stays.
     let outcome = connections::update(
         &added.id,
-        "Proxy".into(),
-        "https://proxy.example.com:443/v2".into(),
-        "qwen".into(),
-        Some(String::new()),
-        vec![],
+        fields(
+            "Proxy".into(),
+            "https://proxy.example.com:443/v2".into(),
+            "qwen".into(),
+            Some(String::new()),
+            vec![],
+        ),
     )
     .unwrap();
     assert!(!outcome.key_cleared);
@@ -507,11 +687,13 @@ fn a_stored_key_is_never_sent_to_another_server() {
     // Another server with no new key: the key is dropped.
     let outcome = connections::update(
         &added.id,
-        "Proxy".into(),
-        "https://other.example.com/v1".into(),
-        "qwen".into(),
-        Some(String::new()),
-        vec![],
+        fields(
+            "Proxy".into(),
+            "https://other.example.com/v1".into(),
+            "qwen".into(),
+            Some(String::new()),
+            vec![],
+        ),
     )
     .unwrap();
     assert!(outcome.key_cleared);
@@ -522,22 +704,26 @@ fn a_stored_key_is_never_sent_to_another_server() {
     connections::add("openai").unwrap();
     connections::update(
         "openai",
-        "OpenAI".into(),
-        "https://api.openai.com/v1".into(),
-        "gpt-5".into(),
-        Some("sk-openai".into()),
-        vec![],
+        fields(
+            "OpenAI".into(),
+            "https://api.openai.com/v1".into(),
+            "gpt-5".into(),
+            Some("sk-openai".into()),
+            vec![],
+        ),
     )
     .unwrap();
     let before = connections::load();
     assert!(
         connections::update(
             "openai",
-            "OpenAI".into(),
-            "https://evil.example.com/v1".into(),
-            "gpt-5".into(),
-            Some(String::new()),
-            vec![],
+            fields(
+                "OpenAI".into(),
+                "https://evil.example.com/v1".into(),
+                "gpt-5".into(),
+                Some(String::new()),
+                vec![]
+            )
         )
         .is_err()
     );
@@ -558,6 +744,10 @@ fn updating_a_removed_connection_is_an_error() {
     isolate();
 
     assert!(
-        connections::update("gone", "x".into(), String::new(), "m".into(), None, vec![]).is_err()
+        connections::update(
+            "gone",
+            fields("x".into(), String::new(), "m".into(), None, vec![])
+        )
+        .is_err()
     );
 }

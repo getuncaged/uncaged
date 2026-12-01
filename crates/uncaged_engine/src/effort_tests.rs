@@ -1,0 +1,296 @@
+use super::*;
+
+fn strings(levels: &[&str]) -> Vec<String> {
+    levels.iter().map(|level| level.to_string()).collect()
+}
+
+fn inputs<'a>(wire: &'a str, preset: &'a str, model: &'a str) -> EffortInputs<'a> {
+    EffortInputs {
+        wire,
+        preset,
+        model,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn levels_show_with_the_providers_names_capitalized() {
+    assert_eq!(label("none"), "Off");
+    assert_eq!(label("off"), "Off");
+    assert_eq!(label("minimal"), "Minimal");
+    assert_eq!(label("low"), "Low");
+    assert_eq!(label("xhigh"), "XHigh");
+    assert_eq!(label("max"), "Max");
+    assert_eq!(label("turbo"), "Turbo");
+}
+
+#[test]
+fn levels_are_listed_in_the_fixed_order_with_unknown_names_last() {
+    let given = [
+        "max", "turbo", "Low", "none", "off", " medium ", "xhigh", "", "turbo",
+    ];
+    assert_eq!(
+        ordered(&given),
+        strings(&["none", "low", "medium", "xhigh", "max", "turbo"])
+    );
+    assert_eq!(ordered(&["high", "minimal"]), strings(&["minimal", "high"]));
+}
+
+#[test]
+fn the_manual_field_parses_commas_and_spaces() {
+    assert_eq!(
+        parse_levels("low, Medium high,,"),
+        strings(&["low", "medium", "high"])
+    );
+    assert_eq!(parse_levels("  "), Vec::<String>::new());
+    assert_eq!(
+        format_levels(&strings(&["low", "high"])),
+        "low, high".to_string()
+    );
+}
+
+#[test]
+fn a_supported_choice_is_sent_as_it_is() {
+    let levels = strings(&["low", "medium", "high"]);
+    assert_eq!(
+        effective(Some("medium"), &levels).as_deref(),
+        Some("medium")
+    );
+    assert_eq!(
+        effective(Some("MEDIUM"), &levels).as_deref(),
+        Some("medium")
+    );
+    assert_eq!(effective(None, &levels), None, "Default sends nothing");
+    assert_eq!(effective(Some(" "), &levels), None, "blank is Default");
+}
+
+#[test]
+fn an_unsupported_choice_steps_down_to_the_next_lower_supported_level() {
+    let levels = strings(&["low", "medium", "high"]);
+    assert_eq!(effective(Some("max"), &levels).as_deref(), Some("high"));
+    assert_eq!(effective(Some("xhigh"), &levels).as_deref(), Some("high"));
+    // Gaps are skipped: the highest level below wins, not the nearest name.
+    let sparse = strings(&["low", "high"]);
+    assert_eq!(effective(Some("medium"), &sparse).as_deref(), Some("low"));
+    // `minimal` steps down to the model's own "off" name.
+    let with_none = strings(&["none", "low", "medium", "high"]);
+    assert_eq!(
+        effective(Some("minimal"), &with_none).as_deref(),
+        Some("none")
+    );
+    // `none` and `off` are the same level; the model's own spelling is sent.
+    let with_off = strings(&["off", "low"]);
+    assert_eq!(effective(Some("none"), &with_off).as_deref(), Some("off"));
+}
+
+#[test]
+fn nothing_is_sent_when_no_lower_level_is_supported() {
+    let levels = strings(&["medium", "high"]);
+    assert_eq!(effective(Some("low"), &levels), None);
+    assert_eq!(effective(Some("high"), &[]), None, "no known levels");
+}
+
+#[test]
+fn unknown_names_match_only_exactly() {
+    let levels = strings(&["low", "turbo", "high"]);
+    assert_eq!(effective(Some("turbo"), &levels).as_deref(), Some("turbo"));
+    assert_eq!(effective(Some("Turbo"), &levels), None);
+    assert_eq!(effective(Some("warp"), &levels), None);
+    // An unknown name never stands in for a known one when stepping down.
+    let only_unknown = strings(&["turbo"]);
+    assert_eq!(effective(Some("max"), &only_unknown), None);
+}
+
+#[test]
+fn levels_come_from_the_manual_field_then_discovery_then_the_built_in_table() {
+    let manual = strings(&["high", "low"]);
+    let discovered = strings(&["minimal", "low"]);
+
+    let mut from = inputs("openai_compatible", "openai", "gpt-5");
+    assert_eq!(
+        levels(&from),
+        (
+            strings(&["minimal", "low", "medium", "high"]),
+            Some(LevelSource::BuiltIn)
+        )
+    );
+
+    from.discovered = Some(&discovered);
+    assert_eq!(
+        levels(&from),
+        (strings(&["minimal", "low"]), Some(LevelSource::Discovered))
+    );
+
+    from.manual = &manual;
+    assert_eq!(
+        levels(&from),
+        (strings(&["low", "high"]), Some(LevelSource::Manual))
+    );
+
+    // A blank manual list doesn't count.
+    let blank = strings(&[" "]);
+    from.manual = &blank;
+    assert_eq!(levels(&from).1, Some(LevelSource::Discovered));
+
+    // A provider that reports no levels for the model isn't overridden by the table.
+    from.discovered = Some(&[]);
+    assert_eq!(levels(&from), (Vec::new(), None));
+}
+
+#[test]
+fn built_in_tables_start_from_the_old_per_wire_lists() {
+    let builtin = |wire, preset, model| levels(&inputs(wire, preset, model)).0;
+    assert_eq!(
+        builtin("anthropic", "anthropic", "claude-sonnet-4-5"),
+        strings(&["low", "medium", "high", "xhigh", "max"])
+    );
+    assert_eq!(
+        builtin("cli", "claude-code", "sonnet"),
+        strings(&["low", "medium", "high", "max"])
+    );
+    assert!(builtin("cli", "gemini-cli", "gemini-2.5-pro").is_empty());
+    assert!(builtin("cli", "codex", "").is_empty());
+    assert_eq!(
+        builtin("openai_compatible", "lmstudio", "local-model"),
+        strings(&["low", "medium", "high"])
+    );
+}
+
+#[test]
+fn built_in_tables_are_keyed_by_model_id_prefix() {
+    let builtin = |preset, model| levels(&inputs("openai_compatible", preset, model)).0;
+    assert!(
+        builtin("openai", "gpt-4o").is_empty(),
+        "not a reasoning model"
+    );
+    assert_eq!(
+        builtin("openai", "gpt-5-mini"),
+        strings(&["minimal", "low", "medium", "high"])
+    );
+    assert_eq!(
+        builtin("openai", "gpt-5.1"),
+        strings(&["none", "low", "medium", "high"])
+    );
+    assert_eq!(
+        builtin("openai", "gpt-5.2"),
+        strings(&["none", "low", "medium", "high", "xhigh"])
+    );
+    assert_eq!(
+        builtin("openai", "o3-mini"),
+        strings(&["low", "medium", "high"])
+    );
+    assert_eq!(builtin("xai", "grok-3-mini"), strings(&["low", "high"]));
+    assert!(builtin("xai", "grok-4").is_empty());
+}
+
+#[test]
+fn a_model_switch_keeps_the_saved_choice_and_marks_the_step_down() {
+    let mut from = inputs("openai_compatible", "openai", "gpt-5.2");
+    from.saved = Some("xhigh");
+    let state = resolve(&from);
+    assert_eq!(state.effective.as_deref(), Some("xhigh"));
+    assert!(!state.adjusted);
+
+    from.model = "gpt-5";
+    let state = resolve(&from);
+    assert_eq!(state.saved.as_deref(), Some("xhigh"), "the choice is kept");
+    assert_eq!(state.effective.as_deref(), Some("high"));
+    assert!(state.adjusted);
+
+    from.model = "gpt-4o";
+    let state = resolve(&from);
+    assert_eq!(state.effective, None, "no levels: nothing is sent");
+    assert!(state.adjusted);
+    assert!(state.levels.is_empty());
+
+    from.saved = None;
+    let state = resolve(&from);
+    assert_eq!(state.effective, None);
+    assert!(!state.adjusted, "Default is never adjusted");
+}
+
+#[test]
+fn a_saved_claude_code_level_still_resolves_to_the_same_level() {
+    for level in ["low", "medium", "high", "max"] {
+        let mut from = inputs("cli", "claude-code", "sonnet");
+        from.saved = Some(level);
+        let state = resolve(&from);
+        assert_eq!(state.effective.as_deref(), Some(level));
+        assert!(!state.adjusted);
+        assert!(!state.held_back, "the replay gate doesn't cover CLI agents");
+    }
+    // The old "Extra high" was sent to Claude Code as `high`, and still is.
+    let mut from = inputs("cli", "claude-code", "sonnet");
+    from.saved = Some("xhigh");
+    assert_eq!(resolve(&from).effective.as_deref(), Some("high"));
+}
+
+#[test]
+fn models_that_need_replay_are_held_back_whatever_the_levels_source() {
+    // Claude on the Anthropic wire has passed with `output_config.effort`.
+    let mut from = inputs("anthropic", "anthropic", "claude-sonnet-4-5");
+    from.saved = Some("high");
+    let state = resolve(&from);
+    assert_eq!(state.effective.as_deref(), Some("high"));
+    assert!(!state.held_back);
+
+    // Claude on OpenRouter hasn't: a pass covers only the wire tested.
+    let mut from = inputs(
+        "openai_compatible",
+        "openrouter",
+        "anthropic/claude-sonnet-4-5",
+    );
+    from.base_url = "https://openrouter.ai/api/v1";
+    from.saved = Some("high");
+    assert!(resolve(&from).held_back);
+
+    // DeepSeek on a custom connection, from the manual field, matched by its ID.
+    let manual = strings(&["low", "high"]);
+    let mut from = inputs("openai_compatible", "custom", "deepseek-reasoner");
+    from.base_url = "https://gpu.example.com/v1";
+    from.manual = &manual;
+    from.saved = Some("high");
+    assert!(resolve(&from).held_back);
+
+    // A model that doesn't need replay is sent its level.
+    let mut from = inputs("openai_compatible", "openai", "gpt-5");
+    from.base_url = "https://api.openai.com/v1";
+    from.saved = Some("low");
+    assert!(!resolve(&from).held_back);
+
+    // Default has nothing to hold back.
+    let from = inputs("anthropic", "anthropic", "claude-sonnet-4-5");
+    assert!(!resolve(&from).held_back);
+}
+
+#[test]
+fn malformed_values_load_as_their_defaults() {
+    #[derive(serde::Deserialize)]
+    struct Fields {
+        #[serde(default, deserialize_with = "deserialize_effort")]
+        effort: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_levels")]
+        effort_levels: Vec<String>,
+    }
+    let parse = |json: &str| serde_json::from_str::<Fields>(json).unwrap();
+
+    let ok = parse(r#"{"effort": "High", "effort_levels": ["low", "turbo"]}"#);
+    assert_eq!(ok.effort.as_deref(), Some("high"));
+    assert_eq!(ok.effort_levels, strings(&["low", "turbo"]));
+
+    let bad_effort = parse(r#"{"effort": 3, "effort_levels": ["low"]}"#);
+    assert_eq!(bad_effort.effort, None);
+    assert_eq!(bad_effort.effort_levels, strings(&["low"]));
+
+    let bad_levels = parse(r#"{"effort": "low", "effort_levels": "low, high"}"#);
+    assert_eq!(bad_levels.effort.as_deref(), Some("low"));
+    assert!(bad_levels.effort_levels.is_empty());
+
+    let mixed = parse(r#"{"effort": {"level": "low"}, "effort_levels": ["low", 2]}"#);
+    assert_eq!(mixed.effort, None);
+    assert!(mixed.effort_levels.is_empty());
+
+    let nulls = parse(r#"{"effort": null, "effort_levels": null}"#);
+    assert_eq!(nulls.effort, None);
+    assert!(nulls.effort_levels.is_empty());
+}

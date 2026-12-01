@@ -78,3 +78,18 @@ fn a_turn_from_tool_results_prompts_with_them() {
         "Command finished with exit code 0."
     );
 }
+
+#[test]
+fn with_default_session_new_carries_no_meta() {
+    let params = new_session_params("/work", Vec::new(), None, None);
+    assert_eq!(params, json!({ "cwd": "/work", "mcpServers": [] }));
+}
+
+#[test]
+fn a_level_reaches_claude_codes_agent_sdk_options_as_named() {
+    let params = new_session_params("/work", Vec::new(), Some("max"), Some("abc"));
+    assert_eq!(
+        params["_meta"],
+        json!({ "claudeCode": { "options": { "effort": "max", "resume": "abc" } } })
+    );
+}

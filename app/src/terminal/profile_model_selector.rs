@@ -52,8 +52,9 @@ use crate::ui_components::icons::Icon;
 use crate::view_components::action_button::{ActionButton, ActionButtonTheme, ButtonSize};
 
 const MENU_WIDTH: f32 = 280.;
-/// Uncaged: the effort menu only lists a handful of short levels.
-const EFFORT_MENU_WIDTH: f32 = 160.;
+/// Uncaged: the effort menu only lists a handful of short levels (plus, when the saved
+/// choice was stepped down, which choice the checked level stands in for).
+const EFFORT_MENU_WIDTH: f32 = 200.;
 const EFFORT_BUTTON_POSITION_ID: &str = "profile_model_selector_effort_button";
 const BLURRED_OPACITY: Opacity = 50;
 const SEPARATOR_WIDTH: f32 = 1.0;
@@ -248,55 +249,62 @@ impl ProfileModelSelector {
         }
     }
 
-    /// The active Uncaged connection, if the engine is on and the connection takes an effort.
+    /// The active Uncaged connection, if the engine is on and its current model takes an
+    /// effort that is sent (it has known levels, and the replay gate doesn't hold it back).
     fn uncaged_effort_connection() -> Option<crate::uncaged::ConnectionView> {
         if !crate::uncaged::engine_active() {
             return None;
         }
         crate::uncaged::connections()
             .into_iter()
-            .find(|c| c.is_active && !c.effort_levels.is_empty())
+            .find(|c| c.is_active && c.effort.offered())
     }
 
-    /// The effort section's label: "Medium effort", or "Default effort" when none is set.
+    /// The effort section's label: the level sent ("Medium effort", or "Default effort"
+    /// when none is), marked when the saved choice had to be stepped down for this model.
     fn uncaged_effort_label(c: &crate::uncaged::ConnectionView) -> String {
-        let level = c
-            .effort
-            .as_ref()
-            .and_then(|effort| {
-                c.effort_levels
-                    .iter()
-                    .find(|(value, _)| value == effort)
-                    .map(|(_, label)| label.clone())
-            })
-            .unwrap_or_else(|| "Default".to_string());
-        format!("{level} effort")
+        let label = format!("{} effort", c.effort.effective_label);
+        if c.effort.adjusted {
+            format!("{label} · adjusted")
+        } else {
+            label
+        }
     }
 
     /// Populate the effort menu: "Default" (sends nothing) plus the levels the active
-    /// connection accepts, the current one checked.
+    /// connection's current model supports, the one sent checked. When the saved choice
+    /// isn't supported, the level sent in its place says so.
     fn refresh_uncaged_effort_menu(&mut self, ctx: &mut ViewContext<Self>) {
         let Some(conn) = Self::uncaged_effort_connection() else {
             return;
         };
-        let levels = std::iter::once((None, "Default".to_string())).chain(
-            conn.effort_levels
-                .iter()
-                .map(|(value, label)| (Some(value.clone()), label.clone())),
-        );
+        let effort = &conn.effort;
+        let levels = std::iter::once((None, crate::uncaged::DEFAULT_EFFORT_LABEL.to_string()))
+            .chain(
+                effort
+                    .levels
+                    .iter()
+                    .map(|(value, label)| (Some(value.clone()), label.clone())),
+            );
         let mut selected_index = 0;
         let items: Vec<MenuItem<ProfileModelSelectorAction>> = levels
             .enumerate()
-            .map(|(index, (effort, label))| {
+            .map(|(index, (value, label))| {
+                let is_sent = value == effort.effective;
+                let label = if is_sent && effort.adjusted {
+                    format!("{label} (for {})", effort.saved_label)
+                } else {
+                    label
+                };
                 let mut fields = MenuItemFields::new(label);
-                if effort == conn.effort {
+                if is_sent {
                     fields = fields.with_right_side_icon(Icon::Check);
                     selected_index = index;
                 }
                 MenuItem::Item(fields.with_on_select_action(
                     ProfileModelSelectorAction::SelectUncagedEffort {
                         connection_id: conn.id.clone(),
-                        effort,
+                        effort: value,
                     },
                 ))
             })
@@ -2066,25 +2074,10 @@ impl TypedActionView for ProfileModelSelector {
                 model,
             } => {
                 self.set_model_menu_visibility(false, ctx);
-                // Find the connection so we can persist an edit that only
-                // changes the model, leaving name/url/key/cli_command intact.
-                let existing = crate::uncaged::connections()
-                    .into_iter()
-                    .find(|c| &c.id == connection_id);
-                let result = if let Some(c) = existing {
-                    crate::uncaged::update(
-                        &c.id,
-                        c.label.clone(),
-                        c.base_url.clone(),
-                        model.clone(),
-                        // Some("") = keep the stored key.
-                        Some(String::new()),
-                        c.cli_command.clone(),
-                    )
-                    .and_then(|_| crate::uncaged::activate(&c.id))
-                } else {
-                    Err("connection no longer exists".to_string())
-                };
+                // Change only the model, leaving name/url/key/cli_command and the effort
+                // choice intact (the effort sent is resolved for the new model).
+                let result = crate::uncaged::set_model(connection_id, model)
+                    .and_then(|_| crate::uncaged::activate(connection_id));
                 match result {
                     Ok(()) => self.show_toast(format!("Model set to {model}"), ctx),
                     Err(e) => self.show_toast(format!("Couldn't set model: {e}"), ctx),
@@ -2104,12 +2097,8 @@ impl TypedActionView for ProfileModelSelector {
                         let label = crate::uncaged::connections()
                             .into_iter()
                             .find(|c| &c.id == connection_id)
-                            .and_then(|c| {
-                                c.effort_levels
-                                    .into_iter()
-                                    .find(|(value, _)| Some(value) == effort.as_ref())
-                                    .map(|(_, label)| label)
-                            })
+                            .map(|c| c.effort.label_of(effort.as_deref()))
+                            .filter(|_| effort.is_some())
                             .unwrap_or_else(|| "the model's default".to_string());
                         self.show_toast(format!("Effort set to {label}"), ctx);
                     }

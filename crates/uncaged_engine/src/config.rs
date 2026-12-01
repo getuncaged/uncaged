@@ -34,81 +34,6 @@ pub const OPENROUTER_DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
 const DEFAULT_MAX_TOKENS: u32 = 8192;
 
-/// How much the model should think before it answers.
-///
-/// A connection with no effort set sends nothing, so the model runs at its own default. Each
-/// wire has its own scale: Anthropic takes `output_config.effort` (`low` through `max`), OpenAI
-/// Chat Completions takes `reasoning_effort` (`low` / `medium` / `high`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Effort {
-    Low,
-    Medium,
-    High,
-    XHigh,
-    Max,
-}
-
-impl Effort {
-    /// The levels a connection on `wire` ("anthropic" / "openai_compatible" / "cli") from catalog
-    /// `preset` can pick from. Of the CLI agents only Claude Code takes an effort -- through the
-    /// Agent SDK options its ACP adapter forwards -- so the others have none.
-    pub fn levels_for(wire: &str, preset: &str) -> &'static [Effort] {
-        match (wire, preset) {
-            ("anthropic", _) => &[
-                Effort::Low,
-                Effort::Medium,
-                Effort::High,
-                Effort::XHigh,
-                Effort::Max,
-            ],
-            ("cli", "claude-code") => &[Effort::Low, Effort::Medium, Effort::High, Effort::Max],
-            ("cli", _) => &[],
-            _ => &[Effort::Low, Effort::Medium, Effort::High],
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Effort::Low => "Low",
-            Effort::Medium => "Medium",
-            Effort::High => "High",
-            Effort::XHigh => "Extra high",
-            Effort::Max => "Max",
-        }
-    }
-
-    /// The value for Anthropic's `output_config.effort`.
-    pub fn anthropic_value(self) -> &'static str {
-        match self {
-            Effort::Low => "low",
-            Effort::Medium => "medium",
-            Effort::High => "high",
-            Effort::XHigh => "xhigh",
-            Effort::Max => "max",
-        }
-    }
-
-    /// The value for the Claude Agent SDK's `effort` option, which has no `xhigh`.
-    pub fn claude_code_value(self) -> &'static str {
-        match self {
-            Effort::Low => "low",
-            Effort::Medium => "medium",
-            Effort::High | Effort::XHigh => "high",
-            Effort::Max => "max",
-        }
-    }
-
-    /// The value for OpenAI's `reasoning_effort`, which tops out at `high`.
-    pub fn openai_value(self) -> &'static str {
-        match self {
-            Effort::Low => "low",
-            Effort::Medium => "medium",
-            Effort::High | Effort::XHigh | Effort::Max => "high",
-        }
-    }
-}
-
 /// Top-level engine configuration persisted to disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UncagedConfig {
@@ -140,8 +65,14 @@ pub enum ProviderConfig {
         base_url: String,
         #[serde(default = "default_max_tokens")]
         max_tokens: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        effort: Option<Effort>,
+        /// The effort level to send, resolved for `model` from the connection's
+        /// choice ([`crate::effort`]); `None` sends nothing.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::effort::deserialize_effort"
+        )]
+        effort: Option<String>,
     },
     /// Any OpenAI Chat Completions-compatible endpoint.
     #[serde(rename = "openai_compatible")]
@@ -159,8 +90,14 @@ pub enum ProviderConfig {
         /// A human label purely for logging/telemetry ("openai", "ollama", ...).
         #[serde(default)]
         label: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        effort: Option<Effort>,
+        /// The effort level to send, resolved for `model` from the connection's
+        /// choice ([`crate::effort`]); `None` sends nothing.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::effort::deserialize_effort"
+        )]
+        effort: Option<String>,
     },
     /// Delegate to a CLI agent over the Agent Client Protocol (stdio JSON-RPC).
     /// e.g. command = ["claude-code-acp"] or ["gemini", "--experimental-acp"].
@@ -169,8 +106,14 @@ pub enum ProviderConfig {
         command: Vec<String>,
         #[serde(default)]
         model: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        effort: Option<Effort>,
+        /// The effort level to send, resolved for `model` from the connection's
+        /// choice ([`crate::effort`]); `None` sends nothing.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::effort::deserialize_effort"
+        )]
+        effort: Option<String>,
     },
 }
 
