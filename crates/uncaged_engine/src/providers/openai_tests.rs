@@ -572,10 +572,7 @@ async fn a_rejected_reasoning_field_is_dropped_before_effort_is_blamed() {
     );
     assert_eq!(requests[1]["messages"][2]["content"], "Listing.");
     assert_eq!(requests[1]["reasoning_effort"], "high");
-    assert!(replay_fallback::known_rejected(
-        &server.base_url,
-        "qwq-32b"
-    ));
+    assert!(replay_fallback::known_rejected(&server.base_url, "qwq-32b"));
     assert!(!effort_fallback::known_unsupported(
         &server.base_url,
         "qwq-32b"

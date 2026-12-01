@@ -246,7 +246,11 @@ fn every_family_the_gate_holds_has_its_reasoning_replayed() {
         ),
     ];
     for (wire, family, format) in pairs {
-        assert_eq!(replay_format(family, wire), format, "{family:?} on {wire:?}");
+        assert_eq!(
+            replay_format(family, wire),
+            format,
+            "{family:?} on {wire:?}"
+        );
         assert!(reasoning::is_replayed(format), "{format:?}");
     }
     assert!(allows(

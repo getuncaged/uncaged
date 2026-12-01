@@ -390,9 +390,8 @@ impl AcpProvider {
         let wanted =
             acp_config::thought_level_value(&option, self.effort.as_deref(), &self.effort_levels);
         let reported = option.current_value.clone();
-        let reset_by_agent = wanted.is_some()
-            && reported != session.thought_level_seen
-            && reported != wanted;
+        let reset_by_agent =
+            wanted.is_some() && reported != session.thought_level_seen && reported != wanted;
         if wanted == session.effort && !reset_by_agent {
             return;
         }

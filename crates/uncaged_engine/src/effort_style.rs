@@ -142,8 +142,7 @@ impl EffortStyle {
     /// its `reasoning` object.
     pub(crate) fn openai_compatible_default(base_url: &str) -> EffortStyle {
         let preset = crate::connections::match_openai_preset(base_url);
-        Self::preset_default(preset.id, "openai_compatible")
-            .unwrap_or(EffortStyle::ReasoningEffort)
+        Self::preset_default(preset.id, "openai_compatible").unwrap_or(EffortStyle::ReasoningEffort)
     }
 
     /// Put `level` on a request body in this style.
