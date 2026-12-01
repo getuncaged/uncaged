@@ -99,7 +99,7 @@ pub fn build(
             effort_style: EffortStyle::for_request(
                 *effort_style,
                 "openai_compatible",
-                EffortStyle::ReasoningEffort,
+                EffortStyle::openai_compatible_default(base_url),
             ),
         }),
         ProviderConfig::Acp {

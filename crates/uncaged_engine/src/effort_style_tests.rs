@@ -32,6 +32,40 @@ fn each_preset_has_its_backends_style() {
 }
 
 #[test]
+fn a_config_without_a_style_sends_in_its_servers_preset_style() {
+    // A hand-written engine.json or env config names no style: the provider
+    // takes the style of the preset its URL matches, as a seeded roster does.
+    let request_style = |base_url: &str| {
+        EffortStyle::for_request(
+            None,
+            "openai_compatible",
+            EffortStyle::openai_compatible_default(base_url),
+        )
+    };
+    assert_eq!(
+        request_style("https://openrouter.ai/api/v1"),
+        EffortStyle::ReasoningObject
+    );
+    assert_eq!(
+        request_style("https://api.openai.com/v1"),
+        EffortStyle::ReasoningEffort
+    );
+    assert_eq!(
+        request_style("http://gpu:8000/v1"),
+        EffortStyle::ReasoningEffort
+    );
+    // A configured style that fits the wire still wins.
+    assert_eq!(
+        EffortStyle::for_request(
+            Some(EffortStyle::Never),
+            "openai_compatible",
+            EffortStyle::openai_compatible_default("https://openrouter.ai/api/v1"),
+        ),
+        EffortStyle::Never
+    );
+}
+
+#[test]
 fn every_preset_default_fits_its_wire() {
     for preset in PRESETS {
         let wire = match preset.wire {

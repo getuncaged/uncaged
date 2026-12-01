@@ -136,6 +136,16 @@ impl EffortStyle {
             .unwrap_or(default)
     }
 
+    /// The style an OpenAI-compatible server at `base_url` takes when the config
+    /// doesn't say (a hand-written `engine.json`, or the environment): its
+    /// preset's, matched by URL as a seeded roster matches it, so OpenRouter gets
+    /// its `reasoning` object.
+    pub(crate) fn openai_compatible_default(base_url: &str) -> EffortStyle {
+        let preset = crate::connections::match_openai_preset(base_url);
+        Self::preset_default(preset.id, "openai_compatible")
+            .unwrap_or(EffortStyle::ReasoningEffort)
+    }
+
     /// Put `level` on a request body in this style.
     pub(crate) fn insert(self, body: &mut Value, level: &str) {
         match self {

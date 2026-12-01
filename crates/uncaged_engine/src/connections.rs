@@ -799,7 +799,7 @@ fn own_style(configured: Option<EffortStyle>, preset: &str, wire: &str) -> Optio
 /// Guess which OpenAI-compatible preset a base URL corresponds to (for icon /
 /// local flag), falling back to `custom`. `127.0.0.1` and `localhost` are
 /// treated as the same host so a hand-written local config still matches.
-fn match_openai_preset(base_url: &str) -> &'static Preset {
+pub(crate) fn match_openai_preset(base_url: &str) -> &'static Preset {
     let normalize = |u: &str| u.replace("127.0.0.1", "localhost");
     let target = normalize(base_url);
     catalog::PRESETS
