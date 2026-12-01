@@ -17,11 +17,13 @@ mod sse;
 use futures::stream::BoxStream;
 use serde_json::Value;
 
+use crate::claude_thinking::{self, ClaudeEffort, ThinkingMode};
 use crate::config::{ProviderConfig, UncagedConfig};
 use crate::effort_style::EffortStyle;
 use crate::model::Conversation;
+use crate::model_cache;
 use crate::reasoning::ReasoningReplay;
-use crate::replay_gate::{self, GateWire};
+use crate::replay_gate::{self, GateWire, LiveCheck};
 
 /// A normalized streaming event from any provider.
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +83,7 @@ pub fn build(
                 "anthropic",
                 EffortStyle::OutputConfig,
             ),
+            live_checks: replay_gate::LIVE_CHECKS,
         }),
         ProviderConfig::OpenAiCompatible {
             base_url,
@@ -126,7 +129,8 @@ pub fn build(
 /// unless the connection never sends effort ([`EffortStyle::Never`]), the model
 /// rejected effort before ([`effort_fallback`]) or the replay gate holds it back
 /// for this model, wire and the style's shape. Every HTTP provider asks this
-/// while building its request, so the gate holds whatever the level's source.
+/// (Anthropic through [`claude_effort`]) while building its request, so the
+/// gate holds whatever the level's source.
 fn request_effort(
     effort: Option<&str>,
     wire: GateWire,
@@ -136,13 +140,49 @@ fn request_effort(
 ) -> Option<String> {
     // "Never send" wins over everything, a shape that passed the gate included.
     let shape = style.shape()?;
-    let effort = effort.filter(|_| !effort_fallback::known_unsupported(base_url, model))?;
+    let effort = sendable_effort(effort, base_url, model)?;
     if !replay_gate::allows(wire, model, shape) {
-        tracing::debug!(
-            "uncaged: not sending effort to {model}: it needs its reasoning replayed in tool \
-             loops, and this request shape hasn't passed a tool loop for it yet"
-        );
+        log_held_back(model);
         return None;
     }
     Some(effort.to_string())
+}
+
+/// What an Anthropic request carries for its effort level, if anything: as
+/// [`request_effort`], but the shape follows how the model thinks
+/// ([`claude_thinking`], #77), from its last known capabilities, and falls back
+/// to what the model was sent before #77 while the replay gate holds its own
+/// shape back. `checks` is the gate's record ([`replay_gate::LIVE_CHECKS`]).
+fn claude_effort(
+    effort: Option<&str>,
+    style: EffortStyle,
+    base_url: &str,
+    model: &str,
+    checks: &[LiveCheck],
+) -> Option<ClaudeEffort> {
+    // "Never send" wins over everything, as above.
+    style.shape()?;
+    let level = sendable_effort(effort, base_url, model)?;
+    let mode = ThinkingMode::of(
+        model,
+        model_cache::claude_thinking(base_url, model).as_ref(),
+    );
+    let allows = |shape| replay_gate::allows_with(checks, GateWire::Anthropic, model, shape);
+    if claude_thinking::held_back(level, mode, allows) {
+        log_held_back(model);
+    }
+    claude_thinking::choose(level, mode, allows)
+}
+
+/// The configured level, unless the model rejected effort before
+/// ([`effort_fallback`]).
+fn sendable_effort<'a>(effort: Option<&'a str>, base_url: &str, model: &str) -> Option<&'a str> {
+    effort.filter(|_| !effort_fallback::known_unsupported(base_url, model))
+}
+
+fn log_held_back(model: &str) {
+    tracing::debug!(
+        "uncaged: not sending effort to {model}: it needs its reasoning replayed in tool \
+         loops, and this request shape hasn't passed a tool loop for it yet"
+    );
 }

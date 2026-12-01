@@ -462,6 +462,7 @@ mod imp {
                 saved,
                 manual: manual_levels,
                 discovered: discovered.levels.as_deref(),
+                thinking: discovered.thinking.as_ref(),
                 rejected: discovered.rejected,
                 style: style.and_then(EffortStyle::from_key),
             },

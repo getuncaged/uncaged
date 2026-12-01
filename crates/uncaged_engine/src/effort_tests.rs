@@ -264,6 +264,37 @@ fn models_that_need_replay_are_held_back_whatever_the_levels_source() {
 }
 
 #[test]
+fn on_the_anthropic_wire_the_gate_judges_the_shape_the_model_thinks_in() {
+    let caps = |types: &[&str], takes_effort| ThinkingCaps {
+        types: strings(types),
+        takes_effort,
+    };
+    let levels = strings(&["off", "low", "medium", "high"]);
+    let resolved = |model, thinking: &ThinkingCaps, saved| {
+        let mut from = inputs("anthropic", "anthropic", model);
+        from.discovered = Some(&levels);
+        from.thinking = Some(thinking);
+        from.saved = Some(saved);
+        resolve(&from)
+    };
+
+    // Adaptive: falls back to `output_config.effort`, which has passed.
+    let adaptive = caps(&["adaptive", "disabled"], true);
+    assert!(!resolved("claude-opus-4-8", &adaptive, "high").held_back);
+    // Budget-only: the budget shape hasn't passed, and there's nothing to fall
+    // back to, so the menu says effort isn't sent yet.
+    let budget = caps(&["disabled", "enabled"], false);
+    let state = resolved("claude-haiku-4-5", &budget, "high");
+    assert_eq!(state.effective.as_deref(), Some("high"));
+    assert!(state.held_back);
+    // Unless the model takes `output_config.effort` (Opus 4.5).
+    let budget_with_effort = caps(&["enabled"], true);
+    assert!(!resolved("claude-opus-4-5", &budget_with_effort, "high").held_back);
+    // Off turns reasoning off, which the gate doesn't hold back.
+    assert!(!resolved("claude-haiku-4-5", &budget, "off").held_back);
+}
+
+#[test]
 fn malformed_values_load_as_their_defaults() {
     #[derive(serde::Deserialize)]
     struct Fields {

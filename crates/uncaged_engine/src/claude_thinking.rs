@@ -1,0 +1,249 @@
+//! Effort with thinking for Claude models on the Anthropic wire. Spec:
+//! specs/GH46 (part 4, #77).
+//!
+//! What a level turns into depends on how the model thinks, from the
+//! `capabilities.thinking.types` discovery stored ([`ThinkingCaps`], #76):
+//!
+//! - **Adaptive models** (Opus 4.6 and later, Sonnet 4.6 and later, Haiku 5.5,
+//!   Fable): `thinking: {type: "adaptive", display: "summarized"}` with
+//!   `output_config: {effort}`. `display` defaults to `"omitted"` on current
+//!   models, which streams thinking with empty text; summarized is what the
+//!   reasoning view (#80) shows. A model is assumed adaptive only when its
+//!   capabilities were never obtained, and only if its ID names Claude.
+//! - **Budget-only models** (Haiku 4.5, Sonnet 4.5, Opus 4.5 and older):
+//!   `thinking: {type: "enabled", budget_tokens}`, Low/Medium/High mapped to
+//!   1024/2048/4096 (agreed on #49), with `max_tokens` raised to at least
+//!   `budget_tokens + 4096` (the budget has to be below `max_tokens`).
+//! - **Off** is offered only when the model can turn thinking off
+//!   (`thinking.types.disabled`), and sends `thinking: {type: "disabled"}`.
+//!   Where disabling is a 400 (Opus 5.5, Sonnet 5.5, Fable), Off sends nothing.
+//!   Turning thinking off produces no reasoning to replay, so the replay gate
+//!   doesn't hold it back.
+//!
+//! The adaptive and budget shapes are new request shapes, so the
+//! [replay gate](crate::replay_gate) decides whether they go out. Until one has
+//! passed, a model keeps what it was sent before this part: an adaptive model
+//! (and a budget-only one that takes `output_config.effort`, like Opus 4.5)
+//! gets `output_config.effort` alone, which has a recorded pass; any other
+//! budget-only model gets nothing.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::replay_gate::EffortShape;
+
+/// How far `max_tokens` must stay above a thinking budget, so the reply still
+/// has room after the thinking.
+pub const BUDGET_HEADROOM: u32 = 4096;
+
+/// What discovery learned about a Claude model's thinking (Anthropic's
+/// `GET /v1/models` capabilities).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThinkingCaps {
+    /// The thinking types the model supports (`capabilities.thinking.types`):
+    /// `adaptive`, `enabled`, `disabled`, … Empty when the model doesn't think.
+    #[serde(default)]
+    pub types: Vec<String>,
+    /// The model takes `output_config.effort` (`capabilities.effort`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takes_effort: bool,
+}
+
+impl ThinkingCaps {
+    fn supports(&self, kind: &str) -> bool {
+        self.types.iter().any(|t| t == kind)
+    }
+
+    /// The levels a model with these capabilities offers, given the effort
+    /// levels the provider reported for it (`None` when it didn't say):
+    /// - adaptive: the reported levels;
+    /// - budget-only: Low/Medium/High, which map to budgets;
+    /// - otherwise the reported levels;
+    ///
+    /// plus Off where thinking can be turned off and it's sent (adaptive and
+    /// budget-only models). `None` leaves the levels to the built-in table.
+    pub fn offered_levels(&self, reported: Option<Vec<String>>) -> Option<Vec<String>> {
+        let mode = ThinkingMode::of("", Some(self));
+        let mut levels = match mode {
+            ThinkingMode::Budget { .. } => {
+                Some(BUDGETS.iter().map(|(level, _)| level.to_string()).collect())
+            }
+            ThinkingMode::Adaptive { .. } | ThinkingMode::NoThinking => reported,
+        }?;
+        if mode.can_disable() {
+            levels.push("off".to_string());
+        }
+        Some(crate::effort::ordered(&levels))
+    }
+}
+
+/// How a model on the Anthropic wire takes thinking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkingMode {
+    /// `thinking: {type: "adaptive"}` with `output_config.effort`.
+    Adaptive { can_disable: bool },
+    /// `thinking: {type: "enabled", budget_tokens}` only. `takes_effort`: the
+    /// model also takes `output_config.effort`.
+    Budget {
+        can_disable: bool,
+        takes_effort: bool,
+    },
+    /// No thinking is sent: `output_config.effort` alone, as before #77. For a
+    /// model that doesn't think, and for other models on the wire (an
+    /// Anthropic-compatible server's own) whose capabilities aren't known.
+    NoThinking,
+}
+
+impl ThinkingMode {
+    /// The mode of `model`, from its last known capabilities. Never obtained
+    /// (`None`): adaptive for a Claude model, else no thinking.
+    pub fn of(model: &str, caps: Option<&ThinkingCaps>) -> Self {
+        let Some(caps) = caps else {
+            return if model.to_ascii_lowercase().contains("claude") {
+                ThinkingMode::Adaptive { can_disable: false }
+            } else {
+                ThinkingMode::NoThinking
+            };
+        };
+        let can_disable = caps.supports("disabled");
+        if caps.supports("adaptive") {
+            ThinkingMode::Adaptive { can_disable }
+        } else if caps.supports("enabled") {
+            ThinkingMode::Budget {
+                can_disable,
+                takes_effort: caps.takes_effort,
+            }
+        } else {
+            ThinkingMode::NoThinking
+        }
+    }
+
+    fn can_disable(self) -> bool {
+        match self {
+            ThinkingMode::Adaptive { can_disable } | ThinkingMode::Budget { can_disable, .. } => {
+                can_disable
+            }
+            ThinkingMode::NoThinking => false,
+        }
+    }
+}
+
+/// Budget-only models' levels and their `budget_tokens` (#49).
+const BUDGETS: [(&str, u32); 3] = [("low", 1024), ("medium", 2048), ("high", 4096)];
+
+/// The thinking budget for `level` on a budget-only model. Levels outside
+/// Low/Medium/High (typed into the manual field) map to the nearest one;
+/// unknown names have none.
+pub fn budget_tokens(level: &str) -> Option<u32> {
+    let level = match level.trim().to_ascii_lowercase().as_str() {
+        "minimal" | "low" => "low",
+        "medium" => "medium",
+        "high" | "xhigh" | "max" => "high",
+        _ => return None,
+    };
+    BUDGETS
+        .iter()
+        .find(|(name, _)| *name == level)
+        .map(|(_, tokens)| *tokens)
+}
+
+fn is_off(level: &str) -> bool {
+    matches!(level.trim().to_ascii_lowercase().as_str(), "off" | "none")
+}
+
+/// What a Messages request carries for an effort level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudeEffort {
+    /// `output_config: {effort}` alone (what was sent before #77).
+    OutputConfig(String),
+    /// `thinking: {type: "adaptive", display: "summarized"}` with
+    /// `output_config: {effort}`.
+    Adaptive(String),
+    /// `thinking: {type: "enabled", budget_tokens}`, with `max_tokens` raised.
+    Budget(u32),
+    /// `thinking: {type: "disabled"}`.
+    Disabled,
+}
+
+impl ClaudeEffort {
+    /// The shape the replay gate judges; `None` for [`ClaudeEffort::Disabled`],
+    /// which turns reasoning off and so has nothing to replay.
+    pub fn shape(&self) -> Option<EffortShape> {
+        match self {
+            ClaudeEffort::OutputConfig(_) => Some(EffortShape::OutputConfigEffort),
+            ClaudeEffort::Adaptive(_) => Some(EffortShape::AdaptiveThinking),
+            ClaudeEffort::Budget(_) => Some(EffortShape::BudgetThinking),
+            ClaudeEffort::Disabled => None,
+        }
+    }
+
+    /// Put this on a request body.
+    pub(crate) fn insert(&self, body: &mut Value) {
+        match self {
+            ClaudeEffort::OutputConfig(level) => {
+                body["output_config"] = json!({ "effort": level });
+            }
+            ClaudeEffort::Adaptive(level) => {
+                body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
+                body["output_config"] = json!({ "effort": level });
+            }
+            ClaudeEffort::Budget(tokens) => {
+                body["thinking"] = json!({ "type": "enabled", "budget_tokens": tokens });
+                let floor = tokens + BUDGET_HEADROOM;
+                let max_tokens = body["max_tokens"].as_u64().unwrap_or_default();
+                if max_tokens < u64::from(floor) {
+                    body["max_tokens"] = json!(floor);
+                }
+            }
+            ClaudeEffort::Disabled => body["thinking"] = json!({ "type": "disabled" }),
+        }
+    }
+}
+
+/// The ways `level` can go out for a model in `mode`, best first, before the
+/// replay gate: a model's own thinking shape, then what it was sent before
+/// #77. Empty when nothing is sent for the level.
+pub fn candidates(level: &str, mode: ThinkingMode) -> Vec<ClaudeEffort> {
+    if is_off(level) {
+        return if mode.can_disable() {
+            vec![ClaudeEffort::Disabled]
+        } else {
+            Vec::new()
+        };
+    }
+    let level = level.trim().to_string();
+    match mode {
+        ThinkingMode::Adaptive { .. } => vec![
+            ClaudeEffort::Adaptive(level.clone()),
+            ClaudeEffort::OutputConfig(level),
+        ],
+        ThinkingMode::Budget { takes_effort, .. } => budget_tokens(&level)
+            .map(ClaudeEffort::Budget)
+            .into_iter()
+            .chain(takes_effort.then_some(ClaudeEffort::OutputConfig(level)))
+            .collect(),
+        ThinkingMode::NoThinking => vec![ClaudeEffort::OutputConfig(level)],
+    }
+}
+
+/// What a request carries for `level` on a model in `mode`: the first of its
+/// [`candidates`] whose shape `allows` (the replay gate) lets through.
+pub fn choose(
+    level: &str,
+    mode: ThinkingMode,
+    allows: impl Fn(EffortShape) -> bool,
+) -> Option<ClaudeEffort> {
+    candidates(level, mode)
+        .into_iter()
+        .find(|effort| effort.shape().is_none_or(&allows))
+}
+
+/// Whether the replay gate keeps `level` off the request for a model in
+/// `mode`: something would be sent for it, but no shape has passed.
+pub fn held_back(level: &str, mode: ThinkingMode, allows: impl Fn(EffortShape) -> bool) -> bool {
+    !candidates(level, mode).is_empty() && choose(level, mode, allows).is_none()
+}
+
+#[cfg(test)]
+#[path = "claude_thinking_tests.rs"]
+mod tests;

@@ -36,7 +36,8 @@ fn anthropic_page() -> Value {
                         "supported": true,
                         "types": {
                             "enabled": {"supported": false},
-                            "adaptive": {"supported": true}
+                            "adaptive": {"supported": true},
+                            "disabled": {"supported": true}
                         }
                     },
                     "effort": {
@@ -70,6 +71,46 @@ fn anthropic_page() -> Value {
                     "effort": {"supported": false}
                 }
             },
+            {
+                "id": "claude-opus-5-5",
+                "capabilities": {
+                    "thinking": {
+                        "supported": true,
+                        "types": {
+                            "adaptive": {"supported": true},
+                            "disabled": {"supported": false}
+                        }
+                    },
+                    "effort": {
+                        "supported": true,
+                        "low": {"supported": true},
+                        "medium": {"supported": true},
+                        "high": {"supported": true},
+                        "xhigh": {"supported": true},
+                        "max": {"supported": true}
+                    }
+                }
+            },
+            {
+                "id": "claude-sonnet-4-5",
+                "capabilities": {
+                    "thinking": {
+                        "supported": true,
+                        "types": {
+                            "enabled": {"supported": true},
+                            "disabled": {"supported": true}
+                        }
+                    },
+                    "effort": {"supported": false}
+                }
+            },
+            {
+                "id": "claude-no-thinking",
+                "capabilities": {
+                    "thinking": {"supported": false},
+                    "effort": {"supported": false}
+                }
+            },
             {"id": "claude-no-capabilities"},
             {"id": "claude-null-effort", "capabilities": {"effort": null, "thinking": null}},
             {"display_name": "no id, skipped"}
@@ -90,35 +131,57 @@ fn anthropic_models_carry_their_effort_levels_and_thinking_types() {
             "claude-opus-4-8",
             "claude-opus-4-5",
             "claude-haiku-4-5",
+            "claude-opus-5-5",
+            "claude-sonnet-4-5",
+            "claude-no-thinking",
             "claude-no-capabilities",
             "claude-null-effort"
         ]
     );
+    let thinking = |info: &ModelInfo| info.effort.as_ref().unwrap().thinking.clone().unwrap();
+    let caps = |types: &[&str], takes_effort| ThinkingCaps {
+        types: types.iter().map(|t| t.to_string()).collect(),
+        takes_effort,
+    };
+
+    // Adaptive, and can turn thinking off: its levels, in the fixed order, and Off.
     assert_eq!(
         levels(&models[0]),
-        Some(vec!["low", "medium", "high", "xhigh", "max"]),
+        Some(vec!["off", "low", "medium", "high", "xhigh", "max"]),
         "listed in the fixed order"
     );
-    assert_eq!(
-        models[0].effort.as_ref().unwrap().thinking_types,
-        ["adaptive"]
-    );
+    assert_eq!(thinking(&models[0]), caps(&["adaptive", "disabled"], true));
+    // Budget-only, taking effort too: Low/Medium/High.
     assert_eq!(levels(&models[1]), Some(vec!["low", "medium", "high"]));
+    assert_eq!(thinking(&models[1]), caps(&["enabled"], true));
+    // Budget-only without effort: Low/Medium/High still, mapped to budgets.
+    assert_eq!(levels(&models[2]), Some(vec!["low", "medium", "high"]));
+    assert_eq!(thinking(&models[2]), caps(&["enabled"], false));
+    // Adaptive, and disabling is a 400: no Off.
     assert_eq!(
-        models[1].effort.as_ref().unwrap().thinking_types,
-        ["enabled"]
+        levels(&models[3]),
+        Some(vec!["low", "medium", "high", "xhigh", "max"])
     );
+    assert_eq!(thinking(&models[3]), caps(&["adaptive"], true));
+    // Budget-only and can turn thinking off: Off too.
     assert_eq!(
-        levels(&models[2]),
+        levels(&models[4]),
+        Some(vec!["off", "low", "medium", "high"])
+    );
+    assert_eq!(thinking(&models[4]), caps(&["disabled", "enabled"], false));
+    // Doesn't think and takes no effort.
+    assert_eq!(
+        levels(&models[5]),
         Some(vec![]),
         "the model takes no effort"
     );
+    assert_eq!(thinking(&models[5]), caps(&[], false));
     assert_eq!(
-        levels(&models[3]),
+        levels(&models[6]),
         None,
         "unknown: the built-in table applies"
     );
-    assert_eq!(levels(&models[4]), None);
+    assert_eq!(levels(&models[7]), None);
     assert_eq!(next.as_deref(), Some("claude-null-effort"));
 }
 

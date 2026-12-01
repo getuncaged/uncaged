@@ -8,13 +8,14 @@ use futures::stream::BoxStream;
 use serde_json::{Value, json};
 
 use super::sse::SseDecoder;
-use super::{Provider, ProviderEvent, effort_fallback, replay_fallback, request_effort};
+use super::{Provider, ProviderEvent, claude_effort, effort_fallback, replay_fallback};
+use crate::claude_thinking::ClaudeEffort;
 use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg};
 use crate::reasoning::{
     Reasoning, ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire,
 };
-use crate::replay_gate::GateWire;
+use crate::replay_gate::LiveCheck;
 
 #[derive(Clone)]
 pub struct AnthropicProvider {
@@ -23,8 +24,12 @@ pub struct AnthropicProvider {
     pub base_url: String,
     pub max_tokens: u32,
     pub effort: Option<String>,
-    /// How `effort` is sent: `output_config.effort`, or never.
+    /// Whether `effort` is sent (`output_config`, in the shape the model's
+    /// thinking takes; see [`crate::claude_thinking`]), or never.
     pub effort_style: EffortStyle,
+    /// The replay gate's record of live checks:
+    /// [`crate::replay_gate::LIVE_CHECKS`] outside tests.
+    pub live_checks: &'static [LiveCheck],
 }
 
 impl Provider for AnthropicProvider {
@@ -41,9 +46,10 @@ impl Provider for AnthropicProvider {
 }
 
 impl AnthropicProvider {
-    /// The Messages request body. `effort` is the level to send, already past
-    /// the replay gate; `None` leaves the body as it was before effort.
-    fn request_body(&self, conversation: &Conversation, effort: Option<&str>) -> Value {
+    /// The Messages request body. `effort` is what to send for the level,
+    /// already past the replay gate; `None` leaves the body as it was before
+    /// effort.
+    fn request_body(&self, conversation: &Conversation, effort: Option<&ClaudeEffort>) -> Value {
         let mut body = json!({
             "model": self.model,
             "max_tokens": self.max_tokens,
@@ -53,9 +59,20 @@ impl AnthropicProvider {
             "stream": true,
         });
         if let Some(effort) = effort {
-            self.effort_style.insert(&mut body, effort);
+            effort.insert(&mut body);
         }
         body
+    }
+
+    /// What this request carries for the configured level, if anything.
+    fn effort(&self) -> Option<ClaudeEffort> {
+        claude_effort(
+            self.effort.as_deref(),
+            self.effort_style,
+            &self.base_url,
+            &self.model,
+            self.live_checks,
+        )
     }
 
     /// Who produces this provider's reasoning, and so whose reasoning it
@@ -81,14 +98,8 @@ impl AnthropicProvider {
         conversation: Conversation,
         tx: &mpsc::UnboundedSender<ProviderEvent>,
     ) -> anyhow::Result<()> {
-        let effort = request_effort(
-            self.effort.as_deref(),
-            GateWire::Anthropic,
-            self.effort_style,
-            &self.base_url,
-            &self.model,
-        );
-        let mut body = self.request_body(&conversation, effort.as_deref());
+        let effort = self.effort();
+        let mut body = self.request_body(&conversation, effort.as_ref());
         if replay_fallback::known_rejected(&self.base_url, &self.model) {
             strip_replay(&mut body);
         }
@@ -115,9 +126,12 @@ impl AnthropicProvider {
                 && !effort_retried
                 && effort_fallback::rejects_effort(status, &text)
             {
-                // The model doesn't take an effort setting: send it without.
+                // The model doesn't take this effort setting: send it as
+                // before effort, without `thinking` or `output_config.effort`
+                // and with the configured `max_tokens`.
                 effort_fallback::remember_unsupported(&self.base_url, &self.model);
                 effort_fallback::strip_effort(&mut body);
+                body["max_tokens"] = json!(self.max_tokens);
                 effort_retried = true;
             } else {
                 anyhow::bail!("Anthropic API error {status}: {text}");

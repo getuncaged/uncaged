@@ -213,6 +213,7 @@ fn inputs<'a>(preset: &'a str, saved: Option<&'a str>, manual: &'a [String]) -> 
         saved,
         manual,
         discovered: None,
+        thinking: None,
         rejected: false,
         style: None,
     }

@@ -24,12 +24,15 @@
 //! - **No fallback between shapes:** a shape recorded as failed is never used,
 //!   even if another entry says it passed.
 //! - **Enforced where the request is built**, whatever the level's source
-//!   (built-in table, manual field, discovery): see `providers::request_effort`.
+//!   (built-in table, manual field, discovery): see `providers::request_effort`
+//!   and, on the Anthropic wire, `providers::claude_effort`.
 //!
 //! Which shape a request uses is the connection's send style
 //! ([`crate::effort_style`], #75); "never send" sends nothing whatever the gate
-//! says. Later parts plug in here: #77 adds its shape to [`EffortShape`], and
-//! each shape's checks are recorded below as they're run.
+//! says. On the Anthropic wire the shape also depends on how the model thinks
+//! ([`crate::claude_thinking`], #77): adaptive thinking, a thinking budget, or
+//! `output_config.effort` alone. Each shape's checks are recorded below as
+//! they're run.
 
 use crate::reasoning::{self, ReasoningFormat};
 
@@ -69,6 +72,12 @@ pub enum EffortShape {
     ReasoningEffort,
     /// OpenRouter's `reasoning: {effort}` object (#75).
     ReasoningObject,
+    /// Anthropic's `thinking: {type: "adaptive", display: "summarized"}` with
+    /// `output_config: {effort}`, for adaptive Claude models (#77).
+    AdaptiveThinking,
+    /// Anthropic's `thinking: {type: "enabled", budget_tokens}`, for
+    /// budget-only Claude models (#77).
+    BudgetThinking,
 }
 
 /// A family of models that need their reasoning replayed in tool loops.
@@ -152,6 +161,17 @@ pub struct LiveCheck {
 ///   one other reasoning model. Each family that passes is recorded on its own;
 ///   every other model sent effort on OpenRouter counts as
 ///   [`ReplayFamily::OpenRouterReasoning`].
+/// - Claude on the Anthropic wire (#77), each untested so far and so not sent:
+///   - [`EffortShape::AdaptiveThinking`] on an adaptive model (e.g. Claude
+///     Opus 4.8 or Sonnet 5). Until it passes, adaptive models keep getting
+///     `output_config.effort` alone (the entry below).
+///   - [`EffortShape::BudgetThinking`] on a budget-only model (e.g. Claude
+///     Haiku 4.5). Until it passes, budget-only models get nothing, except
+///     those that take `output_config.effort` (Opus 4.5), which keep it.
+///
+///   Each is a multi-turn tool loop at a non-Default level, with the request
+///   body checked. A pass is recorded as a [`LiveCheck`] with the host it ran
+///   against; a failure as [`Verdict::Failed`], which keeps the shape off.
 pub const LIVE_CHECKS: &[LiveCheck] = &[
     // Claude, `output_config.effort`, Anthropic wire. This is a production
     // record, not a recorded test run. The evidence:
