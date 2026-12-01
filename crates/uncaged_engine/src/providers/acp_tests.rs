@@ -65,6 +65,7 @@ fn a_turn_from_tool_results_prompts_with_them() {
     conversation.messages.push(NeutralMsg::Assistant {
         text: Some("Not yet.".into()),
         tool_uses: vec![],
+        reasoning: vec![],
     });
     conversation
         .messages
