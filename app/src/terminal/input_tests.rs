@@ -75,7 +75,6 @@ use crate::terminal::input::slash_command_model::SlashCommandEntryState;
 use crate::terminal::input::slash_commands::SlashCommandsEvent;
 use crate::terminal::keys::TerminalKeybindings;
 use crate::terminal::local_shell::LocalShellState;
-use crate::terminal::local_tty::shell::ShellStarter;
 use crate::terminal::model::ansi::{Handler, PrecmdValue};
 use crate::terminal::model::block::{BlockId, SerializedBlock};
 use crate::terminal::model::blocks::{insert_block, BlockListPoint};
@@ -358,12 +357,19 @@ pub async fn add_window_with_bootstrapped_terminal_and_window_id(
 ) -> (WindowId, ViewHandle<TerminalView>) {
     let tips_model = app.add_model(|_| TipsCompleted::default());
 
-    let shell_starter_source = ShellStarter::init(Default::default())
+    // Pin the shell rather than using this machine's login shell, so the tests
+    // behave the same everywhere: GitHub's macOS runner logs in with bash, a
+    // developer's Mac usually with zsh, and zsh-only options and highlighting
+    // then diverged.
+    #[cfg(unix)]
+    let shell_type = ShellType::Zsh;
+    #[cfg(not(unix))]
+    let shell_type = crate::terminal::local_tty::shell::ShellStarter::init(Default::default())
         .expect("Could not create a shell starter source or wsl name")
         .to_shell_starter_source()
         .await
-        .expect("Could not create a shell starter source");
-    let shell_type = shell_starter_source.shell_type();
+        .expect("Could not create a shell starter source")
+        .shell_type();
 
     let session_info = session_info
         .unwrap_or_else(SessionInfo::new_for_test)
