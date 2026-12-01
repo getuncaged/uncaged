@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::claude_thinking::ThinkingCaps;
 use crate::connections::Connection;
 use crate::effort::EffortState;
 use crate::{config, connections, fsutil};
@@ -82,10 +83,10 @@ pub struct EffortSpec {
     /// Reasoning can't be turned off (OpenRouter's `mandatory`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mandatory: bool,
-    /// The thinking types the model supports (Anthropic's
-    /// `capabilities.thinking.types`: `adaptive`, `enabled`, …). Kept for #77.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub thinking_types: Vec<String>,
+    /// How the model thinks, from Anthropic's `capabilities` (#77). `None`
+    /// when the provider didn't say; a Claude model is then assumed adaptive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<ThinkingCaps>,
 }
 
 /// Discovery's state for one connection, for the editor.
@@ -103,6 +104,8 @@ pub struct DiscoveryStatus {
 pub struct DiscoveredEffort {
     /// `None` when discovery reported nothing for the model's levels.
     pub levels: Option<Vec<String>>,
+    /// How the model thinks, when discovery learned it (Anthropic, #77).
+    pub thinking: Option<ThinkingCaps>,
     pub rejected: bool,
 }
 
@@ -208,15 +211,27 @@ impl ModelCache {
     ) -> DiscoveredEffort {
         let server = server_key(wire, base_url);
         let model = model.trim();
-        let levels = self
+        let spec = self
             .entry(id, &server)
             .and_then(|entry| entry.models.iter().find(|info| info.id == model))
-            .and_then(|info| info.effort.as_ref())
-            .map(|spec| spec.levels.clone());
+            .and_then(|info| info.effort.as_ref());
         DiscoveredEffort {
-            levels,
+            levels: spec.map(|spec| spec.levels.clone()),
+            thinking: spec.and_then(|spec| spec.thinking.clone()),
             rejected: self.rejected(&server, model),
         }
+    }
+
+    /// How `model` on `server` thinks, as the last discovery that reported it
+    /// said (#77). `None` when no discovery for that server did.
+    pub fn thinking_on(&self, server: &str, model: &str) -> Option<ThinkingCaps> {
+        let model = model.trim();
+        self.connections
+            .values()
+            .filter(|entry| entry.server == server)
+            .flat_map(|entry| &entry.models)
+            .filter(|info| info.id == model)
+            .find_map(|info| info.effort.as_ref()?.thinking.clone())
     }
 
     /// The models the picker offers for `conn`: the preset's list, then the
@@ -262,8 +277,7 @@ impl ModelCache {
     /// `conn`'s effort resolved for its current model, with what discovery
     /// learned.
     pub fn effort_state(&self, conn: &Connection) -> EffortState {
-        let discovered = self.effort_for(&conn.id, &conn.wire, &conn.base_url, &conn.model);
-        conn.effort_state(discovered.levels.as_deref(), discovered.rejected)
+        conn.effort_state(&self.effort_for(&conn.id, &conn.wire, &conn.base_url, &conn.model))
     }
 
     /// Record a successful discovery for connection `id` on `server`: its models
@@ -367,6 +381,12 @@ pub fn merged_models(preset: &[&str], discovered: &[&str], current: &str) -> Vec
 /// run of the app still applies.
 pub(crate) fn effort_rejected(base_url: &str, model: &str) -> bool {
     load().rejected(&server_key("", base_url), model)
+}
+
+/// How `model` on the Anthropic server at `base_url` thinks, from its last
+/// known capabilities. Read on every Anthropic request.
+pub(crate) fn claude_thinking(base_url: &str, model: &str) -> Option<ThinkingCaps> {
+    load().thinking_on(&server_key("anthropic", base_url), model)
 }
 
 /// Record that `model` on the server at `base_url` rejected effort, on every

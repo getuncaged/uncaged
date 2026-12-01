@@ -28,6 +28,7 @@
 
 mod acp_config;
 mod catalog;
+mod claude_thinking;
 mod code_search;
 mod config;
 mod connections;

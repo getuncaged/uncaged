@@ -21,6 +21,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::catalog;
+use crate::claude_thinking::{self, ThinkingCaps, ThinkingMode};
 use crate::effort_style::EffortStyle;
 use crate::replay_gate::{self, GateWire};
 
@@ -152,6 +153,10 @@ pub struct EffortInputs<'a> {
     /// Levels discovered from the provider for `model`. `None` when nothing was
     /// discovered; `Some(&[])` when the provider said the model has none.
     pub discovered: Option<&'a [String]>,
+    /// How `model` thinks, when discovery learned it (Anthropic, #77). Decides
+    /// the shape a level goes out in on the Anthropic wire, and so whether the
+    /// replay gate holds it back.
+    pub thinking: Option<&'a ThinkingCaps>,
     /// The connection's own send style; `None` uses the preset's
     /// ([`EffortStyle::preset_default`]).
     pub style: Option<EffortStyle>,
@@ -216,10 +221,21 @@ pub fn resolve(inputs: &EffortInputs) -> EffortState {
     let style = EffortStyle::resolve(inputs.style, inputs.preset, inputs.wire);
     // "Never send" isn't the gate holding effort back: nothing is sent either way.
     let shape = style.and_then(EffortStyle::shape);
-    let held_back = effective.is_some()
-        && gate_wire(inputs.wire, inputs.base_url)
-            .zip(shape)
-            .is_some_and(|(wire, shape)| !replay_gate::allows(wire, inputs.model, shape));
+    let held_back = match (
+        effective.as_deref(),
+        gate_wire(inputs.wire, inputs.base_url),
+        shape,
+    ) {
+        // On the Anthropic wire the shape follows how the model thinks, and
+        // falls back to what it was sent before #77 (`claude_thinking`).
+        (Some(level), Some(GateWire::Anthropic), Some(_)) => claude_thinking::held_back(
+            level,
+            ThinkingMode::of(inputs.model, inputs.thinking),
+            |shape| replay_gate::allows(GateWire::Anthropic, inputs.model, shape),
+        ),
+        (Some(_), Some(wire), Some(shape)) => !replay_gate::allows(wire, inputs.model, shape),
+        (None, _, _) | (_, None, _) | (_, _, None) => false,
+    };
     EffortState {
         levels,
         source,

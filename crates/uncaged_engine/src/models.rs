@@ -41,6 +41,7 @@ use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
+use crate::claude_thinking::ThinkingCaps;
 use crate::connections::{self, Connection};
 use crate::effort;
 use crate::model_cache::{self, CachedDiscovery, EffortSpec, ModelInfo};
@@ -591,29 +592,57 @@ fn supported_keys(capability: &Value) -> Vec<String> {
         .collect()
 }
 
-/// A Claude model's effort from its `capabilities`. `None` when the response
-/// doesn't say (no `effort` capability, as on an older API version, or one that
-/// lists no levels), so the built-in table applies.
+/// A Claude model's effort from its `capabilities`: the levels it offers, and
+/// how it thinks (#77). A budget-only model offers Low/Medium/High, which map
+/// to thinking budgets; a model that can turn thinking off offers Off too
+/// ([`ThinkingCaps::offered_levels`]). `None` when the response doesn't say
+/// enough for the levels (no `effort` capability, as on an older API version,
+/// or one that lists no levels, on a model that isn't budget-only), so the
+/// built-in table applies.
 fn anthropic_effort(capabilities: &Value) -> Option<EffortSpec> {
-    let capability = &capabilities["effort"];
+    let reported = anthropic_effort_levels(&capabilities["effort"]);
+    let takes_effort = reported.as_ref().is_some_and(|levels| !levels.is_empty());
+    let thinking = anthropic_thinking(&capabilities["thinking"], takes_effort);
+    let levels = match &thinking {
+        Some(caps) => caps.offered_levels(reported)?,
+        None => reported?,
+    };
+    Some(EffortSpec {
+        levels,
+        thinking,
+        ..Default::default()
+    })
+}
+
+/// The levels under Anthropic's `capabilities.effort`: empty when it says the
+/// model takes none, `None` when it doesn't say.
+fn anthropic_effort_levels(capability: &Value) -> Option<Vec<String>> {
     if !capability.is_object() {
         return None;
     }
-    let thinking_types = supported_keys(&capabilities["thinking"]["types"]);
     if capability["supported"].as_bool() == Some(false) {
-        return Some(EffortSpec {
-            thinking_types,
-            ..Default::default()
-        });
+        return Some(Vec::new());
     }
     let levels = effort::ordered(&supported_keys(capability));
-    if levels.is_empty() {
+    (!levels.is_empty()).then_some(levels)
+}
+
+/// How a Claude model thinks, from `capabilities.thinking`: the supported
+/// `types`, or none when thinking isn't supported. `None` when it doesn't say
+/// (missing or `null`), so a Claude model is assumed adaptive.
+fn anthropic_thinking(capability: &Value, takes_effort: bool) -> Option<ThinkingCaps> {
+    let types = if capability["types"].is_object() {
+        let mut types = supported_keys(&capability["types"]);
+        types.sort();
+        types
+    } else if capability["supported"].as_bool() == Some(false) {
+        Vec::new()
+    } else {
         return None;
-    }
-    Some(EffortSpec {
-        levels,
-        thinking_types,
-        ..Default::default()
+    };
+    Some(ThinkingCaps {
+        types,
+        takes_effort,
     })
 }
 
@@ -674,7 +703,7 @@ fn openrouter_effort(model: &Value) -> Option<EffortSpec> {
             .as_str()
             .and_then(effort::normalize),
         mandatory,
-        thinking_types: Vec::new(),
+        thinking: None,
     })
 }
 

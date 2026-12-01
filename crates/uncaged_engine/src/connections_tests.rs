@@ -594,7 +594,7 @@ fn a_model_switch_keeps_the_choice_and_projects_the_step_down() {
     assert_eq!(conn.base_url, "https://api.openai.com/v1");
     assert_eq!(conn.api_key.as_deref(), Some("sk-test"));
     assert_eq!(projected_effort().as_deref(), Some("high"));
-    let state = conn.effort_state(None, false);
+    let state = conn.effort_state(&Default::default());
     assert!(state.adjusted);
 
     // A model with no known levels sends nothing; switching back restores the choice.
@@ -624,7 +624,7 @@ fn a_held_back_level_is_still_projected_for_the_request_builder_to_gate() {
     let state = connections::load()
         .get(&added.id)
         .unwrap()
-        .effort_state(None, false);
+        .effort_state(&Default::default());
     assert!(state.held_back);
 }
 
@@ -880,7 +880,7 @@ fn openrouter_sends_the_reasoning_object_by_default() {
     assert_eq!(projected_effort().as_deref(), Some("high"));
     // No live check of the reasoning object is recorded, so the request builder
     // holds it back.
-    assert!(conn.effort_state(None, false).held_back);
+    assert!(conn.effort_state(&Default::default()).held_back);
 }
 
 #[test]
@@ -895,7 +895,7 @@ fn a_custom_endpoint_can_be_set_to_never_send_effort() {
     let conn = connections::load().get(&added.id).unwrap().clone();
     assert_eq!(conn.effort_style, Some(EffortStyle::Never));
     assert_eq!(projected_style(), Some(EffortStyle::Never));
-    let state = conn.effort_state(None, false);
+    let state = conn.effort_state(&Default::default());
     assert_eq!(state.style, Some(EffortStyle::Never));
     assert!(
         !state.held_back,

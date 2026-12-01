@@ -38,13 +38,16 @@ pub(super) fn rejects_effort(status: reqwest::StatusCode, body: &str) -> bool {
 }
 
 /// Take effort off a request body, in every style it can be sent in: a
-/// top-level `reasoning_effort`, OpenRouter's `reasoning` object and Anthropic's
-/// `output_config.effort` (the rest of `output_config`, if any, stays).
+/// top-level `reasoning_effort`, OpenRouter's `reasoning` object, and
+/// Anthropic's `thinking` and `output_config.effort` (the rest of
+/// `output_config`, if any, stays). Anthropic's raised `max_tokens` is the
+/// provider's to put back.
 pub(super) fn strip_effort(body: &mut Value) {
     let Some(object) = body.as_object_mut() else {
         return;
     };
     object.remove("reasoning_effort");
+    object.remove("thinking");
     object.remove("reasoning");
     if let Some(output_config) = object
         .get_mut("output_config")

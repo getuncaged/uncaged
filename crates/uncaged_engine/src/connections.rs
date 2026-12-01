@@ -19,6 +19,7 @@ use crate::catalog::{Preset, Wire};
 use crate::config::{AcpEffort, ProviderConfig, UncagedConfig};
 use crate::effort::{EffortInputs, EffortState};
 use crate::effort_style::EffortStyle;
+use crate::model_cache::DiscoveredEffort;
 use crate::{acp_config, catalog, config, effort, effort_style, model_cache};
 
 const DEFAULT_MAX_TOKENS: u32 = 8192;
@@ -161,10 +162,10 @@ impl Connection {
     /// then the built-in table. Discovered levels are what an HTTP provider reported
     /// for the model (`discovered`, from the
     /// [model cache](crate::model_cache::ModelCache::effort_state), which also says
-    /// whether the model `rejected` effort since the last refresh), or for a CLI
-    /// agent other than Claude Code, what its agent advertised at the connection's
-    /// last session ([`acp_config::resolve_effort`], #79).
-    pub fn effort_state(&self, discovered: Option<&[String]>, rejected: bool) -> EffortState {
+    /// how the model thinks and whether it rejected effort since the last refresh),
+    /// or for a CLI agent other than Claude Code, what its agent advertised at the
+    /// connection's last session ([`acp_config::resolve_effort`], #79).
+    pub fn effort_state(&self, discovered: &DiscoveredEffort) -> EffortState {
         acp_config::resolve_effort(
             &EffortInputs {
                 wire: &self.wire,
@@ -173,9 +174,10 @@ impl Connection {
                 model: &self.model,
                 saved: self.effort.as_deref(),
                 manual: &self.effort_levels,
-                discovered,
+                discovered: discovered.levels.as_deref(),
+                thinking: discovered.thinking.as_ref(),
                 style: self.effort_style,
-                rejected,
+                rejected: discovered.rejected,
             },
             &self.id,
         )
