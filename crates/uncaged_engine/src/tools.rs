@@ -104,7 +104,17 @@ impl ToolRegistry {
         if supports(api::ToolType::FileGlobV2) {
             specs.push(spec_file_glob());
         }
-        if supports(api::ToolType::SuggestPrompt) {
+        // Only for the passive-suggestion request. The client treats a
+        // suggestion from an ordinary turn as running until the user acts on
+        // its chip, so the turn would look unfinished (#89).
+        let is_passive_suggestion = matches!(
+            request
+                .input
+                .as_ref()
+                .and_then(|input| input.r#type.as_ref()),
+            Some(api::request::input::Type::GeneratePassiveSuggestions(_))
+        );
+        if is_passive_suggestion && supports(api::ToolType::SuggestPrompt) {
             specs.push(spec_suggest_prompt());
         }
         if supports(api::ToolType::ReadShellCommandOutput) {
