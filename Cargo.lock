@@ -11544,6 +11544,7 @@ dependencies = [
  "anyhow",
  "axum",
  "futures",
+ "prost",
  "prost-types",
  "reqwest",
  "rustls",

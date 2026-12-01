@@ -10,6 +10,11 @@ use crate::proto::api;
 /// The agent-output field path used by `AppendToMessageContent` to stream text
 /// deltas into an existing message.
 const AGENT_OUTPUT_TEXT_PATH: &str = "agent_output.text";
+/// The agent-reasoning field path reasoning deltas stream into.
+const AGENT_REASONING_TEXT_PATH: &str = "agent_reasoning.reasoning";
+/// The field paths set when a reasoning block ends.
+const AGENT_REASONING_DURATION_PATH: &str = "agent_reasoning.finished_duration";
+const SERVER_MESSAGE_DATA_PATH: &str = "server_message_data";
 
 pub fn init_event(conversation_id: &str, request_id: &str, run_id: &str) -> api::ResponseEvent {
     api::ResponseEvent {
@@ -175,6 +180,59 @@ pub fn append_text(task_id: &str, message_id: &str, delta: &str) -> api::ClientA
     }
 }
 
+/// `AppendToMessageContent` — stream a reasoning delta into an existing
+/// agent-reasoning message.
+pub fn append_reasoning(task_id: &str, message_id: &str, delta: &str) -> api::ClientAction {
+    api::ClientAction {
+        action: Some(api::client_action::Action::AppendToMessageContent(
+            api::client_action::AppendToMessageContent {
+                task_id: task_id.to_string(),
+                // As with text, only the masked path is taken from this message.
+                message: Some(agent_reasoning_message(message_id, delta, "")),
+                mask: Some(prost_types::FieldMask {
+                    paths: vec![AGENT_REASONING_TEXT_PATH.to_string()],
+                }),
+            },
+        )),
+    }
+}
+
+/// `UpdateTaskMessage` — mark a streamed reasoning block finished after
+/// `duration`, storing `server_data` (what's needed to replay it; empty when
+/// it can't be replayed) on the message.
+pub fn finish_reasoning(
+    task_id: &str,
+    message_id: &str,
+    duration: std::time::Duration,
+    server_data: String,
+) -> api::ClientAction {
+    let mut message = agent_reasoning_message(message_id, "", "");
+    if let Some(api::message::Message::AgentReasoning(reasoning)) = &mut message.message {
+        reasoning.finished_duration = Some(proto_duration(duration));
+    }
+    let mut paths = vec![AGENT_REASONING_DURATION_PATH.to_string()];
+    if !server_data.is_empty() {
+        message.server_message_data = server_data;
+        paths.push(SERVER_MESSAGE_DATA_PATH.to_string());
+    }
+    api::ClientAction {
+        action: Some(api::client_action::Action::UpdateTaskMessage(
+            api::client_action::UpdateTaskMessage {
+                task_id: task_id.to_string(),
+                message: Some(message),
+                mask: Some(prost_types::FieldMask { paths }),
+            },
+        )),
+    }
+}
+
+fn proto_duration(duration: std::time::Duration) -> prost_types::Duration {
+    prost_types::Duration {
+        seconds: duration.as_secs() as i64,
+        nanos: duration.subsec_nanos() as i32,
+    }
+}
+
 /// The current wall clock as a proto timestamp.
 ///
 /// Uncaged one-history: emitted messages carry identity metadata -- request_id
@@ -217,6 +275,23 @@ pub fn agent_text_message(message_id: &str, text: &str, request_id: &str) -> api
         message: Some(api::message::Message::AgentOutput(
             api::message::AgentOutput {
                 text: text.to_string(),
+            },
+        )),
+        request_id: request_id.to_string(),
+        timestamp: Some(now_timestamp()),
+        ..Default::default()
+    }
+}
+
+/// An agent-reasoning message: the model's reasoning, which the client shows
+/// in a collapsible "Thinking" block (an empty one isn't shown).
+pub fn agent_reasoning_message(message_id: &str, text: &str, request_id: &str) -> api::Message {
+    api::Message {
+        id: message_id.to_string(),
+        message: Some(api::message::Message::AgentReasoning(
+            api::message::AgentReasoning {
+                reasoning: text.to_string(),
+                finished_duration: None,
             },
         )),
         request_id: request_id.to_string(),

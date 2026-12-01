@@ -40,6 +40,7 @@ mod model_cache;
 mod models;
 mod proto;
 mod providers;
+mod reasoning;
 mod replay_gate;
 mod request_parse;
 mod system_prompt;

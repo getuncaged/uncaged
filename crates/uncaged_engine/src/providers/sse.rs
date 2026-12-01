@@ -5,9 +5,13 @@
 //! semantics (event types, multi-line data, retry) — just the `data:` payloads.
 
 /// Accumulates bytes and yields complete `data:` payloads as they arrive.
+///
+/// Bytes are kept until a line is complete, so a multi-byte character split
+/// across network chunks decodes intact. That matters for reasoning: an
+/// Anthropic thinking block must be sent back exactly as it arrived.
 #[derive(Default)]
 pub struct SseDecoder {
-    buf: String,
+    buf: Vec<u8>,
 }
 
 impl SseDecoder {
@@ -17,10 +21,11 @@ impl SseDecoder {
 
     /// Feed a chunk of bytes; returns any newly-complete `data:` payloads.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
-        self.buf.push_str(&String::from_utf8_lossy(chunk));
+        self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.find('\n') {
-            let line: String = self.buf.drain(..=pos).collect();
+        while let Some(pos) = self.buf.iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line);
             let line = line.trim_end_matches(['\r', '\n']);
             if let Some(rest) = line.strip_prefix("data:") {
                 out.push(rest.trim().to_string());
@@ -29,3 +34,7 @@ impl SseDecoder {
         out
     }
 }
+
+#[cfg(test)]
+#[path = "sse_tests.rs"]
+mod tests;

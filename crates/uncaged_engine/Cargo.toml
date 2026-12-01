@@ -31,6 +31,8 @@ uuid.workspace = true
 uncaged_agent_api.workspace = true
 
 [dev-dependencies]
+# Encodes a task the way the client stores it, to test that replay data survives a restore.
+prost.workspace = true
 # The fake-server and discovery tests make real requests to a local server
 # through a reqwest client, which needs a TLS crypto provider installed.
 rustls.workspace = true
