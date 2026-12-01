@@ -11,7 +11,7 @@
 //! MCP tools are the easy case: their real schemas *do* arrive in the request's
 //! `mcp_context`, so we forward them verbatim and route calls to `CallMCPTool`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -41,8 +41,129 @@ const MAX_WAIT_SECONDS: f64 = 120.0;
 // `request_parse::lower_passive_suggestion`.
 const BUILTIN_SUGGEST_PROMPT: &str = "suggest_prompt";
 
+/// Every built-in tool's name, offered this turn or not. An MCP tool is never
+/// offered under one of these: its calls would run the built-in instead (#90).
+const BUILTIN_NAMES: &[&str] = &[
+    BUILTIN_RUN_SHELL,
+    BUILTIN_READ_FILES,
+    BUILTIN_SEARCH_CODEBASE,
+    BUILTIN_APPLY_DIFFS,
+    BUILTIN_GREP,
+    BUILTIN_FILE_GLOB,
+    BUILTIN_READ_SHELL_OUTPUT,
+    BUILTIN_WRITE_TO_SHELL,
+    BUILTIN_TRANSFER_TO_USER,
+    BUILTIN_SUGGEST_PROMPT,
+];
+
+/// The longest tool name model APIs accept.
+const MAX_TOOL_NAME_LEN: usize = 64;
+
 struct McpToolRef {
     server_id: String,
+    /// The tool's own name on its server, which may differ from the name it's
+    /// offered under (see [`McpToolNames`]).
+    name: String,
+}
+
+/// The names MCP tools are offered to the model under, keyed by (server id,
+/// tool name). A tool keeps its own name unless that name is a built-in
+/// tool's, is used by a tool on another server, or isn't a valid tool name
+/// (letters, digits, `_` and `-`, at most 64 characters). Then it's offered as
+/// `<server>__<tool>`, cleaned up the same way (#90).
+///
+/// Built from the request alone, so the registry and the history replay agree
+/// on every name.
+#[derive(Default)]
+pub(crate) struct McpToolNames(HashMap<(String, String), String>);
+
+impl McpToolNames {
+    pub(crate) fn from_request(request: &api::Request) -> Self {
+        let Some(ctx) = request.mcp_context.as_ref() else {
+            return Self::default();
+        };
+        let mut uses: HashMap<&str, usize> = HashMap::new();
+        for server in &ctx.servers {
+            for tool in &server.tools {
+                *uses.entry(tool.name.as_str()).or_default() += 1;
+            }
+        }
+        let mut taken: HashSet<String> =
+            BUILTIN_NAMES.iter().map(|name| name.to_string()).collect();
+        let mut names = HashMap::new();
+        for server in &ctx.servers {
+            let server_label = if server.name.trim().is_empty() {
+                server.id.as_str()
+            } else {
+                server.name.as_str()
+            };
+            for tool in &server.tools {
+                let key = (server.id.clone(), tool.name.clone());
+                if names.contains_key(&key) {
+                    continue;
+                }
+                let keeps_own_name = is_valid_tool_name(&tool.name)
+                    && uses.get(tool.name.as_str()) == Some(&1)
+                    && !taken.contains(&tool.name);
+                let base = if keeps_own_name {
+                    tool.name.clone()
+                } else {
+                    clean_tool_name(&format!("{server_label}__{}", tool.name))
+                };
+                let mut name = base.clone();
+                let mut n = 2;
+                while taken.contains(&name) {
+                    let suffix = format!("_{n}");
+                    let keep = MAX_TOOL_NAME_LEN.saturating_sub(suffix.len());
+                    name = format!("{}{suffix}", truncate_chars(&base, keep));
+                    n += 1;
+                }
+                taken.insert(name.clone());
+                names.insert(key, name);
+            }
+        }
+        Self(names)
+    }
+
+    /// The name the tool `tool` on server `server_id` is offered under.
+    fn offered_name(&self, server_id: &str, tool: &str) -> Option<&str> {
+        self.0
+            .get(&(server_id.to_string(), tool.to_string()))
+            .map(String::as_str)
+    }
+}
+
+fn is_valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_TOOL_NAME_LEN
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// `name` with every character a tool name can't have replaced by `_`, cut to
+/// the longest length model APIs accept.
+fn clean_tool_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = truncate_chars(&cleaned, MAX_TOOL_NAME_LEN);
+    if cleaned.is_empty() {
+        "mcp_tool".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
 }
 
 /// Everything the engine needs to present tools to a model and translate calls
@@ -132,22 +253,31 @@ impl ToolRegistry {
         // server each came from so we can populate `CallMCPTool.server_id`.
         // (A CLI subagent can't call them.)
         if let Some(ctx) = request.mcp_context.as_ref().filter(|_| !for_cli_subagent) {
+            let names = McpToolNames::from_request(request);
             for server in &ctx.servers {
                 for tool in &server.tools {
+                    let Some(name) = names.offered_name(&server.id, &tool.name) else {
+                        continue;
+                    };
+                    if mcp.contains_key(name) {
+                        // The same tool listed twice on one server.
+                        continue;
+                    }
                     let schema = tool
                         .input_schema
                         .as_ref()
                         .map(struct_to_json)
                         .unwrap_or_else(|| json!({ "type": "object" }));
                     specs.push(ToolSpec {
-                        name: tool.name.clone(),
+                        name: name.to_string(),
                         description: tool.description.clone(),
                         schema,
                     });
                     mcp.insert(
-                        tool.name.clone(),
+                        name.to_string(),
                         McpToolRef {
                             server_id: server.id.clone(),
+                            name: tool.name.clone(),
                         },
                     );
                 }
@@ -271,7 +401,7 @@ impl ToolRegistry {
             other => {
                 let mcp = self.mcp.get(other)?;
                 Some(tc::Tool::CallMcpTool(tc::CallMcpTool {
-                    name: other.to_string(),
+                    name: mcp.name.clone(),
                     args: Some(json_to_struct(input)),
                     server_id: mcp.server_id.clone(),
                 }))
@@ -324,7 +454,17 @@ fn encode_apply_diffs(input: &Value) -> api::message::tool_call::ApplyFileDiffs 
 
 /// Recover a neutral `ToolUse` from a Warp `ToolCall` stored in history, so the
 /// provider sees a consistent prior-turn tool call.
+#[cfg(test)]
 pub fn decode_tool_call(call: &api::message::ToolCall) -> ToolUse {
+    decode_tool_call_named(call, &McpToolNames::default())
+}
+
+/// [`decode_tool_call`], with MCP calls under the names their tools are
+/// offered under this turn (see [`McpToolNames`]).
+pub(crate) fn decode_tool_call_named(
+    call: &api::message::ToolCall,
+    mcp_names: &McpToolNames,
+) -> ToolUse {
     use api::message::tool_call::Tool;
     let (name, input) = match &call.tool {
         Some(Tool::RunShellCommand(c)) => (BUILTIN_RUN_SHELL, json!({ "command": c.command })),
@@ -377,7 +517,9 @@ pub fn decode_tool_call(call: &api::message::ToolCall) -> ToolUse {
             (BUILTIN_TRANSFER_TO_USER, json!({ "reason": t.reason }))
         }
         Some(Tool::CallMcpTool(m)) => (
-            m.name.as_str(),
+            mcp_names
+                .offered_name(&m.server_id, &m.name)
+                .unwrap_or(m.name.as_str()),
             m.args.as_ref().map(struct_to_json).unwrap_or(json!({})),
         ),
         _ => ("unknown_tool", json!({})),

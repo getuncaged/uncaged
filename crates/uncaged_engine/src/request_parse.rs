@@ -11,9 +11,9 @@ use crate::model::{Conversation, NeutralMsg, answer_tool_calls};
 use crate::proto::api;
 use crate::reasoning::ReasoningReplay;
 use crate::tools::{
-    ANSWERED_WAIT_ID_PREFIX, Replay, SKIPPED_WAIT_ID_PREFIX, cli_subagent_as_tool_call,
-    decode_history_result, decode_input_result, decode_tool_call, followed_command_id,
-    running_command_brief,
+    ANSWERED_WAIT_ID_PREFIX, McpToolNames, Replay, SKIPPED_WAIT_ID_PREFIX,
+    cli_subagent_as_tool_call, decode_history_result, decode_input_result, decode_tool_call_named,
+    followed_command_id, running_command_brief,
 };
 
 pub struct ParsedHistory {
@@ -56,6 +56,7 @@ pub fn parse(request: &api::Request) -> ParsedHistory {
 
     let mut seen_result_ids: HashSet<String> = HashSet::new();
     let mut new_tool_results = Vec::new();
+    let mcp_names = McpToolNames::from_request(request);
 
     // --- history ---
     // The client sends the root task and any subtask still in progress, in no
@@ -75,6 +76,7 @@ pub fn parse(request: &api::Request) -> ParsedHistory {
         lowered: HashSet::new(),
         builder: &mut builder,
         seen_result_ids: &mut seen_result_ids,
+        mcp_names: &mcp_names,
         cli_subtasks: Vec::new(),
         call_tasks: HashMap::new(),
         call_commands: HashMap::new(),
@@ -323,6 +325,8 @@ struct TaskWalk<'a, 'b> {
     lowered: HashSet<&'a str>,
     builder: &'b mut Conversation,
     seen_result_ids: &'b mut HashSet<String>,
+    /// The names MCP tools are offered under, for replaying their calls.
+    mcp_names: &'b McpToolNames,
     cli_subtasks: Vec<CliSubtask>,
     call_tasks: HashMap<String, String>,
     call_commands: HashMap<String, String>,
@@ -407,7 +411,7 @@ impl<'a> TaskWalk<'a, '_> {
                 }
                 _ => {}
             }
-            lower_history_message(message, self.builder, self.seen_result_ids);
+            lower_history_message(message, self.builder, self.seen_result_ids, self.mcp_names);
         }
     }
 }
@@ -473,6 +477,7 @@ fn lower_history_message(
     message: &api::Message,
     builder: &mut Conversation,
     seen_result_ids: &mut HashSet<String>,
+    mcp_names: &McpToolNames,
 ) {
     use api::message::Message as M;
     match &message.message {
@@ -482,7 +487,7 @@ fn lower_history_message(
                 builder.push_assistant_text(ao.text.clone());
             }
         }
-        Some(M::ToolCall(tc)) => builder.push_tool_use(decode_tool_call(tc)),
+        Some(M::ToolCall(tc)) => builder.push_tool_use(decode_tool_call_named(tc, mcp_names)),
         Some(M::ToolCallResult(tr)) => {
             let result = decode_history_result(tr);
             seen_result_ids.insert(result.id.clone());
