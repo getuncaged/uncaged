@@ -16,8 +16,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{Preset, Wire};
-use crate::config::{Effort, ProviderConfig, UncagedConfig};
-use crate::{catalog, config};
+use crate::config::{ProviderConfig, UncagedConfig};
+use crate::effort::{EffortInputs, EffortState};
+use crate::{catalog, config, effort};
 
 const DEFAULT_MAX_TOKENS: u32 = 8192;
 
@@ -47,9 +48,24 @@ pub struct Connection {
     pub cli_command: Vec<String>,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
-    /// How hard the model should think; `None` leaves it at the model's default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<Effort>,
+    /// How hard the model should think: a level name in the provider's own
+    /// words, or `None` (Default), which sends nothing. Kept across model
+    /// switches; what's sent is resolved for the current model
+    /// ([`Connection::effort_state`]).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "effort::deserialize_effort"
+    )]
+    pub effort: Option<String>,
+    /// The editor's manual **Effort levels**. When non-empty, they're the levels
+    /// this connection offers, replacing discovered and built-in ones.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "effort::deserialize_levels"
+    )]
+    pub effort_levels: Vec<String>,
     /// Whether this provider requires an API key (drives the "Needs key" badge).
     #[serde(default)]
     pub needs_key: bool,
@@ -84,6 +100,7 @@ impl Connection {
             cli_command: preset.cli_command.iter().map(|s| s.to_string()).collect(),
             max_tokens: DEFAULT_MAX_TOKENS,
             effort: None,
+            effort_levels: Vec::new(),
             needs_key: preset.needs_key,
             local: preset.local,
         }
@@ -121,8 +138,29 @@ impl Connection {
         }
     }
 
+    /// This connection's effort, resolved for its current model: the levels it
+    /// offers, the level to send and whether the saved choice was stepped down.
+    /// `discovered` is what the provider reported for the model, if anything.
+    pub fn effort_state(&self, discovered: Option<&[String]>) -> EffortState {
+        effort::resolve(&EffortInputs {
+            wire: &self.wire,
+            preset: &self.preset,
+            base_url: &self.base_url,
+            model: &self.model,
+            saved: self.effort.as_deref(),
+            manual: &self.effort_levels,
+            discovered,
+        })
+    }
+
     /// Project this connection onto the engine's single-provider config shape.
+    ///
+    /// The effort is the level resolved for the current model (nothing when the
+    /// model supports none); the replay gate is applied later, where each
+    /// request is built.
     pub fn to_provider(&self) -> ProviderConfig {
+        // Discovered levels join here once discovery lands (#76, #78, #79).
+        let effort = self.effort_state(None).effective;
         match self.wire.as_str() {
             "anthropic" => ProviderConfig::Anthropic {
                 api_key: self.api_key.clone().unwrap_or_default(),
@@ -133,12 +171,12 @@ impl Connection {
                     self.base_url.clone()
                 },
                 max_tokens: self.max_tokens,
-                effort: self.effort,
+                effort: effort.clone(),
             },
             "cli" => ProviderConfig::Acp {
                 command: self.cli_command.clone(),
                 model: Some(self.model.clone()).filter(|m| !m.trim().is_empty()),
-                effort: self.effort,
+                effort,
             },
             // openai_compatible and anything else.
             _ => ProviderConfig::OpenAiCompatible {
@@ -147,7 +185,7 @@ impl Connection {
                 model: self.model.clone(),
                 max_tokens: self.max_tokens,
                 label: Some(self.label.clone()),
-                effort: self.effort,
+                effort,
             },
         }
     }
@@ -384,6 +422,10 @@ pub struct ConnectionFields {
     pub api_key: Option<String>,
     /// argv for a CLI agent (ignored for HTTP providers).
     pub cli_command: Vec<String>,
+    /// The effort choice; `None` is Default.
+    pub effort: Option<String>,
+    /// The manual **Effort levels**; empty for none.
+    pub effort_levels: Vec<String>,
 }
 
 /// What [`add_configured`] did.
@@ -447,28 +489,12 @@ pub struct UpdateOutcome {
 /// Refuses (writing nothing) to move a connection that needs a key to a
 /// different server without a new key: the stored key is never sent to
 /// another server, so the result couldn't run.
-pub fn update(
-    id: &str,
-    label: String,
-    base_url: String,
-    model: String,
-    api_key: Option<String>,
-    cli_command: Vec<String>,
-) -> anyhow::Result<UpdateOutcome> {
+pub fn update(id: &str, fields: ConnectionFields) -> anyhow::Result<UpdateOutcome> {
     modify(|roster| {
         let Some(conn) = roster.connections.iter_mut().find(|c| c.id == id) else {
             anyhow::bail!("That connection no longer exists.");
         };
-        apply_fields(
-            conn,
-            ConnectionFields {
-                label,
-                base_url,
-                model,
-                api_key,
-                cli_command,
-            },
-        )
+        apply_fields(conn, fields)
     })
 }
 
@@ -477,6 +503,8 @@ fn apply_fields(conn: &mut Connection, fields: ConnectionFields) -> anyhow::Resu
     let mut outcome = UpdateOutcome::default();
     conn.label = fields.label.trim().to_string();
     conn.model = fields.model.trim().to_string();
+    conn.effort = fields.effort.as_deref().and_then(effort::normalize);
+    conn.effort_levels = effort::ordered(&fields.effort_levels);
     // A CLI agent is customized through its command line (its editable lever),
     // not a URL/key: store the edited argv and keep base_url empty. An HTTP
     // provider is the mirror image — the URL is its base_url and it has no
@@ -541,12 +569,26 @@ fn same_server(a: &str, b: &str) -> bool {
     a.is_tuple() && a == b
 }
 
-/// Set how hard a connection's model should think (`None` = the model's default).
-pub fn set_effort(id: &str, effort: Option<Effort>) -> anyhow::Result<()> {
+/// Set how hard a connection's model should think: a level name, or `None`
+/// (Default), which sends nothing.
+pub fn set_effort(id: &str, effort: Option<&str>) -> anyhow::Result<()> {
     modify(|roster| {
         if let Some(conn) = roster.connections.iter_mut().find(|c| c.id == id) {
-            conn.effort = effort;
+            conn.effort = effort.and_then(effort::normalize);
         }
+        Ok(())
+    })
+}
+
+/// Switch a connection to another model, leaving every other field as it is.
+/// The saved effort is kept, so switching back restores it; what's sent is
+/// resolved for the new model (product invariant 9).
+pub fn set_model(id: &str, model: &str) -> anyhow::Result<()> {
+    modify(|roster| {
+        let Some(conn) = roster.connections.iter_mut().find(|c| c.id == id) else {
+            anyhow::bail!("That connection no longer exists.");
+        };
+        conn.model = model.trim().to_string();
         Ok(())
     })
 }
@@ -611,7 +653,8 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             model: model.clone(),
             cli_command: Vec::new(),
             max_tokens: *max_tokens,
-            effort: *effort,
+            effort: effort.clone(),
+            effort_levels: Vec::new(),
             needs_key: true,
             local: false,
         },
@@ -634,7 +677,8 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
                 model: model.clone(),
                 cli_command: Vec::new(),
                 max_tokens: *max_tokens,
-                effort: *effort,
+                effort: effort.clone(),
+                effort_levels: Vec::new(),
                 needs_key: preset.needs_key,
                 local: preset.local,
             }
@@ -656,7 +700,8 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             model: model.clone().unwrap_or_default(),
             cli_command: command.clone(),
             max_tokens: DEFAULT_MAX_TOKENS,
-            effort: *effort,
+            effort: effort.clone(),
+            effort_levels: Vec::new(),
             needs_key: false,
             local: true,
         },

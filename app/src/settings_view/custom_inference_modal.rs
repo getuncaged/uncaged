@@ -21,10 +21,13 @@ use crate::editor::{
 };
 use crate::modal::{Modal, ModalViewState};
 use crate::ui_components::icons::Icon;
+use crate::uncaged::{EffortView, DEFAULT_EFFORT_LABEL};
 use crate::view_components::action_button::{ActionButton, DangerSecondaryTheme};
+use crate::view_components::{Dropdown, DropdownItem};
 
 const LABEL_FONT_SIZE: f32 = 12.;
 const INPUT_WIDTH: f32 = 480.;
+const EFFORT_DROPDOWN_WIDTH: f32 = 200.;
 
 const MODEL_ROW_SPACING: f32 = 16.;
 const REMOVE_MODEL_BUTTON_COL_WIDTH: f32 = 32.;
@@ -38,6 +41,7 @@ pub enum CustomEndpointModalEvent {
         url: String,
         api_key: String,
         models: Vec<(String, Option<String>, Option<String>)>,
+        effort: EffortChoice,
     },
     SaveEndpoint {
         index: usize,
@@ -45,10 +49,29 @@ pub enum CustomEndpointModalEvent {
         url: String,
         api_key: String,
         models: Vec<(String, Option<String>, Option<String>)>,
+        effort: EffortChoice,
     },
     RemoveEndpoint {
         index: usize,
     },
+}
+
+/// The effort fields of an Uncaged connection, as the editor saves them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EffortChoice {
+    /// The chosen level; `None` is Default, which sends nothing.
+    pub effort: Option<String>,
+    /// The manual **Effort levels**; empty for none.
+    pub levels: Vec<String>,
+}
+
+/// Which Uncaged connection the editor's effort control resolves levels for: the
+/// built-in tables are per preset and wire.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EffortContext {
+    pub preset: String,
+    /// "anthropic" | "openai_compatible" | "cli".
+    pub wire: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +81,8 @@ pub enum CustomEndpointModalAction {
     AddModel,
     RemoveModel(usize),
     RemoveEndpoint,
+    /// Choose an effort level; `None` is Default.
+    SelectEffort(Option<String>),
 }
 
 /// What kind of backend this modal is editing. The same form serves both an
@@ -93,6 +118,17 @@ pub struct CustomEndpointModal {
     /// API endpoint vs. CLI agent — drives the URL/Command relabel, whether the
     /// API-key field shows, and whether the URL is validated.
     kind: EndpointKind,
+    /// The effort control: Default plus the levels the first model supports.
+    effort_dropdown: ViewHandle<Dropdown<CustomEndpointModalAction>>,
+    /// The manual **Effort levels** field.
+    effort_levels_editor: ViewHandle<EditorView>,
+    /// The connection the effort section resolves levels for. `None` hides it.
+    effort_context: Option<EffortContext>,
+    /// The effort choice to save. Kept as saved when the model doesn't support it, so
+    /// switching back to a model that does restores it.
+    effort_choice: Option<String>,
+    /// The effort resolved for the fields as they stand.
+    effort: EffortView,
 }
 
 impl CustomEndpointModal {
@@ -226,6 +262,32 @@ impl CustomEndpointModal {
                 })
         });
 
+        let effort_dropdown = ctx.add_typed_action_view(|ctx| {
+            let mut dropdown = Dropdown::new(ctx);
+            dropdown.set_top_bar_max_width(EFFORT_DROPDOWN_WIDTH);
+            dropdown.set_menu_width(EFFORT_DROPDOWN_WIDTH, ctx);
+            dropdown
+        });
+        let effort_levels_text_colors = text_colors.clone();
+        let effort_levels_editor = ctx.add_typed_action_view(move |ctx| {
+            let options = SingleLineEditorOptions {
+                text: TextOptions {
+                    font_family_override: Some(font_family),
+                    text_colors_override: Some(effort_levels_text_colors.clone()),
+                    ..Default::default()
+                },
+                propagate_and_no_op_vertical_navigation_keys:
+                    PropagateAndNoOpNavigationKeys::Always,
+                ..Default::default()
+            };
+            let mut editor = EditorView::single_line(options, ctx);
+            editor.set_placeholder_text("e.g. low, medium, high", ctx);
+            editor
+        });
+        ctx.subscribe_to_view(&effort_levels_editor, |me, editor, event, ctx| {
+            me.handle_effort_levels_event(&editor, event, ctx);
+        });
+
         Self {
             endpoint_name_editor,
             endpoint_url_editor,
@@ -238,6 +300,11 @@ impl CustomEndpointModal {
             editing_index,
             url_has_error,
             kind: EndpointKind::default(),
+            effort_dropdown,
+            effort_levels_editor,
+            effort_context: None,
+            effort_choice: None,
+            effort: EffortView::default(),
         }
     }
 
@@ -372,6 +439,140 @@ impl CustomEndpointModal {
         ctx.notify();
     }
 
+    /// Show the effort section for an Uncaged connection, prefilled with its saved
+    /// choice and manual levels. Call after `prefill`, so the levels shown match the
+    /// prefilled model.
+    pub fn set_effort(
+        &mut self,
+        context: EffortContext,
+        choice: Option<String>,
+        manual_levels: &[String],
+        ctx: &mut ViewContext<Self>,
+    ) {
+        self.effort_context = Some(context);
+        self.effort_choice = choice;
+        let text = crate::uncaged::format_effort_levels(manual_levels);
+        self.effort_levels_editor.update(ctx, |editor, ctx| {
+            editor.set_buffer_text(&text, ctx);
+        });
+        self.refresh_effort(ctx);
+    }
+
+    /// Re-resolve the effort section from the fields as they stand (model, URL, manual
+    /// levels and choice), and rebuild the effort control's items.
+    fn refresh_effort(&mut self, ctx: &mut ViewContext<Self>) {
+        let Some(context) = &self.effort_context else {
+            return;
+        };
+        let model = self
+            .model_rows
+            .first()
+            .map(|row| row.name_editor.as_ref(ctx).buffer_text(ctx))
+            .unwrap_or_default();
+        let base_url = match self.kind {
+            EndpointKind::Api => self.endpoint_url_editor.as_ref(ctx).buffer_text(ctx),
+            EndpointKind::Cli => String::new(),
+        };
+        let manual = crate::uncaged::parse_effort_levels(
+            &self.effort_levels_editor.as_ref(ctx).buffer_text(ctx),
+        );
+        let effort = crate::uncaged::effort_view(
+            &context.preset,
+            &context.wire,
+            &base_url,
+            &model,
+            self.effort_choice.as_deref(),
+            &manual,
+        );
+        let items: Vec<DropdownItem<CustomEndpointModalAction>> =
+            std::iter::once(DropdownItem::new(
+                DEFAULT_EFFORT_LABEL,
+                CustomEndpointModalAction::SelectEffort(None),
+            ))
+            .chain(effort.levels.iter().map(|(value, label)| {
+                DropdownItem::new(
+                    label.clone(),
+                    CustomEndpointModalAction::SelectEffort(Some(value.clone())),
+                )
+            }))
+            .collect();
+        // The control shows the level that's sent; a stepped-down choice is explained
+        // under it.
+        let selected = effort
+            .effective
+            .as_ref()
+            .and_then(|effective| {
+                effort
+                    .levels
+                    .iter()
+                    .position(|(value, _)| value == effective)
+            })
+            .map_or(0, |index| index + 1);
+        self.effort_dropdown.update(ctx, |dropdown, ctx| {
+            dropdown.set_items(items, ctx);
+            dropdown.set_selected_by_index(selected, ctx);
+        });
+        self.effort = effort;
+        ctx.notify();
+    }
+
+    fn select_effort(&mut self, effort: Option<String>, ctx: &mut ViewContext<Self>) {
+        self.effort_choice = effort;
+        self.refresh_effort(ctx);
+    }
+
+    /// The note under the effort control: why a choice isn't sent as chosen, how to add
+    /// levels, or what changing effort costs.
+    fn effort_note(&self) -> String {
+        let effort = &self.effort;
+        if effort.levels.is_empty() {
+            return "This model has no known effort levels. Add them under Effort levels to choose one."
+                .to_string();
+        }
+        if effort.held_back {
+            return "Not sent to this model yet: it needs its reasoning sent back in tool loops, \
+                    which Uncaged doesn't do yet, so requests go out at the provider's default."
+                .to_string();
+        }
+        let cache = "Changing effort can make the next request miss the provider's prompt cache.";
+        if effort.adjusted {
+            let sent = match &effort.effective {
+                Some(_) => format!("{} is sent instead", effort.effective_label),
+                None => "nothing is sent".to_string(),
+            };
+            format!(
+                "This model doesn't support {}, so {sent}. Your choice is kept for models that do. {cache}",
+                effort.saved_label
+            )
+        } else {
+            cache.to_string()
+        }
+    }
+
+    fn handle_effort_levels_event(
+        &mut self,
+        editor: &ViewHandle<EditorView>,
+        event: &EditorEvent,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        match event {
+            EditorEvent::Navigate(NavigationKey::Tab) | EditorEvent::Enter => {
+                self.focus_next_editor(editor, ctx);
+            }
+            EditorEvent::Navigate(NavigationKey::ShiftTab) => {
+                self.focus_prev_editor(editor, ctx);
+            }
+            EditorEvent::Escape => {
+                self.cancel(ctx);
+            }
+            EditorEvent::Edited(_) => {
+                self.refresh_effort(ctx);
+                ctx.notify();
+            }
+            _ => {}
+        }
+    }
+
     pub fn on_open(&mut self, ctx: &mut ViewContext<Self>) {
         ctx.focus(&self.endpoint_name_editor);
         ctx.notify();
@@ -395,6 +596,12 @@ impl CustomEndpointModal {
                 editor.clear_buffer_and_reset_undo_stack(ctx);
             });
         }
+        self.effort_levels_editor.update(ctx, |editor, ctx| {
+            editor.clear_buffer_and_reset_undo_stack(ctx);
+        });
+        self.effort_context = None;
+        self.effort_choice = None;
+        self.effort = EffortView::default();
     }
 
     /// Re-applies theme-derived text colors to every editor in the modal.
@@ -411,6 +618,7 @@ impl CustomEndpointModal {
             editors.push(row.name_editor.clone());
             editors.push(row.alias_editor.clone());
         }
+        editors.push(self.effort_levels_editor.clone());
         for editor in editors {
             let colors = text_colors.clone();
             editor.update(ctx, move |editor, ctx| {
@@ -445,6 +653,12 @@ impl CustomEndpointModal {
             })
             .filter(|(name, _, _)| !name.trim().is_empty())
             .collect();
+        let effort = EffortChoice {
+            effort: self.effort_choice.clone(),
+            levels: crate::uncaged::parse_effort_levels(
+                &self.effort_levels_editor.as_ref(ctx).buffer_text(ctx),
+            ),
+        };
         if let Some(index) = self.editing_index {
             ctx.emit(CustomEndpointModalEvent::SaveEndpoint {
                 index,
@@ -452,6 +666,7 @@ impl CustomEndpointModal {
                 url,
                 api_key,
                 models,
+                effort,
             });
         } else {
             ctx.emit(CustomEndpointModalEvent::AddEndpoint {
@@ -459,6 +674,7 @@ impl CustomEndpointModal {
                 url,
                 api_key,
                 models,
+                effort,
             });
         }
     }
@@ -487,6 +703,7 @@ impl CustomEndpointModal {
     fn remove_model(&mut self, index: usize, ctx: &mut ViewContext<Self>) {
         if index < self.model_rows.len() {
             let _row = self.model_rows.remove(index);
+            self.refresh_effort(ctx);
             ctx.notify();
         }
     }
@@ -519,6 +736,9 @@ impl CustomEndpointModal {
             editors.push(&row.name_editor);
             editors.push(&row.alias_editor);
         }
+        if self.effort_context.is_some() {
+            editors.push(&self.effort_levels_editor);
+        }
         if let Some(pos) = editors.iter().position(|e| *e == current) {
             let next = (pos + 1) % editors.len();
             ctx.focus(editors[next]);
@@ -534,6 +754,9 @@ impl CustomEndpointModal {
         for row in &self.model_rows {
             editors.push(&row.name_editor);
             editors.push(&row.alias_editor);
+        }
+        if self.effort_context.is_some() {
+            editors.push(&self.effort_levels_editor);
         }
         if let Some(pos) = editors.iter().position(|e| *e == current) {
             let prev = if pos == 0 { editors.len() - 1 } else { pos - 1 };
@@ -596,6 +819,8 @@ impl CustomEndpointModal {
                 self.cancel(ctx);
             }
             EditorEvent::Edited(_) => {
+                // Whether replay holds effort back depends on the host (OpenRouter).
+                self.refresh_effort(ctx);
                 // A CLI command never enters an error state; only validate an API URL.
                 if self.kind == EndpointKind::Api {
                     if !self.validate_url_field(ctx) {
@@ -662,6 +887,8 @@ impl CustomEndpointModal {
                 self.cancel(ctx);
             }
             EditorEvent::Edited(_) => {
+                // The effort levels follow the (first) model.
+                self.refresh_effort(ctx);
                 ctx.notify();
             }
             _ => {}
@@ -905,6 +1132,59 @@ impl View for CustomEndpointModal {
             .finish(),
         );
 
+        // Effort — Uncaged connections only.
+        if self.effort_context.is_some() {
+            column.add_child(
+                Container::new(label("Effort"))
+                    .with_margin_bottom(4.)
+                    .finish(),
+            );
+            column.add_child(
+                Container::new(
+                    ConstrainedBox::new(ChildView::new(&self.effort_dropdown).finish())
+                        .with_width(EFFORT_DROPDOWN_WIDTH)
+                        .finish(),
+                )
+                .with_margin_bottom(4.)
+                .finish(),
+            );
+            column.add_child(
+                Container::new(
+                    ConstrainedBox::new(
+                        Text::new(
+                            self.effort_note(),
+                            appearance.ui_font_family(),
+                            LABEL_FONT_SIZE,
+                        )
+                        .with_color(theme.nonactive_ui_text_color().into())
+                        .soft_wrap(true)
+                        .finish(),
+                    )
+                    .with_width(INPUT_WIDTH)
+                    .finish(),
+                )
+                .with_margin_bottom(16.)
+                .finish(),
+            );
+            column.add_child(
+                Container::new(label("Effort levels (optional)"))
+                    .with_margin_bottom(4.)
+                    .finish(),
+            );
+            column.add_child(
+                Container::new(
+                    appearance
+                        .ui_builder()
+                        .text_input(self.effort_levels_editor.clone())
+                        .with_style(input_style)
+                        .build()
+                        .finish(),
+                )
+                .with_margin_bottom(24.)
+                .finish(),
+            );
+        }
+
         // Bottom buttons row
         let mut buttons_row = Flex::row()
             .with_main_axis_size(MainAxisSize::Max)
@@ -1056,6 +1336,9 @@ impl TypedActionView for CustomEndpointModal {
                     ctx.emit(CustomEndpointModalEvent::RemoveEndpoint { index });
                 }
             }
+            CustomEndpointModalAction::SelectEffort(effort) => {
+                self.select_effort(effort.clone(), ctx)
+            }
         }
     }
 }
@@ -1094,6 +1377,22 @@ impl CustomEndpointModalViewState {
         self.state.view.update(ctx, |modal, ctx| {
             modal.body().update(ctx, |body, ctx| {
                 body.set_kind(kind, ctx);
+            });
+        });
+    }
+
+    /// Show the effort section for an Uncaged connection (see
+    /// [`CustomEndpointModal::set_effort`]). Call after `prefill`.
+    pub fn set_effort<T: View>(
+        &mut self,
+        context: EffortContext,
+        choice: Option<String>,
+        manual_levels: &[String],
+        ctx: &mut ViewContext<T>,
+    ) {
+        self.state.view.update(ctx, |modal, ctx| {
+            modal.body().update(ctx, |body, ctx| {
+                body.set_effort(context, choice, manual_levels, ctx);
             });
         });
     }

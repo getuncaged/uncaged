@@ -13,9 +13,9 @@ use futures::stream::BoxStream;
 use serde_json::{Value, json};
 
 use super::sse::SseDecoder;
-use super::{Provider, ProviderEvent, effort_fallback};
-use crate::config::Effort;
+use super::{Provider, ProviderEvent, effort_fallback, request_effort};
 use crate::model::{Conversation, NeutralMsg};
+use crate::replay_gate::{EffortShape, GateWire};
 
 #[derive(Clone)]
 pub struct OpenAiProvider {
@@ -23,7 +23,7 @@ pub struct OpenAiProvider {
     pub api_key: Option<String>,
     pub model: String,
     pub max_tokens: u32,
-    pub effort: Option<Effort>,
+    pub effort: Option<String>,
 }
 
 impl Provider for OpenAiProvider {
@@ -40,6 +40,26 @@ impl Provider for OpenAiProvider {
 }
 
 impl OpenAiProvider {
+    /// The Chat Completions request body. `effort` is the level to send, already
+    /// past the replay gate; `None` leaves the body as it was before effort.
+    fn request_body(&self, conversation: &Conversation, effort: Option<&str>) -> Value {
+        let mut body = json!({
+            "model": self.model,
+            "messages": build_messages(conversation),
+            "stream": true,
+            "max_tokens": self.max_tokens,
+        });
+        if let Some(effort) = effort {
+            body["reasoning_effort"] = json!(effort);
+        }
+        let tools = build_tools(conversation);
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(tools);
+            body["tool_choice"] = json!("auto");
+        }
+        body
+    }
+
     async fn send(&self, body: &Value) -> anyhow::Result<reqwest::Response> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let mut builder = reqwest::Client::new()
@@ -59,23 +79,14 @@ impl OpenAiProvider {
         conversation: Conversation,
         tx: &mpsc::UnboundedSender<ProviderEvent>,
     ) -> anyhow::Result<()> {
-        let mut body = json!({
-            "model": self.model,
-            "messages": build_messages(&conversation),
-            "stream": true,
-            "max_tokens": self.max_tokens,
-        });
-        let effort = self
-            .effort
-            .filter(|_| !effort_fallback::known_unsupported(&self.base_url, &self.model));
-        if let Some(effort) = effort {
-            body["reasoning_effort"] = json!(effort.openai_value());
-        }
-        let tools = build_tools(&conversation);
-        if !tools.is_empty() {
-            body["tools"] = Value::Array(tools);
-            body["tool_choice"] = json!("auto");
-        }
+        let effort = request_effort(
+            self.effort.as_deref(),
+            GateWire::openai_compatible(&self.base_url),
+            EffortShape::ReasoningEffort,
+            &self.base_url,
+            &self.model,
+        );
+        let mut body = self.request_body(&conversation, effort.as_deref());
 
         let mut response = self.send(&body).await?;
         if !response.status().is_success() {
@@ -263,3 +274,7 @@ fn build_messages(conversation: &Conversation) -> Vec<Value> {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "openai_tests.rs"]
+mod tests;

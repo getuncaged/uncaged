@@ -1,0 +1,264 @@
+//! Effort levels: their names and order, where a connection's levels come from,
+//! and which level is sent once the model changes. Spec: specs/GH46 (part 1, #74).
+//!
+//! A connection's effort is a level name, or Default (`None`), which sends nothing.
+//! Levels keep the provider's own names (`none`, `minimal`, `low`, …, `xhigh`,
+//! `max`, or anything a user types into the manual field) and are only ever
+//! listed in one order: Off < Minimal < Low < Medium < High < XHigh < Max, with
+//! unknown names after them.
+//!
+//! The levels a model offers come from, in order:
+//!   1. the connection's manual **Effort levels** field;
+//!   2. levels discovered from the provider (added by #76, #78 and #79);
+//!   3. the built-in table for the preset ([`crate::catalog::builtin_effort_levels`]).
+//!
+//! Whether a level is actually sent is decided later, where the request is built,
+//! by the [replay gate](crate::replay_gate).
+
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
+
+use crate::catalog;
+use crate::replay_gate::{self, GateWire};
+
+/// The rank of a known level name, low to high. `none` and `off` both mean
+/// "reasoning off" and share a rank. Unknown names have none.
+fn rank(level: &str) -> Option<u8> {
+    match level.to_ascii_lowercase().as_str() {
+        "none" | "off" => Some(0),
+        "minimal" => Some(1),
+        "low" => Some(2),
+        "medium" => Some(3),
+        "high" => Some(4),
+        "xhigh" => Some(5),
+        "max" => Some(6),
+        _ => None,
+    }
+}
+
+/// A level name as stored and sent: trimmed, and lowercase when it's a known
+/// name. Unknown names are kept as typed, since they're sent verbatim. `None`
+/// for a blank name.
+pub fn normalize(level: &str) -> Option<String> {
+    let level = level.trim();
+    if level.is_empty() {
+        None
+    } else if rank(level).is_some() {
+        Some(level.to_ascii_lowercase())
+    } else {
+        Some(level.to_string())
+    }
+}
+
+/// How a level shows in the picker and editor: the provider's name,
+/// capitalized. `none` and `off` both show as "Off".
+pub fn label(level: &str) -> String {
+    match level.to_ascii_lowercase().as_str() {
+        "none" | "off" => "Off".to_string(),
+        "xhigh" => "XHigh".to_string(),
+        _ => {
+            let mut chars = level.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+/// Normalize, de-duplicate and order a list of levels: known names in the fixed
+/// order (one per rank, the first given wins), then unknown names as given.
+pub fn ordered<S: AsRef<str>>(levels: &[S]) -> Vec<String> {
+    let mut known: Vec<(u8, String)> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
+    for level in levels.iter().filter_map(|level| normalize(level.as_ref())) {
+        match rank(&level) {
+            Some(r) if known.iter().all(|(seen, _)| *seen != r) => known.push((r, level)),
+            Some(_) => {}
+            None if !unknown.contains(&level) => unknown.push(level),
+            None => {}
+        }
+    }
+    known.sort_by_key(|(r, _)| *r);
+    known
+        .into_iter()
+        .map(|(_, level)| level)
+        .chain(unknown)
+        .collect()
+}
+
+/// Parse the editor's **Effort levels** field: names separated by commas or
+/// spaces, e.g. `low, medium, high`.
+pub fn parse_levels(text: &str) -> Vec<String> {
+    let names: Vec<&str> = text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .collect();
+    ordered(&names)
+}
+
+/// The **Effort levels** field's text for a stored list.
+pub fn format_levels(levels: &[String]) -> String {
+    levels.join(", ")
+}
+
+/// The level to send for a saved choice, given the levels the current model
+/// supports (product invariant 9):
+/// - a supported choice is sent as it is (in the model's own spelling);
+/// - otherwise the highest supported level below it in the fixed order;
+/// - otherwise, or for Default, nothing.
+///
+/// Unknown names only ever match exactly.
+pub fn effective(saved: Option<&str>, levels: &[String]) -> Option<String> {
+    let saved = normalize(saved?)?;
+    if levels.contains(&saved) {
+        return Some(saved);
+    }
+    let ceiling = rank(&saved)?;
+    levels
+        .iter()
+        .filter_map(|level| rank(level).map(|r| (r, level)))
+        .filter(|(r, _)| *r <= ceiling)
+        .max_by_key(|(r, _)| *r)
+        .map(|(_, level)| level.clone())
+}
+
+/// Where a model's levels came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelSource {
+    /// The connection's manual **Effort levels** field.
+    Manual,
+    /// The provider, through discovery (#76, #78, #79).
+    Discovered,
+    /// The preset's built-in table.
+    BuiltIn,
+}
+
+/// What the effort of one connection resolves to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EffortInputs<'a> {
+    /// "anthropic" | "openai_compatible" | "cli".
+    pub wire: &'a str,
+    pub preset: &'a str,
+    /// The connection's base URL; tells OpenRouter apart for the replay gate.
+    pub base_url: &'a str,
+    pub model: &'a str,
+    /// The saved choice; `None` is Default.
+    pub saved: Option<&'a str>,
+    /// The manual **Effort levels** field. Non-empty overrides everything else.
+    pub manual: &'a [String],
+    /// Levels discovered from the provider for `model`. `None` when nothing was
+    /// discovered (always, until discovery lands); `Some(&[])` when the provider
+    /// said the model has none.
+    pub discovered: Option<&'a [String]>,
+}
+
+/// A connection's effort, resolved for its current model.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EffortState {
+    /// The levels the current model supports, in order. Empty: no known levels.
+    pub levels: Vec<String>,
+    /// Where `levels` came from; `None` when there are none.
+    pub source: Option<LevelSource>,
+    /// The saved choice, kept across model switches.
+    pub saved: Option<String>,
+    /// The level the request carries, before the replay gate.
+    pub effective: Option<String>,
+    /// The saved choice isn't supported by the current model, so `effective` is
+    /// a lower level, or nothing.
+    pub adjusted: bool,
+    /// The replay gate keeps `effective` out of the request for this model.
+    pub held_back: bool,
+}
+
+/// The current model's levels and where they came from: the manual field, then
+/// discovery, then the built-in table.
+pub fn levels(inputs: &EffortInputs) -> (Vec<String>, Option<LevelSource>) {
+    if !inputs.manual.is_empty() {
+        let levels = ordered(inputs.manual);
+        if !levels.is_empty() {
+            return (levels, Some(LevelSource::Manual));
+        }
+    }
+    if let Some(discovered) = inputs.discovered {
+        let levels = ordered(discovered);
+        let source = (!levels.is_empty()).then_some(LevelSource::Discovered);
+        return (levels, source);
+    }
+    let levels = ordered(catalog::builtin_effort_levels(
+        inputs.wire,
+        inputs.preset,
+        inputs.model,
+    ));
+    let source = (!levels.is_empty()).then_some(LevelSource::BuiltIn);
+    (levels, source)
+}
+
+/// Resolve a connection's effort for its current model.
+pub fn resolve(inputs: &EffortInputs) -> EffortState {
+    let (levels, source) = levels(inputs);
+    let saved = inputs.saved.and_then(normalize);
+    let effective = effective(saved.as_deref(), &levels);
+    let adjusted = saved.is_some() && effective != saved;
+    let held_back = effective.is_some()
+        && gate_wire(inputs.wire, inputs.base_url).is_some_and(|wire| {
+            !replay_gate::allows(wire, inputs.model, replay_gate::shape_for(wire))
+        });
+    EffortState {
+        levels,
+        source,
+        saved,
+        effective,
+        adjusted,
+        held_back,
+    }
+}
+
+/// The wire a connection's requests go out on, as the replay gate sees it.
+/// `None` for CLI agents, which the gate doesn't cover.
+fn gate_wire(wire: &str, base_url: &str) -> Option<GateWire> {
+    match wire {
+        "anthropic" => Some(GateWire::Anthropic),
+        "cli" => None,
+        _ => Some(GateWire::openai_compatible(base_url)),
+    }
+}
+
+/// Reads a saved effort leniently: a string is a level name (blank is Default);
+/// anything else is logged and loads as Default, so one bad value in a
+/// hand-edited file doesn't stop the rest from loading (product invariant 18).
+pub(crate) fn deserialize_effort<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Null => None,
+        Value::String(level) => normalize(&level),
+        other => {
+            tracing::warn!("uncaged: ignoring effort {other}, which isn't a level name");
+            None
+        }
+    })
+}
+
+/// Reads a saved list of effort levels leniently: a list of names loads as it
+/// is; anything else is logged and loads as no levels (product invariant 18).
+pub(crate) fn deserialize_levels<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    let names = match &value {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>(),
+        Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_) => None,
+    };
+    Ok(names.unwrap_or_else(|| {
+        tracing::warn!("uncaged: ignoring effort_levels {value}, which isn't a list of names");
+        Vec::new()
+    }))
+}
+
+#[cfg(test)]
+#[path = "effort_tests.rs"]
+mod tests;

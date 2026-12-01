@@ -1,0 +1,158 @@
+//! The replay gate: which models may be sent an effort level before Uncaged
+//! replays their reasoning in tool loops (#74, from #49's answer 1).
+//!
+//! Some models expect the reasoning they produced to be sent back on the next
+//! turn of a tool loop: Anthropic models, DeepSeek, Kimi, and reasoning models
+//! on OpenRouter. The engine doesn't replay reasoning yet (#80), and raising
+//! effort makes reasoning more likely, so a tool loop can start failing (or
+//! lose its reasoning silently) once a level is set. Until #80 lands:
+//!
+//! - **Scope:** the HTTP wires only. CLI agents run their own loop.
+//! - **Models:** recognized by model ID on any connection, custom ones
+//!   included. OpenRouter counts as its own wire, and every model sent effort
+//!   there is a reasoning model. An alias that hides the model isn't
+//!   recognized.
+//! - **Passing:** such a model is sent effort only in a request shape that has
+//!   passed a multi-turn tool loop at a non-Default level for its family on that
+//!   wire ([`LIVE_CHECKS`]). A pass covers only the family and wire tested, and
+//!   a turn that only succeeded after the retry removed effort doesn't count.
+//!   An untested pair gets nothing.
+//! - **No fallback between shapes:** a shape recorded as failed is never used,
+//!   even if another entry says it passed.
+//! - **Enforced where the request is built**, whatever the level's source
+//!   (built-in table, manual field, discovery): see `providers::request_effort`.
+//!
+//! Later parts plug in here: #75 and #77 add their shapes to [`EffortShape`] and
+//! record their checks, and #80 lifts the gate for what replay covers.
+
+/// The wire a request goes out on, as the gate sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateWire {
+    /// The Anthropic Messages API.
+    Anthropic,
+    /// OpenRouter's Chat Completions endpoint.
+    OpenRouter,
+    /// Any other OpenAI-compatible endpoint: a provider's own API, or a host
+    /// serving its models.
+    OpenAiCompatible,
+}
+
+impl GateWire {
+    /// The gate's wire for an OpenAI-compatible connection to `base_url`.
+    pub fn openai_compatible(base_url: &str) -> Self {
+        let host = reqwest::Url::parse(base_url.trim())
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_ascii_lowercase));
+        match host {
+            Some(host) if host == "openrouter.ai" || host.ends_with(".openrouter.ai") => {
+                GateWire::OpenRouter
+            }
+            Some(_) | None => GateWire::OpenAiCompatible,
+        }
+    }
+}
+
+/// How a request carries the effort level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffortShape {
+    /// Anthropic's `output_config: {effort}`.
+    OutputConfigEffort,
+    /// A top-level `reasoning_effort` (OpenAI Chat Completions).
+    ReasoningEffort,
+}
+
+/// The shape each wire sends today. Part 2 (#75) makes this a per-connection
+/// choice.
+pub fn shape_for(wire: GateWire) -> EffortShape {
+    match wire {
+        GateWire::Anthropic => EffortShape::OutputConfigEffort,
+        GateWire::OpenRouter | GateWire::OpenAiCompatible => EffortShape::ReasoningEffort,
+    }
+}
+
+/// A family of models that need their reasoning replayed in tool loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayFamily {
+    /// Anthropic's Claude models.
+    Claude,
+    DeepSeek,
+    /// Moonshot's Kimi models.
+    Kimi,
+    /// Any other model sent effort on OpenRouter, which returns
+    /// `reasoning_details` to be replayed.
+    OpenRouterReasoning,
+}
+
+/// The family of `model` on `wire`, if it needs its reasoning replayed.
+pub fn replay_family(wire: GateWire, model: &str) -> Option<ReplayFamily> {
+    let model = model.to_ascii_lowercase();
+    if model.contains("claude") {
+        Some(ReplayFamily::Claude)
+    } else if model.contains("deepseek") {
+        Some(ReplayFamily::DeepSeek)
+    } else if model.contains("kimi") {
+        Some(ReplayFamily::Kimi)
+    } else {
+        match wire {
+            GateWire::OpenRouter => Some(ReplayFamily::OpenRouterReasoning),
+            GateWire::Anthropic | GateWire::OpenAiCompatible => None,
+        }
+    }
+}
+
+/// The outcome of a live check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// A multi-turn tool loop at a non-Default level completed, without the
+    /// retry removing effort.
+    Passed,
+    /// The loop failed, or only completed after the retry removed effort.
+    Failed,
+}
+
+/// One live check of a request shape: a multi-turn tool loop at a non-Default
+/// level, run by hand for a model family on a wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveCheck {
+    pub family: ReplayFamily,
+    pub wire: GateWire,
+    pub shape: EffortShape,
+    pub verdict: Verdict,
+    /// The host the check ran against, e.g. "api.anthropic.com".
+    pub host: &'static str,
+}
+
+/// The live checks run so far. None has been recorded yet, so every model that
+/// needs replay is sent no effort on the HTTP wires. #74 lists the checks to
+/// run for the shapes sent today:
+/// - `output_config.effort` for Claude on the Anthropic wire;
+/// - `reasoning_effort` for DeepSeek and for Kimi on OpenAI-compatible
+///   connections other than OpenRouter.
+pub const LIVE_CHECKS: &[LiveCheck] = &[];
+
+/// Whether `model` on `wire` may be sent an effort level in `shape`.
+pub fn allows(wire: GateWire, model: &str, shape: EffortShape) -> bool {
+    allows_with(LIVE_CHECKS, wire, model, shape)
+}
+
+/// [`allows`], against a given list of checks.
+pub(crate) fn allows_with(
+    checks: &[LiveCheck],
+    wire: GateWire,
+    model: &str,
+    shape: EffortShape,
+) -> bool {
+    let Some(family) = replay_family(wire, model) else {
+        return true;
+    };
+    let verdicts: Vec<Verdict> = checks
+        .iter()
+        .filter(|check| check.family == family && check.wire == wire && check.shape == shape)
+        .map(|check| check.verdict)
+        .collect();
+    verdicts.contains(&Verdict::Passed) && !verdicts.contains(&Verdict::Failed)
+}
+
+#[cfg(test)]
+#[path = "replay_gate_tests.rs"]
+mod tests;

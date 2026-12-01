@@ -32,7 +32,6 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use super::{Provider, ProviderEvent};
 use crate::code_search;
-use crate::config::Effort;
 use crate::model::{Conversation, NeutralMsg};
 
 /// A live CLI process plus the ACP session opened against it. Held across turns.
@@ -47,7 +46,7 @@ struct AcpSession {
     /// The model and effort the session is running with, so a change in the menu can be
     /// applied to the live session instead of waiting for the next spawn.
     model: Option<String>,
-    effort: Option<Effort>,
+    effort: Option<String>,
     /// Monotonic JSON-RPC request id — must keep climbing for the life of the
     /// session so responses can be matched unambiguously.
     next_id: u64,
@@ -116,7 +115,7 @@ pub struct AcpProvider {
     /// understand a model hint ignore it). `None` lets the CLI use its default.
     pub model: Option<String>,
     /// Forwarded to Claude Code's Agent SDK options at `session/new`; other agents ignore it.
-    pub effort: Option<Effort>,
+    pub effort: Option<String>,
     /// The tab's agent-thread id; the key under which we keep the CLI session.
     pub conversation_id: String,
     /// The terminal's folder when the turn was sent. A new session starts there; a live
@@ -257,15 +256,6 @@ impl AcpProvider {
         .await?;
         let initialized = read_result(&mut lines, &mut stdin, 1, tx).await?;
 
-        // Claude Code's ACP adapter spreads `_meta.claudeCode.options` into its Agent SDK
-        // options, which is where effort and resume live. Other agents ignore `_meta`.
-        let mut claude_code_options = serde_json::Map::new();
-        if let Some(effort) = self.effort {
-            claude_code_options.insert("effort".into(), json!(effort.claude_code_value()));
-        }
-        if let Some(resume) = resume {
-            claude_code_options.insert("resume".into(), json!(resume));
-        }
         // ACP wants an absolute folder; "." keeps the old behaviour when the terminal's
         // folder is unknown.
         let cwd = working_directory.clone().unwrap_or_else(|| ".".to_string());
@@ -275,10 +265,8 @@ impl AcpProvider {
             .and_then(code_search::acp_server_entry)
             .into_iter()
             .collect();
-        let mut new_session = json!({ "cwd": cwd, "mcpServers": mcp_servers });
-        if !claude_code_options.is_empty() {
-            new_session["_meta"] = json!({ "claudeCode": { "options": claude_code_options } });
-        }
+        let new_session =
+            new_session_params(&cwd, mcp_servers, self.effort.as_deref(), resume.as_deref());
         send(&mut stdin, 2, "session/new", new_session).await?;
         let session = read_result(&mut lines, &mut stdin, 2, tx).await?;
         let session_id = session
@@ -298,7 +286,7 @@ impl AcpProvider {
             session_id,
             working_directory,
             model: self.model.clone(),
-            effort: self.effort,
+            effort: self.effort.clone(),
             next_id: 3,
         };
         if let Some(model) = self.model.as_ref().filter(|m| !m.is_empty()) {
@@ -306,6 +294,30 @@ impl AcpProvider {
         }
         Ok(session)
     }
+}
+
+/// The `session/new` params. Claude Code's ACP adapter spreads
+/// `_meta.claudeCode.options` into its Agent SDK options, which is where effort and
+/// resume live. Other agents ignore `_meta`. With no effort and nothing to resume the
+/// params carry no `_meta` at all.
+fn new_session_params(
+    cwd: &str,
+    mcp_servers: Vec<Value>,
+    effort: Option<&str>,
+    resume: Option<&str>,
+) -> Value {
+    let mut claude_code_options = serde_json::Map::new();
+    if let Some(effort) = effort {
+        claude_code_options.insert("effort".into(), json!(effort));
+    }
+    if let Some(resume) = resume {
+        claude_code_options.insert("resume".into(), json!(resume));
+    }
+    let mut params = json!({ "cwd": cwd, "mcpServers": mcp_servers });
+    if !claude_code_options.is_empty() {
+        params["_meta"] = json!({ "claudeCode": { "options": claude_code_options } });
+    }
+    params
 }
 
 /// Select `model` on a live session. Agents that advertise `availableModels` in the

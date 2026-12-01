@@ -30,12 +30,14 @@ mod catalog;
 mod code_search;
 mod config;
 mod connections;
+mod effort;
 mod engine;
 mod fsutil;
 mod model;
 mod models;
 mod proto;
 mod providers;
+mod replay_gate;
 mod request_parse;
 mod system_prompt;
 mod tools;
@@ -56,7 +58,7 @@ pub use code_search::{
     SearchFn as CodeSearchFn, SearchRequest as CodeSearchRequest, start as start_code_search_server,
 };
 pub use config::{
-    ANTHROPIC_DEFAULT_BASE_URL, Effort, LMSTUDIO_DEFAULT_BASE_URL, OLLAMA_DEFAULT_BASE_URL,
+    ANTHROPIC_DEFAULT_BASE_URL, LMSTUDIO_DEFAULT_BASE_URL, OLLAMA_DEFAULT_BASE_URL,
     OPENAI_DEFAULT_BASE_URL, OPENROUTER_DEFAULT_BASE_URL, ProviderConfig, UncagedConfig, active,
     config_path, reload, save,
 };
@@ -64,7 +66,12 @@ pub use connections::{
     Added, Connection, ConnectionFields, Roster, UpdateOutcome, add as add_connection,
     add_configured as add_configured_connection, connect_or_focus, load as load_roster,
     load_or_seed as roster, remove as remove_connection, set_active as set_active_connection,
-    set_effort as set_connection_effort, update as update_connection,
+    set_effort as set_connection_effort, set_model as set_connection_model,
+    update as update_connection,
+};
+pub use effort::{
+    EffortInputs, EffortState, LevelSource, format_levels as format_effort_levels,
+    label as effort_label, parse_levels as parse_effort_levels, resolve as resolve_effort,
 };
 pub use engine::{EngineStream, run_turn};
 pub use models::discover as discover_models;

@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::config::{ProviderConfig, UncagedConfig};
 use crate::model::Conversation;
+use crate::replay_gate::{self, EffortShape, GateWire};
 
 /// A normalized streaming event from any provider.
 #[derive(Debug, Clone)]
@@ -60,7 +61,7 @@ pub fn build(
             model: model.clone(),
             base_url: base_url.clone(),
             max_tokens: *max_tokens,
-            effort: *effort,
+            effort: effort.clone(),
         }),
         ProviderConfig::OpenAiCompatible {
             base_url,
@@ -74,7 +75,7 @@ pub fn build(
             api_key: api_key.clone(),
             model: model.clone(),
             max_tokens: *max_tokens,
-            effort: *effort,
+            effort: effort.clone(),
         }),
         ProviderConfig::Acp {
             command,
@@ -83,9 +84,32 @@ pub fn build(
         } => Box::new(acp::AcpProvider {
             command: command.clone(),
             model: model.clone(),
-            effort: *effort,
+            effort: effort.clone(),
             conversation_id: conversation_id.to_string(),
             working_directory: working_directory.map(str::to_string),
         }),
     }
+}
+
+/// The effort level to put on an HTTP request, if any: the configured level,
+/// unless the model rejected effort before ([`effort_fallback`]) or the replay
+/// gate holds it back for this model, wire and shape. Every HTTP provider asks
+/// this while building its request, so the gate holds whatever the level's
+/// source.
+fn request_effort(
+    effort: Option<&str>,
+    wire: GateWire,
+    shape: EffortShape,
+    base_url: &str,
+    model: &str,
+) -> Option<String> {
+    let effort = effort.filter(|_| !effort_fallback::known_unsupported(base_url, model))?;
+    if !replay_gate::allows(wire, model, shape) {
+        tracing::debug!(
+            "uncaged: not sending effort to {model}: it needs its reasoning replayed in tool \
+             loops, and this request shape hasn't passed a tool loop for it yet"
+        );
+        return None;
+    }
+    Some(effort.to_string())
 }

@@ -469,7 +469,7 @@ fn effort_serializes_as_lowercase_and_is_omitted_when_unset() {
         model: "claude-opus-5-5".into(),
         base_url: "https://api.anthropic.com".into(),
         max_tokens: 8192,
-        effort: Some(crate::config::Effort::XHigh),
+        effort: Some("xhigh".into()),
     };
     let json = serde_json::to_value(&with_effort).unwrap();
     assert_eq!(json["effort"], "xhigh");
@@ -494,17 +494,17 @@ fn effort_serializes_as_lowercase_and_is_omitted_when_unset() {
         parsed,
         ProviderConfig::OpenAiCompatible { effort: None, .. }
     ));
-}
 
-#[test]
-fn openai_effort_tops_out_at_high() {
-    use crate::config::Effort;
-    assert_eq!(Effort::Max.openai_value(), "high");
-    assert_eq!(Effort::XHigh.anthropic_value(), "xhigh");
-    assert!(Effort::levels_for("cli", "gemini-cli").is_empty());
-    assert_eq!(Effort::levels_for("cli", "claude-code").len(), 4);
-    assert_eq!(Effort::levels_for("openai_compatible", "lmstudio").len(), 3);
-    assert_eq!(Effort::XHigh.claude_code_value(), "high");
+    // A malformed effort in a hand-edited `engine.json` loads as Default, and the rest
+    // of the config still loads.
+    let parsed: ProviderConfig = serde_json::from_value(json!({
+        "kind": "anthropic", "api_key": "", "model": "m", "effort": 3
+    }))
+    .unwrap();
+    assert!(matches!(
+        parsed,
+        ProviderConfig::Anthropic { effort: None, .. }
+    ));
 }
 
 #[test]
