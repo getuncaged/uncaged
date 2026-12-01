@@ -9,8 +9,9 @@ use serde_json::{Value, json};
 
 use super::sse::SseDecoder;
 use super::{Provider, ProviderEvent, effort_fallback, request_effort};
+use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg};
-use crate::replay_gate::{EffortShape, GateWire};
+use crate::replay_gate::GateWire;
 
 #[derive(Clone)]
 pub struct AnthropicProvider {
@@ -19,6 +20,8 @@ pub struct AnthropicProvider {
     pub base_url: String,
     pub max_tokens: u32,
     pub effort: Option<String>,
+    /// How `effort` is sent: `output_config.effort`, or never.
+    pub effort_style: EffortStyle,
 }
 
 impl Provider for AnthropicProvider {
@@ -47,7 +50,7 @@ impl AnthropicProvider {
             "stream": true,
         });
         if let Some(effort) = effort {
-            body["output_config"] = json!({ "effort": effort });
+            self.effort_style.insert(&mut body, effort);
         }
         body
     }
@@ -72,7 +75,7 @@ impl AnthropicProvider {
         let effort = request_effort(
             self.effort.as_deref(),
             GateWire::Anthropic,
-            EffortShape::OutputConfigEffort,
+            self.effort_style,
             &self.base_url,
             &self.model,
         );
@@ -85,9 +88,7 @@ impl AnthropicProvider {
             if effort.is_some() && effort_fallback::rejects_effort(status, &text) {
                 // The model doesn't take an effort setting: send it without.
                 effort_fallback::remember_unsupported(&self.base_url, &self.model);
-                if let Some(object) = body.as_object_mut() {
-                    object.remove("output_config");
-                }
+                effort_fallback::strip_effort(&mut body);
                 response = self.send(&body).await?;
                 if !response.status().is_success() {
                     let status = response.status();

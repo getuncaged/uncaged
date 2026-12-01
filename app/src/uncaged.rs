@@ -54,6 +54,9 @@ pub struct ConnectionView {
     pub effort: EffortView,
     /// The editor's manual **Effort levels**, as saved.
     pub manual_effort_levels: Vec<String>,
+    /// How effort is sent, when the connection changed it from its preset's (an
+    /// [`EffortStyleOption::key`]); `None` follows the preset.
+    pub effort_style: Option<String>,
     pub needs_key: bool,
     pub local: bool,
     /// "Ready" | "Needs key" | "Incomplete".
@@ -84,13 +87,15 @@ pub struct EffortView {
     /// Effort isn't sent to this model yet: it needs its reasoning replayed in tool loops,
     /// and its request shape hasn't passed a tool loop (the replay gate, #74).
     pub held_back: bool,
+    /// The connection is set to never send effort (#75).
+    pub never_sent: bool,
 }
 
 impl EffortView {
     /// Whether the picker offers an effort menu: the model has known levels, and effort
-    /// isn't held back for it.
+    /// is sent to it (not held back, and the connection doesn't say never).
     pub fn offered(&self) -> bool {
-        !self.levels.is_empty() && !self.held_back
+        !self.levels.is_empty() && !self.held_back && !self.never_sent
     }
 
     /// The label of a level value, or "Default" for `None`.
@@ -123,6 +128,19 @@ pub struct ConnectionEdit {
     pub effort: Option<String>,
     /// The manual **Effort levels**; empty for none.
     pub effort_levels: Vec<String>,
+    /// How effort is sent (an [`EffortStyleOption::key`]); `None` follows the preset.
+    pub effort_style: Option<String>,
+}
+
+/// A way a connection can send effort, as the editor lists it (#75).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffortStyleOption {
+    /// The name stored in `connections.json`: "reasoning_effort", "reasoning",
+    /// "output_config" or "never".
+    pub key: String,
+    pub label: String,
+    /// Whether this is the preset's style, used unless the connection changes it.
+    pub is_default: bool,
 }
 
 // ── provider branding ───────────────────────────────────────────────────────
@@ -218,7 +236,11 @@ pub fn set_engine_active_for_test(active: Option<bool>) {
 // ── native implementation ───────────────────────────────────────────────────
 #[cfg(not(target_family = "wasm"))]
 mod imp {
-    use super::{CatalogSection, ConnectionEdit, ConnectionView, EffortView, PresetView};
+    use uncaged_engine::EffortStyle;
+
+    use super::{
+        CatalogSection, ConnectionEdit, ConnectionView, EffortStyleOption, EffortView, PresetView,
+    };
 
     /// Whether the local Uncaged engine is configured and active.
     pub fn engine_active() -> bool {
@@ -311,6 +333,7 @@ mod imp {
             cli_command: c.cli_command.clone(),
             effort: effort_view_of(c.effort_state(None)),
             manual_effort_levels: c.effort_levels.clone(),
+            effort_style: c.effort_style.map(|style| style.key().to_string()),
             needs_key: c.needs_key,
             local: c.local,
             status: c.status().to_string(),
@@ -339,12 +362,14 @@ mod imp {
             effective: state.effective,
             adjusted: state.adjusted,
             held_back: state.held_back,
+            never_sent: state.style == Some(EffortStyle::Never),
         }
     }
 
     /// The effort the editor shows while it's being filled in: what a connection from
-    /// `preset` over `wire` to `base_url`, running `model` with `saved` and the manual
-    /// levels typed so far, would offer and send.
+    /// `preset` over `wire` to `base_url`, running `model` with `saved`, the manual
+    /// levels typed so far and the send `style` chosen (a key; `None` follows the
+    /// preset), would offer and send.
     pub fn effort_view(
         preset: &str,
         wire: &str,
@@ -352,6 +377,7 @@ mod imp {
         model: &str,
         saved: Option<&str>,
         manual_levels: &[String],
+        style: Option<&str>,
     ) -> EffortView {
         effort_view_of(uncaged_engine::resolve_effort(
             &uncaged_engine::EffortInputs {
@@ -362,8 +388,23 @@ mod imp {
                 saved,
                 manual: manual_levels,
                 discovered: None,
+                style: style.and_then(EffortStyle::from_key),
             },
         ))
+    }
+
+    /// The ways a connection from `preset` over `wire` can send effort, with the
+    /// preset's marked. Empty for CLI agents, which take effort as their own option.
+    pub fn effort_styles(preset: &str, wire: &str) -> Vec<EffortStyleOption> {
+        let default = EffortStyle::preset_default(preset, wire);
+        EffortStyle::for_wire(wire)
+            .iter()
+            .map(|style| EffortStyleOption {
+                key: style.key().to_string(),
+                label: style.label().to_string(),
+                is_default: Some(*style) == default,
+            })
+            .collect()
     }
 
     /// Parse the editor's **Effort levels** field (`low, medium, high`).
@@ -385,6 +426,7 @@ mod imp {
             cli_command: edit.cli_command,
             effort: edit.effort,
             effort_levels: edit.effort_levels,
+            effort_style: edit.effort_style.as_deref().and_then(EffortStyle::from_key),
         }
     }
 
@@ -487,7 +529,7 @@ mod imp {
 
 #[cfg(target_family = "wasm")]
 mod imp {
-    use super::{CatalogSection, ConnectionEdit, ConnectionView, EffortView};
+    use super::{CatalogSection, ConnectionEdit, ConnectionView, EffortStyleOption, EffortView};
 
     pub fn engine_active() -> bool {
         false
@@ -499,8 +541,12 @@ mod imp {
         _model: &str,
         _saved: Option<&str>,
         _manual_levels: &[String],
+        _style: Option<&str>,
     ) -> EffortView {
         EffortView::default()
+    }
+    pub fn effort_styles(_preset: &str, _wire: &str) -> Vec<EffortStyleOption> {
+        Vec::new()
     }
     pub fn parse_effort_levels(_text: &str) -> Vec<String> {
         Vec::new()
@@ -550,9 +596,9 @@ mod imp {
 }
 
 pub use imp::{
-    activate, add_configured, catalog_sections, connect, connections, discover_models, effort_view,
-    engine_active, format_effort_levels, parse_effort_levels, preset_allows_multiple, preset_seed,
-    remove, set_effort, set_model, update,
+    activate, add_configured, catalog_sections, connect, connections, discover_models,
+    effort_styles, effort_view, engine_active, format_effort_levels, parse_effort_levels,
+    preset_allows_multiple, preset_seed, remove, set_effort, set_model, update,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]

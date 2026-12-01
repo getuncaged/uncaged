@@ -14,8 +14,9 @@ use futures::stream::BoxStream;
 use serde_json::Value;
 
 use crate::config::{ProviderConfig, UncagedConfig};
+use crate::effort_style::EffortStyle;
 use crate::model::Conversation;
-use crate::replay_gate::{self, EffortShape, GateWire};
+use crate::replay_gate::{self, GateWire};
 
 /// A normalized streaming event from any provider.
 #[derive(Debug, Clone)]
@@ -56,12 +57,18 @@ pub fn build(
             base_url,
             max_tokens,
             effort,
+            effort_style,
         } => Box::new(anthropic::AnthropicProvider {
             api_key: api_key.clone(),
             model: model.clone(),
             base_url: base_url.clone(),
             max_tokens: *max_tokens,
             effort: effort.clone(),
+            effort_style: EffortStyle::for_request(
+                *effort_style,
+                "anthropic",
+                EffortStyle::OutputConfig,
+            ),
         }),
         ProviderConfig::OpenAiCompatible {
             base_url,
@@ -69,6 +76,7 @@ pub fn build(
             model,
             max_tokens,
             effort,
+            effort_style,
             ..
         } => Box::new(openai::OpenAiProvider {
             base_url: base_url.clone(),
@@ -76,6 +84,11 @@ pub fn build(
             model: model.clone(),
             max_tokens: *max_tokens,
             effort: effort.clone(),
+            effort_style: EffortStyle::for_request(
+                *effort_style,
+                "openai_compatible",
+                EffortStyle::ReasoningEffort,
+            ),
         }),
         ProviderConfig::Acp {
             command,
@@ -92,17 +105,19 @@ pub fn build(
 }
 
 /// The effort level to put on an HTTP request, if any: the configured level,
-/// unless the model rejected effort before ([`effort_fallback`]) or the replay
-/// gate holds it back for this model, wire and shape. Every HTTP provider asks
-/// this while building its request, so the gate holds whatever the level's
-/// source.
+/// unless the connection never sends effort ([`EffortStyle::Never`]), the model
+/// rejected effort before ([`effort_fallback`]) or the replay gate holds it back
+/// for this model, wire and the style's shape. Every HTTP provider asks this
+/// while building its request, so the gate holds whatever the level's source.
 fn request_effort(
     effort: Option<&str>,
     wire: GateWire,
-    shape: EffortShape,
+    style: EffortStyle,
     base_url: &str,
     model: &str,
 ) -> Option<String> {
+    // "Never send" wins over everything, a shape that passed the gate included.
+    let shape = style.shape()?;
     let effort = effort.filter(|_| !effort_fallback::known_unsupported(base_url, model))?;
     if !replay_gate::allows(wire, model, shape) {
         tracing::debug!(

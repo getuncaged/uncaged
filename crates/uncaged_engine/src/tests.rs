@@ -79,6 +79,7 @@ fn config_serializes_with_expected_tag() {
             model: "x".into(),
             max_tokens: 8192,
             effort: None,
+            effort_style: None,
             label: Some("lmstudio".into()),
         },
     };
@@ -470,6 +471,7 @@ fn effort_serializes_as_lowercase_and_is_omitted_when_unset() {
         base_url: "https://api.anthropic.com".into(),
         max_tokens: 8192,
         effort: Some("xhigh".into()),
+        effort_style: None,
     };
     let json = serde_json::to_value(&with_effort).unwrap();
     assert_eq!(json["effort"], "xhigh");
@@ -481,6 +483,7 @@ fn effort_serializes_as_lowercase_and_is_omitted_when_unset() {
         max_tokens: 8192,
         label: None,
         effort: None,
+        effort_style: None,
     };
     let json = serde_json::to_value(&without).unwrap();
     assert!(json.get("effort").is_none());

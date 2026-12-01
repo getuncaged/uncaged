@@ -22,8 +22,11 @@
 //! - **Enforced where the request is built**, whatever the level's source
 //!   (built-in table, manual field, discovery): see `providers::request_effort`.
 //!
-//! Later parts plug in here: #75 and #77 add their shapes to [`EffortShape`] and
-//! record their checks, and #80 lifts the gate for what replay covers.
+//! Which shape a request uses is the connection's send style
+//! ([`crate::effort_style`], #75); "never send" sends nothing whatever the gate
+//! says. Later parts plug in here: #77 adds its shape to [`EffortShape`], each
+//! shape's checks are recorded below as they're run, and #80 lifts the gate for
+//! what replay covers.
 
 /// The wire a request goes out on, as the gate sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,15 +62,8 @@ pub enum EffortShape {
     OutputConfigEffort,
     /// A top-level `reasoning_effort` (OpenAI Chat Completions).
     ReasoningEffort,
-}
-
-/// The shape each wire sends today. Part 2 (#75) makes this a per-connection
-/// choice.
-pub fn shape_for(wire: GateWire) -> EffortShape {
-    match wire {
-        GateWire::Anthropic => EffortShape::OutputConfigEffort,
-        GateWire::OpenRouter | GateWire::OpenAiCompatible => EffortShape::ReasoningEffort,
-    }
+    /// OpenRouter's `reasoning: {effort}` object (#75).
+    ReasoningObject,
 }
 
 /// A family of models that need their reasoning replayed in tool loops.
@@ -125,9 +121,13 @@ pub struct LiveCheck {
 /// The live checks recorded so far. A model that needs replay and has no `Passed`
 /// entry for its family, wire and shape is sent no effort on the HTTP wires.
 ///
-/// Still to run (#74), for the shapes sent today:
+/// Still to run:
 /// - `reasoning_effort` for DeepSeek and for Kimi on OpenAI-compatible
-///   connections other than OpenRouter.
+///   connections other than OpenRouter (#74).
+/// - `reasoning: {effort}` on OpenRouter (#75), for DeepSeek, Kimi and at least
+///   one other reasoning model. Each family that passes is recorded on its own;
+///   every other model sent effort on OpenRouter counts as
+///   [`ReplayFamily::OpenRouterReasoning`].
 pub const LIVE_CHECKS: &[LiveCheck] = &[
     // Claude, `output_config.effort`, Anthropic wire. This is a production
     // record, not a recorded test run. The evidence:

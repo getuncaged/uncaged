@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::config::{ProviderConfig, UncagedConfig};
+use crate::effort_style::EffortStyle;
 use crate::{config, connections};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -51,6 +52,7 @@ fn usable_rules() {
         max_tokens: 8192,
         effort: None,
         effort_levels: vec![],
+        effort_style: None,
         needs_key: false,
         local: true,
     };
@@ -72,6 +74,7 @@ fn usable_rules() {
         max_tokens: 8192,
         effort: None,
         effort_levels: vec![],
+        effort_style: None,
         needs_key: true,
         local: false,
     };
@@ -98,6 +101,7 @@ fn to_provider_maps_each_wire() {
         max_tokens: 4096,
         effort: None,
         effort_levels: vec![],
+        effort_style: None,
         needs_key: true,
         local: false,
     };
@@ -128,6 +132,7 @@ fn to_provider_maps_each_wire() {
         max_tokens: 8192,
         effort: None,
         effort_levels: vec![],
+        effort_style: None,
         needs_key: false,
         local: true,
     };
@@ -275,6 +280,7 @@ fn seeds_roster_from_existing_engine_json() {
             model: "local-model".into(),
             max_tokens: 8192,
             effort: None,
+            effort_style: None,
             label: Some("lmstudio".into()),
         },
     })
@@ -561,6 +567,7 @@ fn fields(
         api_key,
         cli_command,
         effort: None,
+        effort_style: None,
         effort_levels: Vec::new(),
     }
 }
@@ -750,4 +757,154 @@ fn updating_a_removed_connection_is_an_error() {
         )
         .is_err()
     );
+}
+
+// ── effort send style (#75) ─────────────────────────────────────────────────
+
+fn projected_style() -> Option<EffortStyle> {
+    match config::read_persisted().unwrap().provider {
+        ProviderConfig::Anthropic { effort_style, .. }
+        | ProviderConfig::OpenAiCompatible { effort_style, .. } => effort_style,
+        ProviderConfig::Acp { .. } => None,
+    }
+}
+
+#[test]
+fn openrouter_sends_the_reasoning_object_by_default() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    isolate();
+    let mut edit = fields(
+        "OpenRouter".into(),
+        "https://openrouter.ai/api/v1".into(),
+        "deepseek/deepseek-r1".into(),
+        Some("sk-test".into()),
+        vec![],
+    );
+    edit.effort = Some("high".into());
+    let added = connections::add_configured("openrouter", edit).unwrap();
+    assert!(added.active);
+
+    let conn = connections::load().get(&added.id).unwrap().clone();
+    assert_eq!(conn.effort_style, None, "it follows the preset");
+    assert_eq!(
+        conn.resolved_effort_style(),
+        Some(EffortStyle::ReasoningObject)
+    );
+    assert_eq!(projected_style(), Some(EffortStyle::ReasoningObject));
+    assert_eq!(projected_effort().as_deref(), Some("high"));
+    // No live check of the reasoning object is recorded, so the request builder
+    // holds it back.
+    assert!(conn.effort_state(None).held_back);
+}
+
+#[test]
+fn a_custom_endpoint_can_be_set_to_never_send_effort() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    isolate();
+    let mut edit = custom_fields("Proxy", "http://gpu:8000/v1", "");
+    edit.effort = Some("high".into());
+    edit.effort_style = Some(EffortStyle::Never);
+    let added = connections::add_configured("custom", edit).unwrap();
+
+    let conn = connections::load().get(&added.id).unwrap().clone();
+    assert_eq!(conn.effort_style, Some(EffortStyle::Never));
+    assert_eq!(projected_style(), Some(EffortStyle::Never));
+    let state = conn.effort_state(None);
+    assert_eq!(state.style, Some(EffortStyle::Never));
+    assert!(
+        !state.held_back,
+        "never sending isn't the replay gate holding it back"
+    );
+    let saved = serde_json::to_value(&conn).unwrap();
+    assert_eq!(saved["effort_style"], "never");
+
+    // Choosing the preset's own style again stores nothing, so the connection
+    // follows the preset.
+    let mut edit = custom_fields("Proxy", "http://gpu:8000/v1", "");
+    edit.effort_style = Some(EffortStyle::ReasoningEffort);
+    connections::update(&added.id, edit).unwrap();
+    let conn = connections::load().get(&added.id).unwrap().clone();
+    assert_eq!(conn.effort_style, None);
+    assert!(
+        serde_json::to_value(&conn)
+            .unwrap()
+            .get("effort_style")
+            .is_none()
+    );
+    assert_eq!(projected_style(), Some(EffortStyle::ReasoningEffort));
+
+    // A style the wire can't send isn't stored.
+    let mut edit = custom_fields("Proxy", "http://gpu:8000/v1", "");
+    edit.effort_style = Some(EffortStyle::OutputConfig);
+    connections::update(&added.id, edit).unwrap();
+    assert_eq!(
+        connections::load().get(&added.id).unwrap().effort_style,
+        None
+    );
+}
+
+#[test]
+fn a_malformed_effort_style_falls_back_to_the_presets_on_its_own() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let hand_edited = r#"{
+      "active_id": "a",
+      "connections": [
+        {"id":"a","preset":"custom","label":"A","wire":"openai_compatible","base_url":"http://gpu:8000/v1","model":"m","effort":"high","effort_style":5},
+        {"id":"b","preset":"openrouter","label":"B","wire":"openai_compatible","base_url":"https://openrouter.ai/api/v1","model":"m","effort":"low","effort_style":"telepathy"},
+        {"id":"c","preset":"openai","label":"C","wire":"openai_compatible","base_url":"https://api.openai.com/v1","model":"gpt-5","effort_style":"output_config"},
+        {"id":"d","preset":"anthropic","label":"D","wire":"anthropic","model":"claude-sonnet-4-5","effort_style":"never"},
+        {"id":"e","preset":"openrouter","label":"E","wire":"openai_compatible","base_url":"https://openrouter.ai/api/v1","model":"m","effort_style":"reasoning_effort"}
+      ]
+    }"#;
+    std::fs::write(dir.join("connections.json"), hand_edited).unwrap();
+
+    let roster = connections::load();
+    assert_eq!(roster.connections.len(), 5, "the rest of the roster loads");
+    let style = |id: &str| {
+        let conn = roster.get(id).unwrap();
+        (conn.effort_style, conn.resolved_effort_style())
+    };
+    // A wrong type, an unknown name and a style the wire can't send each fall
+    // back to the preset's style, leaving the other fields as they are.
+    assert_eq!(style("a"), (None, Some(EffortStyle::ReasoningEffort)));
+    assert_eq!(roster.get("a").unwrap().effort.as_deref(), Some("high"));
+    assert_eq!(style("b"), (None, Some(EffortStyle::ReasoningObject)));
+    assert_eq!(roster.get("b").unwrap().effort.as_deref(), Some("low"));
+    assert_eq!(style("c"), (None, Some(EffortStyle::ReasoningEffort)));
+    // Valid overrides load as they are.
+    assert_eq!(
+        style("d"),
+        (Some(EffortStyle::Never), Some(EffortStyle::Never))
+    );
+    assert_eq!(
+        style("e"),
+        (
+            Some(EffortStyle::ReasoningEffort),
+            Some(EffortStyle::ReasoningEffort)
+        )
+    );
+}
+
+#[test]
+fn a_seeding_engine_json_keeps_a_style_that_differs_from_the_presets() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    isolate();
+    config::save(&UncagedConfig {
+        enabled: true,
+        provider: ProviderConfig::OpenAiCompatible {
+            base_url: "https://openrouter.ai/api/v1".into(),
+            api_key: Some("sk-test".into()),
+            model: "openai/gpt-5".into(),
+            max_tokens: 8192,
+            effort: None,
+            effort_style: Some(EffortStyle::Never),
+            label: None,
+        },
+    })
+    .unwrap();
+    let seeded = connections::load_or_seed();
+    let conn = seeded.active().unwrap();
+    assert_eq!(conn.preset, "openrouter");
+    assert_eq!(conn.effort_style, Some(EffortStyle::Never));
 }

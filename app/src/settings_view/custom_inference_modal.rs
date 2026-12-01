@@ -21,13 +21,17 @@ use crate::editor::{
 };
 use crate::modal::{Modal, ModalViewState};
 use crate::ui_components::icons::Icon;
-use crate::uncaged::{EffortView, DEFAULT_EFFORT_LABEL};
+use crate::uncaged::{EffortStyleOption, EffortView, DEFAULT_EFFORT_LABEL};
 use crate::view_components::action_button::{ActionButton, DangerSecondaryTheme};
 use crate::view_components::{Dropdown, DropdownItem};
 
 const LABEL_FONT_SIZE: f32 = 12.;
 const INPUT_WIDTH: f32 = 480.;
 const EFFORT_DROPDOWN_WIDTH: f32 = 200.;
+/// The hint under the send-style control.
+const EFFORT_STYLE_NOTE: &str = "Most servers take reasoning_effort, OpenRouter takes a \
+     reasoning object, and Anthropic takes output_config. Choose Never send for an endpoint that \
+     rejects the parameter.";
 
 const MODEL_ROW_SPACING: f32 = 16.;
 const REMOVE_MODEL_BUTTON_COL_WIDTH: f32 = 32.;
@@ -63,6 +67,9 @@ pub struct EffortChoice {
     pub effort: Option<String>,
     /// The manual **Effort levels**; empty for none.
     pub levels: Vec<String>,
+    /// How effort is sent (an [`EffortStyleOption::key`]); `None` keeps the
+    /// connection's current style.
+    pub style: Option<String>,
 }
 
 /// Which Uncaged connection the editor's effort control resolves levels for: the
@@ -83,6 +90,8 @@ pub enum CustomEndpointModalAction {
     RemoveEndpoint,
     /// Choose an effort level; `None` is Default.
     SelectEffort(Option<String>),
+    /// Choose how effort is sent, by [`EffortStyleOption::key`].
+    SelectEffortStyle(String),
 }
 
 /// What kind of backend this modal is editing. The same form serves both an
@@ -129,6 +138,12 @@ pub struct CustomEndpointModal {
     effort_choice: Option<String>,
     /// The effort resolved for the fields as they stand.
     effort: EffortView,
+    /// How effort is sent: the styles this connection's wire can use.
+    effort_style_dropdown: ViewHandle<Dropdown<CustomEndpointModalAction>>,
+    /// The styles the send-style control lists. Empty hides it (CLI agents).
+    effort_styles: Vec<EffortStyleOption>,
+    /// The chosen style's key; `None` is the connection's preset style.
+    effort_style_choice: Option<String>,
 }
 
 impl CustomEndpointModal {
@@ -268,6 +283,12 @@ impl CustomEndpointModal {
             dropdown.set_menu_width(EFFORT_DROPDOWN_WIDTH, ctx);
             dropdown
         });
+        let effort_style_dropdown = ctx.add_typed_action_view(|ctx| {
+            let mut dropdown = Dropdown::new(ctx);
+            dropdown.set_top_bar_max_width(EFFORT_DROPDOWN_WIDTH);
+            dropdown.set_menu_width(EFFORT_DROPDOWN_WIDTH, ctx);
+            dropdown
+        });
         let effort_levels_text_colors = text_colors.clone();
         let effort_levels_editor = ctx.add_typed_action_view(move |ctx| {
             let options = SingleLineEditorOptions {
@@ -305,6 +326,9 @@ impl CustomEndpointModal {
             effort_context: None,
             effort_choice: None,
             effort: EffortView::default(),
+            effort_style_dropdown,
+            effort_styles: Vec::new(),
+            effort_style_choice: None,
         }
     }
 
@@ -440,21 +464,68 @@ impl CustomEndpointModal {
     }
 
     /// Show the effort section for an Uncaged connection, prefilled with its saved
-    /// choice and manual levels. Call after `prefill`, so the levels shown match the
-    /// prefilled model.
+    /// choice, manual levels and send style (`None` follows the preset). Call after
+    /// `prefill`, so the levels shown match the prefilled model.
     pub fn set_effort(
         &mut self,
         context: EffortContext,
         choice: Option<String>,
         manual_levels: &[String],
+        style: Option<String>,
         ctx: &mut ViewContext<Self>,
     ) {
+        self.effort_styles = crate::uncaged::effort_styles(&context.preset, &context.wire);
         self.effort_context = Some(context);
         self.effort_choice = choice;
+        self.effort_style_choice = style;
         let text = crate::uncaged::format_effort_levels(manual_levels);
         self.effort_levels_editor.update(ctx, |editor, ctx| {
             editor.set_buffer_text(&text, ctx);
         });
+        self.refresh_effort_style(ctx);
+        self.refresh_effort(ctx);
+    }
+
+    /// Rebuild the send-style control: each style the wire can use, the preset's
+    /// marked, with the chosen one (else the preset's) selected.
+    fn refresh_effort_style(&mut self, ctx: &mut ViewContext<Self>) {
+        let items: Vec<DropdownItem<CustomEndpointModalAction>> = self
+            .effort_styles
+            .iter()
+            .map(|option| {
+                let label = if option.is_default {
+                    format!("{} (default)", option.label)
+                } else {
+                    option.label.clone()
+                };
+                DropdownItem::new(
+                    label,
+                    CustomEndpointModalAction::SelectEffortStyle(option.key.clone()),
+                )
+            })
+            .collect();
+        let selected = self
+            .effort_styles
+            .iter()
+            .position(|option| match &self.effort_style_choice {
+                Some(key) => &option.key == key,
+                None => option.is_default,
+            })
+            .or_else(|| {
+                self.effort_styles
+                    .iter()
+                    .position(|option| option.is_default)
+            })
+            .unwrap_or(0);
+        self.effort_style_dropdown.update(ctx, |dropdown, ctx| {
+            dropdown.set_items(items, ctx);
+            dropdown.set_selected_by_index(selected, ctx);
+        });
+    }
+
+    fn select_effort_style(&mut self, key: String, ctx: &mut ViewContext<Self>) {
+        self.effort_style_choice = Some(key);
+        self.refresh_effort_style(ctx);
         self.refresh_effort(ctx);
     }
 
@@ -483,6 +554,7 @@ impl CustomEndpointModal {
             &model,
             self.effort_choice.as_deref(),
             &manual,
+            self.effort_style_choice.as_deref(),
         );
         let items: Vec<DropdownItem<CustomEndpointModalAction>> =
             std::iter::once(DropdownItem::new(
@@ -525,6 +597,11 @@ impl CustomEndpointModal {
     /// levels, or what changing effort costs.
     fn effort_note(&self) -> String {
         let effort = &self.effort;
+        if effort.never_sent {
+            return "Never sent: this connection is set below to send no effort parameter, \
+                    so requests go out at the provider's default."
+                .to_string();
+        }
         if effort.levels.is_empty() {
             return "This model has no known effort levels. Add them under Effort levels to choose one."
                 .to_string();
@@ -602,6 +679,8 @@ impl CustomEndpointModal {
         self.effort_context = None;
         self.effort_choice = None;
         self.effort = EffortView::default();
+        self.effort_styles = Vec::new();
+        self.effort_style_choice = None;
     }
 
     /// Re-applies theme-derived text colors to every editor in the modal.
@@ -658,6 +737,7 @@ impl CustomEndpointModal {
             levels: crate::uncaged::parse_effort_levels(
                 &self.effort_levels_editor.as_ref(ctx).buffer_text(ctx),
             ),
+            style: self.effort_style_choice.clone(),
         };
         if let Some(index) = self.editing_index {
             ctx.emit(CustomEndpointModalEvent::SaveEndpoint {
@@ -1166,6 +1246,41 @@ impl View for CustomEndpointModal {
                 .with_margin_bottom(16.)
                 .finish(),
             );
+            // How effort is sent — HTTP connections only.
+            if !self.effort_styles.is_empty() {
+                column.add_child(
+                    Container::new(label("Send effort as"))
+                        .with_margin_bottom(4.)
+                        .finish(),
+                );
+                column.add_child(
+                    Container::new(
+                        ConstrainedBox::new(ChildView::new(&self.effort_style_dropdown).finish())
+                            .with_width(EFFORT_DROPDOWN_WIDTH)
+                            .finish(),
+                    )
+                    .with_margin_bottom(4.)
+                    .finish(),
+                );
+                column.add_child(
+                    Container::new(
+                        ConstrainedBox::new(
+                            Text::new(
+                                EFFORT_STYLE_NOTE,
+                                appearance.ui_font_family(),
+                                LABEL_FONT_SIZE,
+                            )
+                            .with_color(theme.nonactive_ui_text_color().into())
+                            .soft_wrap(true)
+                            .finish(),
+                        )
+                        .with_width(INPUT_WIDTH)
+                        .finish(),
+                    )
+                    .with_margin_bottom(16.)
+                    .finish(),
+                );
+            }
             column.add_child(
                 Container::new(label("Effort levels (optional)"))
                     .with_margin_bottom(4.)
@@ -1339,6 +1454,9 @@ impl TypedActionView for CustomEndpointModal {
             CustomEndpointModalAction::SelectEffort(effort) => {
                 self.select_effort(effort.clone(), ctx)
             }
+            CustomEndpointModalAction::SelectEffortStyle(key) => {
+                self.select_effort_style(key.clone(), ctx)
+            }
         }
     }
 }
@@ -1388,11 +1506,12 @@ impl CustomEndpointModalViewState {
         context: EffortContext,
         choice: Option<String>,
         manual_levels: &[String],
+        style: Option<String>,
         ctx: &mut ViewContext<T>,
     ) {
         self.state.view.update(ctx, |modal, ctx| {
             modal.body().update(ctx, |body, ctx| {
-                body.set_effort(context, choice, manual_levels, ctx);
+                body.set_effort(context, choice, manual_levels, style, ctx);
             });
         });
     }

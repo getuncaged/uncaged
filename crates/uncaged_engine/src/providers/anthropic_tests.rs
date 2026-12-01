@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use super::{AnthropicProvider, build_messages};
+use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg, ToolResult, ToolSpec, ToolUse};
 use crate::providers::request_effort;
 use crate::replay_gate::{self, EffortShape, GateWire, LiveCheck, ReplayFamily, Verdict};
@@ -12,6 +13,7 @@ fn provider(model: &str, effort: Option<&str>) -> AnthropicProvider {
         base_url: "https://api.anthropic.com".into(),
         max_tokens: 4096,
         effort: effort.map(str::to_string),
+        effort_style: EffortStyle::OutputConfig,
     }
 }
 
@@ -32,10 +34,25 @@ fn effort_for(provider: &AnthropicProvider) -> Option<String> {
     request_effort(
         provider.effort.as_deref(),
         GateWire::Anthropic,
-        EffortShape::OutputConfigEffort,
+        provider.effort_style,
         &provider.base_url,
         &provider.model,
     )
+}
+
+#[test]
+fn never_send_sends_nothing_even_where_the_shape_passed() {
+    // Claude on the Anthropic wire has passed the replay gate, but a connection
+    // set to never send effort gets none.
+    let mut claude = provider("claude-sonnet-4-5", Some("high"));
+    assert_eq!(effort_for(&claude).as_deref(), Some("high"));
+    claude.effort_style = EffortStyle::Never;
+    assert_eq!(effort_for(&claude), None);
+    let body = claude.request_body(&conversation(), effort_for(&claude).as_deref());
+    assert!(body.get("output_config").is_none());
+    // Even handed a level, the style puts nothing on the body.
+    let body = claude.request_body(&conversation(), Some("high"));
+    assert!(body.get("output_config").is_none());
 }
 
 #[test]

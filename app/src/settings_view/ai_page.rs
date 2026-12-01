@@ -1875,6 +1875,7 @@ impl AISettingsPageView {
             },
             conn.effort.saved.clone(),
             &conn.manual_effort_levels,
+            conn.effort_style.clone(),
             ctx,
         );
         self.custom_endpoint_modal_state.open(ctx);
@@ -1933,6 +1934,7 @@ impl AISettingsPageView {
             cli_command,
             effort: effort.effort.clone(),
             effort_levels: effort.levels.clone(),
+            effort_style: effort.style.clone(),
         };
         let result = match pending {
             PendingUncagedConnection::Existing(id) => {

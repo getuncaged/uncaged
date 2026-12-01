@@ -14,8 +14,9 @@ use serde_json::{Value, json};
 
 use super::sse::SseDecoder;
 use super::{Provider, ProviderEvent, effort_fallback, request_effort};
+use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg};
-use crate::replay_gate::{EffortShape, GateWire};
+use crate::replay_gate::GateWire;
 
 #[derive(Clone)]
 pub struct OpenAiProvider {
@@ -24,6 +25,9 @@ pub struct OpenAiProvider {
     pub model: String,
     pub max_tokens: u32,
     pub effort: Option<String>,
+    /// How `effort` is sent: `reasoning_effort`, OpenRouter's `reasoning`
+    /// object, or never.
+    pub effort_style: EffortStyle,
 }
 
 impl Provider for OpenAiProvider {
@@ -50,7 +54,7 @@ impl OpenAiProvider {
             "max_tokens": self.max_tokens,
         });
         if let Some(effort) = effort {
-            body["reasoning_effort"] = json!(effort);
+            self.effort_style.insert(&mut body, effort);
         }
         let tools = build_tools(conversation);
         if !tools.is_empty() {
@@ -82,7 +86,7 @@ impl OpenAiProvider {
         let effort = request_effort(
             self.effort.as_deref(),
             GateWire::openai_compatible(&self.base_url),
-            EffortShape::ReasoningEffort,
+            self.effort_style,
             &self.base_url,
             &self.model,
         );
@@ -95,9 +99,7 @@ impl OpenAiProvider {
             if effort.is_some() && effort_fallback::rejects_effort(status, &text) {
                 // The model doesn't take an effort setting: send it without.
                 effort_fallback::remember_unsupported(&self.base_url, &self.model);
-                if let Some(object) = body.as_object_mut() {
-                    object.remove("reasoning_effort");
-                }
+                effort_fallback::strip_effort(&mut body);
                 response = self.send(&body).await?;
                 if !response.status().is_success() {
                     let status = response.status();
