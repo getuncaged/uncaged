@@ -74,6 +74,78 @@ pub fn create_task(task_id: &str) -> api::ClientAction {
     }
 }
 
+/// `CreateTask` for a subtask of `parent_task_id`. The client ties it to the
+/// subagent tool call in the parent that names it, so add that call first.
+pub fn create_subtask(task_id: &str, parent_task_id: &str) -> api::ClientAction {
+    api::ClientAction {
+        action: Some(api::client_action::Action::CreateTask(
+            api::client_action::CreateTask {
+                task: Some(api::Task {
+                    id: task_id.to_string(),
+                    dependencies: Some(api::task::Dependencies {
+                        parent_task_id: parent_task_id.to_string(),
+                    }),
+                    ..Default::default()
+                }),
+            },
+        )),
+    }
+}
+
+/// The tool call that hands a running command to a CLI subagent (subtask
+/// `task_id`). The client shows that subtask's tool calls on the command's
+/// block, where the user can approve them or take over. `payload` is what the
+/// subagent starts from (the client doesn't show it).
+pub fn cli_subagent_call_message(
+    message_id: &str,
+    tool_call_id: &str,
+    task_id: &str,
+    command_id: &str,
+    payload: &str,
+    request_id: &str,
+) -> api::Message {
+    use api::message::tool_call::subagent;
+    tool_call_message(
+        message_id,
+        tool_call_id,
+        api::message::tool_call::Tool::Subagent(api::message::tool_call::Subagent {
+            task_id: task_id.to_string(),
+            payload: payload.to_string(),
+            metadata: Some(subagent::Metadata::Cli(subagent::CliSubagent {
+                command_id: command_id.to_string(),
+            })),
+        }),
+        request_id,
+    )
+}
+
+/// The result that ends a subagent call. Once it's in the parent task, the
+/// client stops sending the subtask.
+pub fn subagent_result_message(
+    message_id: &str,
+    tool_call_id: &str,
+    payload: &str,
+    request_id: &str,
+) -> api::Message {
+    api::Message {
+        id: message_id.to_string(),
+        message: Some(api::message::Message::ToolCallResult(
+            api::message::ToolCallResult {
+                tool_call_id: tool_call_id.to_string(),
+                result: Some(api::message::tool_call_result::Result::Subagent(
+                    api::message::tool_call_result::SubagentResult {
+                        payload: payload.to_string(),
+                    },
+                )),
+                ..Default::default()
+            },
+        )),
+        request_id: request_id.to_string(),
+        timestamp: Some(now_timestamp()),
+        ..Default::default()
+    }
+}
+
 /// `AddMessagesToTask` — seed a new message in the task.
 pub fn add_message(task_id: &str, message: api::Message) -> api::ClientAction {
     api::ClientAction {

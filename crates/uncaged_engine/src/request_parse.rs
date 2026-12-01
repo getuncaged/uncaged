@@ -5,16 +5,30 @@
 //! just-typed query may already be in the task, tool results may not be yet),
 //! so we dedupe by content/id to present each turn to the model exactly once.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::model::{Conversation, NeutralMsg, answer_tool_calls};
 use crate::proto::api;
-use crate::tools::{decode_history_result, decode_input_result, decode_tool_call};
+use crate::tools::{
+    ANSWERED_WAIT_ID_PREFIX, Replay, SKIPPED_WAIT_ID_PREFIX, cli_subagent_as_tool_call,
+    decode_history_result, decode_input_result, decode_tool_call, followed_command_id,
+    running_command_brief,
+};
 
 pub struct ParsedHistory {
     pub messages: Vec<NeutralMsg>,
-    /// The task to attach the assistant's reply to, if one already exists.
+    /// The conversation's root task, if one already exists.
     pub target_task_id: Option<String>,
+    /// CLI subagents still following a command (their subtasks came with the
+    /// request), oldest first.
+    pub cli_subtasks: Vec<CliSubtask>,
+    /// The task each tool call in the history is in, by tool-call id.
+    pub call_tasks: HashMap<String, String>,
+    /// The command each history call follows up on, by tool-call id.
+    pub call_commands: HashMap<String, String>,
+    /// Who the user's message is for, if they sent one (rather than only tool
+    /// results).
+    pub user_query: Option<UserQueryTarget>,
     /// Round-tripped to the client in `StreamInit`.
     pub conversation_id: String,
     /// The terminal's working directory when the user sent this turn, if known.
@@ -23,6 +37,12 @@ pub struct ParsedHistory {
     /// yet. The engine adds them to the task, so later requests replay each
     /// tool call with its result.
     pub new_tool_results: Vec<api::request::input::ToolCallResult>,
+    /// The user gave a running command back to the agent: the client resumed
+    /// the conversation with the command's block attached, still running.
+    pub handed_back: bool,
+    /// Commands a resume says ended while the user had them, with no call in
+    /// the subagent to answer: (command id, how it ended).
+    pub finished_commands: Vec<(String, String)>,
 }
 
 pub fn parse(request: &api::Request) -> ParsedHistory {
@@ -34,22 +54,99 @@ pub fn parse(request: &api::Request) -> ParsedHistory {
     };
 
     let mut seen_result_ids: HashSet<String> = HashSet::new();
-    let mut target_task_id: Option<String> = None;
     let mut new_tool_results = Vec::new();
 
     // --- history ---
-    if let Some(task_context) = &request.task_context {
-        for task in &task_context.tasks {
-            if !task.id.is_empty() {
-                target_task_id = Some(task.id.clone());
-            }
-            for message in &task.messages {
-                lower_history_message(message, &mut builder, &mut seen_result_ids);
+    // The client sends the root task and any subtask still in progress, in no
+    // particular order. Walk from the root; a subtask's messages stand where
+    // its subagent call is.
+    let tasks: &[api::Task] = request
+        .task_context
+        .as_ref()
+        .map(|context| context.tasks.as_slice())
+        .unwrap_or_default();
+    let root = tasks
+        .iter()
+        .find(|task| parent_task_id(task).is_empty())
+        .or(tasks.first());
+    let mut walk = TaskWalk {
+        tasks: tasks.iter().map(|task| (task.id.as_str(), task)).collect(),
+        lowered: HashSet::new(),
+        builder: &mut builder,
+        seen_result_ids: &mut seen_result_ids,
+        cli_subtasks: Vec::new(),
+        call_tasks: HashMap::new(),
+        call_commands: HashMap::new(),
+    };
+    if let Some(root) = root {
+        walk.lower_task(root);
+    }
+    // Defensive: a task the walk didn't reach still counts as history.
+    for task in tasks {
+        if !walk.lowered.contains(task.id.as_str()) {
+            walk.lower_task(task);
+        }
+    }
+    let TaskWalk {
+        cli_subtasks,
+        call_tasks,
+        call_commands,
+        ..
+    } = walk;
+    let target_task_id = root.map(|task| task.id.clone()).filter(|id| !id.is_empty());
+
+    // --- the new input turn ---
+    let user_query = request.input.as_ref().and_then(user_query_target);
+    // The client resumes the conversation with a command's block attached when
+    // the user gives the command back, or when it exits while the user has it.
+    // It doesn't answer the subagent's pending call then: answer it here from
+    // the block. A resume without the block (after an error, or the Resume
+    // button) says nothing about the command.
+    let mut handed_back = false;
+    let mut finished_commands = Vec::new();
+    if let Some(input) = request.input.as_ref().filter(|input| {
+        matches!(
+            input.r#type,
+            Some(api::request::input::Type::ResumeConversation(_))
+        )
+    }) {
+        #[allow(deprecated)] // Still what the client attaches a block as.
+        let blocks = input
+            .context
+            .as_ref()
+            .map(|context| context.executed_shell_commands.as_slice())
+            .unwrap_or_default();
+        for subtask in &cli_subtasks {
+            let Some(block) = blocks
+                .iter()
+                .find(|block| block.command_id == subtask.command_id)
+            else {
+                continue;
+            };
+            handed_back |= block.finished_ts.is_none();
+            match tasks
+                .iter()
+                .find(|task| task.id == subtask.task_id)
+                .and_then(|task| resumed_result(task, block))
+            {
+                Some(result) => push_input_result(
+                    &mut builder,
+                    &result,
+                    &mut seen_result_ids,
+                    &mut new_tool_results,
+                ),
+                // Nothing to answer, but the subagent still ends with its
+                // command, and the model hears how.
+                None => {
+                    if let Some(finished) = finished(block) {
+                        let how = ended_text(block, finished);
+                        builder.push_user(how.clone());
+                        finished_commands.push((block.command_id.clone(), how));
+                    }
+                }
             }
         }
     }
-
-    // --- the new input turn ---
     if let Some(input) = &request.input {
         lower_input(
             input,
@@ -77,9 +174,297 @@ pub fn parse(request: &api::Request) -> ParsedHistory {
     ParsedHistory {
         messages: answer_tool_calls(builder.messages),
         target_task_id,
+        cli_subtasks,
+        call_tasks,
+        call_commands,
+        user_query,
         conversation_id,
         working_directory,
         new_tool_results,
+        handed_back,
+        finished_commands,
+    }
+}
+
+/// A CLI subagent the engine handed a running command to: tool calls that
+/// follow up on the command go in its subtask, where the client shows them on
+/// the command's block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CliSubtask {
+    pub task_id: String,
+    pub command_id: String,
+    /// The subagent call in the parent task; its result ends the subagent.
+    pub call_id: String,
+    /// What the user and the agent said in it, one line each. The client
+    /// stops sending a subtask once it ends, so this goes in how it ended.
+    pub transcript: String,
+    /// Whether the user's latest message in it has no reply yet: the agent
+    /// may look at the command first and answer on a later step.
+    pub awaiting_answer: bool,
+    /// Whether its latest step was the engine's wait after a skipped call,
+    /// with no message from the user since: another skip hands it over.
+    pub waiting_after_skip: bool,
+}
+
+/// Who the user's message is for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UserQueryTarget {
+    /// The agent: it takes the conversation back from any subagent.
+    Agent,
+    /// The subagent following the command: the client sends the message there
+    /// while the agent is following the command the user is looking at.
+    CliSubagent,
+    /// A new subagent for a command the agent isn't following: the user asked
+    /// about it while it runs. The client has started the subtask and waits for
+    /// the server's to replace it.
+    NewCliSubagent {
+        command_id: String,
+        /// What the model is told about the command.
+        brief: String,
+    },
+}
+
+fn parent_task_id(task: &api::Task) -> &str {
+    task.dependencies
+        .as_ref()
+        .map(|dependencies| dependencies.parent_task_id.as_str())
+        .unwrap_or_default()
+}
+
+/// A CLI subagent call: its subtask, command, and what it starts from.
+struct CliSubagentCall<'a> {
+    task_id: &'a str,
+    command_id: &'a str,
+    payload: &'a str,
+}
+
+fn cli_subagent(call: &api::message::ToolCall) -> Option<CliSubagentCall<'_>> {
+    use api::message::tool_call::Tool;
+    use api::message::tool_call::subagent::Metadata;
+    match &call.tool {
+        Some(Tool::Subagent(subagent)) => match &subagent.metadata {
+            Some(Metadata::Cli(cli)) if !subagent.task_id.is_empty() => Some(CliSubagentCall {
+                task_id: &subagent.task_id,
+                command_id: &cli.command_id,
+                payload: &subagent.payload,
+            }),
+            // Only a CLI subagent follows a command; the engine starts no others.
+            Some(
+                Metadata::Cli(_)
+                | Metadata::Research(_)
+                | Metadata::Advice(_)
+                | Metadata::ComputerUse(_)
+                | Metadata::Summarization(_)
+                | Metadata::ConversationSearch(_)
+                | Metadata::WarpDocumentationSearch(_),
+            )
+            | None => None,
+        },
+        // Every other tool (`Tool` has dozens of variants).
+        _ => None,
+    }
+}
+
+/// What the user and the agent said in `task`, one line each.
+fn transcript(task: &api::Task) -> String {
+    use api::message::Message as M;
+    task.messages
+        .iter()
+        .filter_map(|message| match &message.message {
+            Some(M::UserQuery(query)) if !query.query.is_empty() => {
+                Some(format!("User: {}", query.query))
+            }
+            Some(M::AgentOutput(output)) if !output.text.trim().is_empty() => {
+                Some(format!("You: {}", output.text.trim()))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether the user's latest message in `task` has no answer yet. The engine
+/// marks the wait it adds after a step that answered (text, no tool call, and
+/// finished), so that wait is the proof: text that went with a tool call ("I'll
+/// check"), or a step cut off by an error, isn't the answer.
+fn awaiting_answer(task: &api::Task) -> bool {
+    use api::message::Message as M;
+    let Some(asked) = task.messages.iter().rposition(
+        |message| matches!(&message.message, Some(M::UserQuery(query)) if !query.query.is_empty()),
+    ) else {
+        return false;
+    };
+    !task.messages[asked + 1..].iter().any(|message| {
+        matches!(&message.message, Some(M::ToolCall(call))
+            if call.tool_call_id.starts_with(ANSWERED_WAIT_ID_PREFIX))
+    })
+}
+
+/// Whether the latest step in `task`, since the user's latest message, is the
+/// wait the engine added after a skipped call.
+fn waiting_after_skip(task: &api::Task) -> bool {
+    use api::message::Message as M;
+    let latest = task
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match &message.message {
+            Some(M::ToolCall(call)) => Some(call.tool_call_id.starts_with(SKIPPED_WAIT_ID_PREFIX)),
+            Some(M::UserQuery(query)) if !query.query.is_empty() => Some(false),
+            _ => None,
+        });
+    latest.unwrap_or(false)
+}
+
+/// Walks the tasks a request carries, lowering their messages in order.
+struct TaskWalk<'a, 'b> {
+    tasks: HashMap<&'a str, &'a api::Task>,
+    lowered: HashSet<&'a str>,
+    builder: &'b mut Conversation,
+    seen_result_ids: &'b mut HashSet<String>,
+    cli_subtasks: Vec<CliSubtask>,
+    call_tasks: HashMap<String, String>,
+    call_commands: HashMap<String, String>,
+}
+
+impl<'a> TaskWalk<'a, '_> {
+    fn lower_task(&mut self, task: &'a api::Task) {
+        use api::message::Message as M;
+        use api::message::tool_call_result::Result as R;
+        if !self.lowered.insert(task.id.as_str()) {
+            return;
+        }
+        // The subagent calls this task has an answer for.
+        let answered: HashSet<&str> = task
+            .messages
+            .iter()
+            .filter_map(|message| match &message.message {
+                Some(M::ToolCallResult(result)) => Some(result.tool_call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        // CLI subagent calls, and the command of those whose subtask is done
+        // (the client no longer sends it).
+        let mut cli_calls: HashMap<&str, Option<&str>> = HashMap::new();
+
+        for message in &task.messages {
+            match &message.message {
+                Some(M::ToolCall(call)) => {
+                    if let Some(subagent) = cli_subagent(call) {
+                        let call_id = call.tool_call_id.as_str();
+                        // What the subagent started from (the command the user
+                        // asked about), whether it's still open or not.
+                        if !subagent.payload.is_empty() {
+                            self.builder.push_user(subagent.payload);
+                        }
+                        match self.tasks.get(subagent.task_id).copied() {
+                            Some(subtask) => {
+                                cli_calls.insert(call_id, None);
+                                self.lower_task(subtask);
+                                if !answered.contains(call_id) {
+                                    self.cli_subtasks.push(CliSubtask {
+                                        task_id: subagent.task_id.to_string(),
+                                        command_id: subagent.command_id.to_string(),
+                                        call_id: call_id.to_string(),
+                                        transcript: transcript(subtask),
+                                        awaiting_answer: awaiting_answer(subtask),
+                                        waiting_after_skip: waiting_after_skip(subtask),
+                                    });
+                                }
+                            }
+                            None => {
+                                cli_calls.insert(call_id, Some(subagent.command_id));
+                            }
+                        }
+                        continue;
+                    }
+                    self.call_tasks
+                        .insert(call.tool_call_id.clone(), task.id.clone());
+                    if let Some(command_id) = followed_command_id(call) {
+                        self.call_commands
+                            .insert(call.tool_call_id.clone(), command_id.to_string());
+                    }
+                }
+                Some(M::ToolCallResult(result)) => {
+                    if let (Some(R::Subagent(subagent)), Some(done)) =
+                        (&result.result, cli_calls.get(result.tool_call_id.as_str()))
+                    {
+                        // A subtask that came with the request was lowered in
+                        // place; one that's done shows as how it ended.
+                        if let Some(command_id) = done {
+                            let (call, result) = cli_subagent_as_tool_call(
+                                &result.tool_call_id,
+                                command_id,
+                                &subagent.payload,
+                            );
+                            self.builder.push_tool_use(call);
+                            self.seen_result_ids.insert(result.id.clone());
+                            self.builder.push_tool_result(result);
+                        }
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            lower_history_message(message, self.builder, self.seen_result_ids);
+        }
+    }
+}
+
+/// Who the user's message in `input` is for, if it has one.
+// The deprecated `UserQuery` direct input form is still handled.
+#[allow(deprecated)]
+fn user_query_target(input: &api::request::Input) -> Option<UserQueryTarget> {
+    use api::request::input::Type;
+    use api::request::input::user_inputs::user_input::Input as I;
+    let mut queries: Vec<&api::request::input::UserQuery> = Vec::new();
+    match &input.r#type {
+        Some(Type::UserInputs(user_inputs)) => {
+            for item in &user_inputs.inputs {
+                match &item.input {
+                    Some(I::UserQuery(query)) => queries.push(query),
+                    // The user asked about a command running in their terminal.
+                    // The subagent call keeps the short form of its output for
+                    // later requests; this one shows all of it.
+                    Some(I::CliAgentUserQuery(cli)) => {
+                        let new_subagent = cli.running_command.as_ref().and_then(|running| {
+                            let (command_id, brief) =
+                                running_command_brief(running, Replay::History)?;
+                            Some(UserQueryTarget::NewCliSubagent { command_id, brief })
+                        });
+                        if new_subagent.is_some() {
+                            return new_subagent;
+                        }
+                        queries.extend(&cli.user_query);
+                    }
+                    // Not a message from the user.
+                    Some(
+                        I::ToolCallResult(_)
+                        | I::MessagesReceivedFromAgents(_)
+                        | I::EventsFromAgents(_)
+                        | I::PassiveSuggestionResult(_)
+                        | I::OrchestrationConfigUpdate(_)
+                        | I::ConversationHandoff(_),
+                    )
+                    | None => {}
+                }
+            }
+        }
+        Some(Type::UserQuery(query)) => queries.push(query),
+        // The other input types (a resume, passive suggestions, onboarding…)
+        // carry no message from the user.
+        _ => {}
+    }
+    queries.retain(|query| !query.query.is_empty());
+    if queries.is_empty() {
+        None
+    } else if queries
+        .iter()
+        .any(|query| query.intended_agent() == api::AgentType::Cli)
+    {
+        Some(UserQueryTarget::CliSubagent)
+    } else {
+        Some(UserQueryTarget::Agent)
     }
 }
 
@@ -147,8 +532,31 @@ fn lower_input(
     match &input.r#type {
         Some(Type::UserInputs(user_inputs)) => {
             for item in &user_inputs.inputs {
-                if let Some(I::UserQuery(uq)) = &item.input {
-                    push_user_deduped(builder, &uq.query);
+                match &item.input {
+                    Some(I::UserQuery(uq)) => push_user_deduped(builder, &uq.query),
+                    // A message about a command running in the terminal.
+                    Some(I::CliAgentUserQuery(cli)) => {
+                        if let Some((_, brief)) = cli
+                            .running_command
+                            .as_ref()
+                            .and_then(|running| running_command_brief(running, Replay::Live))
+                        {
+                            push_user_deduped(builder, &brief);
+                        }
+                        if let Some(uq) = &cli.user_query {
+                            push_user_deduped(builder, &uq.query);
+                        }
+                    }
+                    // Results went first, above; the rest aren't messages from the user.
+                    Some(
+                        I::ToolCallResult(_)
+                        | I::MessagesReceivedFromAgents(_)
+                        | I::EventsFromAgents(_)
+                        | I::PassiveSuggestionResult(_)
+                        | I::OrchestrationConfigUpdate(_)
+                        | I::ConversationHandoff(_),
+                    )
+                    | None => {}
                 }
             }
         }
@@ -281,6 +689,102 @@ fn push_input_result(
     if answers_a_call {
         new_tool_results.push(tr.clone());
     }
+}
+
+/// The result for the subtask's latest call, if it has none, from the block a
+/// resume attached: a hand-over the user gave back while the command runs, or
+/// a hand-over, read or write whose command exited while the user had it.
+fn resumed_result(
+    task: &api::Task,
+    block: &api::ExecutedShellCommand,
+) -> Option<api::request::input::ToolCallResult> {
+    use api::message::Message as M;
+    use api::message::tool_call::Tool;
+    use api::request::input::tool_call_result::Result as R;
+    let call = task
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match &message.message {
+            Some(M::ToolCall(call)) => Some(call),
+            _ => None,
+        })?;
+    let answered = task.messages.iter().any(|message| {
+        matches!(&message.message, Some(M::ToolCallResult(result))
+            if result.tool_call_id == call.tool_call_id)
+    });
+    if answered {
+        return None;
+    }
+    // A read or write of another command isn't this block's to answer.
+    let follows_block = followed_command_id(call) == Some(block.command_id.as_str());
+    let result = match (&call.tool, finished(block)) {
+        (Some(Tool::TransferShellCommandControlToUser(_)), finished) => {
+            use api::transfer_shell_command_control_to_user_result::Result as T;
+            R::TransferShellCommandControlToUser(api::TransferShellCommandControlToUserResult {
+                result: Some(match finished {
+                    Some(finished) => T::CommandFinished(finished),
+                    None => T::LongRunningCommandSnapshot(api::LongRunningShellCommandSnapshot {
+                        command_id: block.command_id.clone(),
+                        ..Default::default()
+                    }),
+                }),
+            })
+        }
+        (Some(Tool::ReadShellCommandOutput(_)), Some(finished)) if follows_block => {
+            use api::read_shell_command_output_result::Result as S;
+            R::ReadShellCommandOutput(api::ReadShellCommandOutputResult {
+                command: block.command.clone(),
+                result: Some(S::CommandFinished(finished)),
+            })
+        }
+        (Some(Tool::WriteToLongRunningShellCommand(_)), Some(finished)) if follows_block => {
+            use api::write_to_long_running_shell_command_result::Result as S;
+            R::WriteToLongRunningShellCommand(api::WriteToLongRunningShellCommandResult {
+                result: Some(S::CommandFinished(finished)),
+            })
+        }
+        // Still running and not a hand-over (the call was cancelled when the
+        // user took over, and the model sees the command in the attached
+        // block), or a call that isn't about this command.
+        (Some(_) | None, _) => return None,
+    };
+    Some(api::request::input::ToolCallResult {
+        tool_call_id: call.tool_call_id.clone(),
+        result: Some(result),
+    })
+}
+
+/// How a block a resume attached ended, if it has.
+fn finished(block: &api::ExecutedShellCommand) -> Option<api::ShellCommandFinished> {
+    block
+        .finished_ts
+        .is_some()
+        .then(|| api::ShellCommandFinished {
+            output: block.output.clone(),
+            exit_code: block.exit_code,
+            command_id: block.command_id.clone(),
+            ..Default::default()
+        })
+}
+
+/// What a subagent ends with when its command exited while the user had it.
+fn ended_text(block: &api::ExecutedShellCommand, finished: api::ShellCommandFinished) -> String {
+    use api::read_shell_command_output_result::Result as S;
+    use api::request::input::tool_call_result::Result as R;
+    let read = api::request::input::ToolCallResult {
+        tool_call_id: String::new(),
+        result: Some(R::ReadShellCommandOutput(
+            api::ReadShellCommandOutputResult {
+                command: block.command.clone(),
+                result: Some(S::CommandFinished(finished)),
+            },
+        )),
+    };
+    format!(
+        "The command finished while the user had it.\n{}",
+        decode_input_result(&read).content
+    )
 }
 
 /// Push a user message unless it exactly duplicates the last user message

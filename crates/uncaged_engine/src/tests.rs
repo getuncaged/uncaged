@@ -2,6 +2,8 @@
 //! generated `uncaged_agent_api` types, so they validate both the protocol
 //! mapping and the conversation logic.
 
+use std::collections::HashMap;
+
 use serde_json::json;
 
 use crate::config::{ProviderConfig, UncagedConfig};
@@ -98,7 +100,7 @@ fn registry_exposes_supported_builtins_only() {
         }),
         ..Default::default()
     };
-    let registry = ToolRegistry::build(&request);
+    let registry = ToolRegistry::build(&request, false);
     let names: Vec<&str> = registry.specs.iter().map(|s| s.name.as_str()).collect();
     assert!(names.contains(&"run_shell_command"));
     assert!(
@@ -110,7 +112,7 @@ fn registry_exposes_supported_builtins_only() {
 #[test]
 fn encode_run_shell_command() {
     let request = api::Request::default();
-    let registry = ToolRegistry::build(&request);
+    let registry = ToolRegistry::build(&request, false);
     let tool = registry
         .encode("run_shell_command", &json!({ "command": "ls -la" }))
         .expect("should encode");
@@ -229,7 +231,7 @@ fn passive_suggestion_request_prompts_for_a_tool_call() {
     );
 
     // The tool must be offered, or the model has nothing to call.
-    let registry = ToolRegistry::build(&request);
+    let registry = ToolRegistry::build(&request, false);
     let names: Vec<&str> = registry.specs.iter().map(|s| s.name.as_str()).collect();
     assert!(
         names.contains(&"suggest_prompt"),
@@ -239,7 +241,7 @@ fn passive_suggestion_request_prompts_for_a_tool_call() {
 
 #[test]
 fn encode_apply_file_diffs() {
-    let registry = ToolRegistry::build(&api::Request::default());
+    let registry = ToolRegistry::build(&api::Request::default(), false);
     let tool = registry
         .encode(
             "apply_file_diffs",
@@ -262,7 +264,7 @@ fn encode_apply_file_diffs() {
 
 #[test]
 fn encode_unknown_tool_returns_none() {
-    let registry = ToolRegistry::build(&api::Request::default());
+    let registry = ToolRegistry::build(&api::Request::default(), false);
     assert!(
         registry
             .encode("definitely_not_a_tool", &json!({}))
@@ -687,10 +689,7 @@ fn tool_results_request(
 
 #[test]
 fn a_missing_result_gets_a_placeholder_and_stray_results_are_dropped() {
-    use crate::model::MISSING_TOOL_RESULT;
-    use crate::model::ToolResult;
-    use crate::model::ToolUse;
-    use crate::model::answer_tool_calls;
+    use crate::model::{MISSING_TOOL_RESULT, ToolResult, ToolUse, answer_tool_calls};
 
     let call = |id: &str| ToolUse {
         id: id.into(),
@@ -803,6 +802,19 @@ async fn run_fake_turn(
     request: &api::Request,
     reply: Vec<crate::providers::ProviderEvent>,
 ) -> (Vec<api::client_action::Action>, crate::model::Conversation) {
+    let (actions, conversation) = run_engine_turn(request, reply).await;
+    (actions, conversation.expect("the provider was called"))
+}
+
+/// Runs one turn of the engine with a fake provider that replies `reply`:
+/// the client actions, and what the provider was sent, if it was called.
+async fn run_engine_turn(
+    request: &api::Request,
+    reply: Vec<crate::providers::ProviderEvent>,
+) -> (
+    Vec<api::client_action::Action>,
+    Option<crate::model::Conversation>,
+) {
     use futures::StreamExt as _;
     let sent = std::sync::Arc::new(std::sync::Mutex::new(None));
     let provider = FakeProvider {
@@ -821,11 +833,7 @@ async fn run_fake_turn(
         .flatten()
         .filter_map(|action| action.action)
         .collect();
-    let conversation = sent
-        .lock()
-        .unwrap()
-        .take()
-        .expect("the provider was called");
+    let conversation = sent.lock().unwrap().take();
     (actions, conversation)
 }
 
@@ -1078,10 +1086,11 @@ fn read_shell_command_output_waits_for_completion_unless_told_otherwise() {
     use api::message::tool_call::Tool;
     use api::message::tool_call::read_shell_command_output::Delay;
 
-    let registry = ToolRegistry::build(&api::Request::default());
+    let registry = ToolRegistry::build(&api::Request::default(), false);
     let names: Vec<_> = registry.specs.iter().map(|s| s.name.as_str()).collect();
     assert!(names.contains(&"read_shell_command_output"));
-    // Not offered until writes run in a CLI subagent (#66).
+    // Offered only to a CLI subagent, whose view can ask the user to allow
+    // the write (#66).
     assert!(!names.contains(&"write_to_long_running_shell_command"));
     assert!(
         registry
@@ -1149,8 +1158,7 @@ fn write_to_long_running_shell_command_sends_keys() {
     use api::message::tool_call::Tool;
     use api::message::tool_call::write_to_long_running_shell_command::mode::Mode as M;
 
-    let mut registry = ToolRegistry::build(&api::Request::default());
-    registry.pty_writes = true;
+    let registry = ToolRegistry::build(&api::Request::default(), true);
     let encode = |input| match registry.encode("write_to_long_running_shell_command", &input) {
         Some(Tool::WriteToLongRunningShellCommand(write)) => write,
         other => panic!("wrong tool: {other:?}"),
@@ -1164,6 +1172,17 @@ fn write_to_long_running_shell_command_sends_keys() {
     let interrupt = encode(json!({ "command_id": "block-7", "input": "\u{3}", "mode": "raw" }));
     assert_eq!(interrupt.input, [3]);
     assert_eq!(interrupt.mode.and_then(|m| m.mode), Some(M::Raw(())));
+    // Models often spell the key out as an escape, as text.
+    for spelled in [r"\u0003", r"\x03"] {
+        let interrupt = encode(json!({ "command_id": "block-7", "input": spelled, "mode": "raw" }));
+        assert_eq!(interrupt.input, [3], "{spelled}");
+    }
+    // Anything else after a backslash is sent as it is.
+    let text = encode(json!({ "command_id": "block-7", "input": r"a\b\x0\u12", "mode": "raw" }));
+    assert_eq!(text.input, br"a\b\x0\u12");
+    // Including an escape for a key that isn't a control key.
+    let text = encode(json!({ "command_id": "block-7", "input": r"C:\x41\u00e9", "mode": "raw" }));
+    assert_eq!(text.input, br"C:\x41\u00e9");
 
     // A malformed call writes nothing.
     for input in [
@@ -1239,39 +1258,215 @@ fn following_up_on_a_command_reads_back_as_text() {
     assert!(gone.content.contains("command_id"), "{}", gone.content);
 }
 
-#[tokio::test]
-async fn the_agent_can_wait_for_a_slow_command_to_finish() {
-    use crate::providers::ProviderEvent;
+// ---- CLI subagents (#50) ----
 
-    // `du` is still running when the client stops waiting; the model waits for it.
-    let mut history = vec![user_query("disk usage?"), shell_call("tc-1", "du -sh .")];
-    let request = tool_results_request(history.clone(), vec![still_running("tc-1")]);
-    let reply = vec![
-        ProviderEvent::ToolCall {
-            id: "tc-2".into(),
-            name: "read_shell_command_output".into(),
-            input: json!({ "command_id": "block-7" }),
-        },
-        ProviderEvent::Done,
-    ];
-    let (actions, conversation) = run_fake_turn(&request, reply).await;
-    assert!(
-        result_contents(&conversation)[0].contains("block-7"),
-        "{conversation:#?}"
-    );
-    history.extend(
-        actions
-            .into_iter()
+/// Applies the engine's client actions to its tasks the way Warp's client
+/// does, and sends what the client would with the next request: the root task
+/// plus each subtask whose subagent call has no result yet.
+struct FakeClient {
+    tasks: Vec<api::Task>,
+    /// The ids the engine sent the model's tool calls under, by the model's
+    /// id (it gives a subagent's calls fresh ones). Tests use the model's.
+    ids: HashMap<String, String>,
+}
+
+impl FakeClient {
+    fn new(history: Vec<api::Message>) -> Self {
+        Self {
+            tasks: vec![api::Task {
+                id: "task-1".into(),
+                messages: history,
+                ..Default::default()
+            }],
+            ids: HashMap::new(),
+        }
+    }
+
+    /// The id the engine sent the model's call `id` under.
+    fn id(&self, id: &str) -> String {
+        self.ids.get(id).cloned().unwrap_or_else(|| id.to_string())
+    }
+
+    /// Note which ids the engine gave the model's calls in `reply`: the sent
+    /// calls of the same tool, in order.
+    fn note_ids(
+        &mut self,
+        reply: &[crate::providers::ProviderEvent],
+        actions: &[api::client_action::Action],
+    ) {
+        let mut sent: Vec<(String, String)> = actions
+            .iter()
             .filter_map(|action| match action {
-                api::client_action::Action::AddMessagesToTask(add) => Some(add.messages),
+                api::client_action::Action::AddMessagesToTask(add) => Some(&add.messages),
                 _ => None,
             })
-            .flatten(),
-    );
+            .flatten()
+            .filter_map(|m| match &m.message {
+                Some(api::message::Message::ToolCall(call)) => {
+                    let name = crate::tools::decode_tool_call(call).name;
+                    Some((name, call.tool_call_id.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for event in reply {
+            if let crate::providers::ProviderEvent::ToolCall { id, name, .. } = event
+                && let Some(at) = sent.iter().position(|(sent_name, _)| sent_name == name)
+            {
+                let (_, sent_id) = sent.remove(at);
+                self.ids.insert(id.clone(), sent_id);
+            }
+        }
+    }
 
-    // It finishes; the client sends the result of the wait.
-    let finished = api::request::input::ToolCallResult {
-        tool_call_id: "tc-2".into(),
+    fn apply(&mut self, actions: Vec<api::client_action::Action>) {
+        use api::client_action::Action;
+        for action in actions {
+            match action {
+                Action::CreateTask(create) => self.tasks.push(create.task.unwrap()),
+                Action::AddMessagesToTask(add) => {
+                    self.task_mut(&add.task_id).messages.extend(add.messages)
+                }
+                Action::AppendToMessageContent(append) => {
+                    let delta = append.message.unwrap();
+                    let task = self.task_mut(&append.task_id);
+                    let message = task.messages.iter_mut().find(|m| m.id == delta.id).unwrap();
+                    if let (
+                        Some(api::message::Message::AgentOutput(text)),
+                        Some(api::message::Message::AgentOutput(more)),
+                    ) = (&mut message.message, delta.message)
+                    {
+                        text.text.push_str(&more.text);
+                    }
+                }
+                other => panic!("unexpected client action: {other:#?}"),
+            }
+        }
+    }
+
+    fn task_mut(&mut self, id: &str) -> &mut api::Task {
+        self.tasks
+            .iter_mut()
+            .find(|task| task.id == id)
+            .unwrap_or_else(|| panic!("no task {id}"))
+    }
+
+    fn task(&self, id: &str) -> &api::Task {
+        self.tasks.iter().find(|task| task.id == id).unwrap()
+    }
+
+    /// The subagent calls in the root task, with whether each has a result.
+    fn subagent_calls(&self) -> Vec<(&api::message::tool_call::Subagent, bool)> {
+        let root = &self.tasks[0];
+        root.messages
+            .iter()
+            .filter_map(|message| match &message.message {
+                Some(api::message::Message::ToolCall(api::message::ToolCall {
+                    tool_call_id,
+                    tool: Some(api::message::tool_call::Tool::Subagent(subagent)),
+                })) => {
+                    let answered = root.messages.iter().any(|m| {
+                        matches!(&m.message, Some(api::message::Message::ToolCallResult(r))
+                            if r.tool_call_id == *tool_call_id)
+                    });
+                    Some((subagent, answered))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `request` as the client would send it, with the tasks in progress and
+    /// its results under the ids the engine sent the calls with.
+    fn send(&self, mut request: api::Request) -> api::Request {
+        if let Some(api::request::input::Type::UserInputs(inputs)) = request
+            .input
+            .as_mut()
+            .and_then(|input| input.r#type.as_mut())
+        {
+            for item in &mut inputs.inputs {
+                if let Some(api::request::input::user_inputs::user_input::Input::ToolCallResult(
+                    result,
+                )) = &mut item.input
+                {
+                    result.tool_call_id = self.id(&result.tool_call_id);
+                }
+            }
+        }
+        let mut tasks = vec![self.tasks[0].clone()];
+        for (subagent, answered) in self.subagent_calls() {
+            if !answered {
+                tasks.push(self.task(&subagent.task_id).clone());
+            }
+        }
+        // The client sends them in no particular order.
+        tasks.reverse();
+        request.task_context = Some(api::request::TaskContext { tasks });
+        request
+    }
+
+    /// Run one turn: send `request`, apply what comes back.
+    async fn turn(
+        &mut self,
+        request: api::Request,
+        reply: Vec<crate::providers::ProviderEvent>,
+    ) -> crate::model::Conversation {
+        let (actions, conversation) = run_fake_turn(&self.send(request), reply.clone()).await;
+        assert_tool_calls_answered(&conversation.messages);
+        self.note_ids(&reply, &actions);
+        self.apply(actions);
+        conversation
+    }
+
+    /// Sends `request` for a turn the engine handles without the model.
+    async fn turn_without_model(&mut self, request: api::Request) {
+        let (actions, conversation) = run_engine_turn(&self.send(request), vec![]).await;
+        assert!(conversation.is_none(), "the model was run");
+        self.apply(actions);
+    }
+
+    /// The task a tool call is in.
+    fn task_of_call(&self, tool_call_id: &str) -> &str {
+        let tool_call_id = self.id(tool_call_id);
+        self.tasks
+            .iter()
+            .find(|task| {
+                task.messages.iter().any(|m| {
+                    matches!(&m.message, Some(api::message::Message::ToolCall(c))
+                        if c.tool_call_id == tool_call_id)
+                })
+            })
+            .map(|task| task.id.as_str())
+            .unwrap_or_else(|| panic!("no call {tool_call_id}"))
+    }
+
+    /// Whether the root task ends with the agent's reply.
+    fn reply_is_in_root(&self) -> bool {
+        matches!(
+            self.tasks[0]
+                .messages
+                .last()
+                .and_then(|m| m.message.as_ref()),
+            Some(api::message::Message::AgentOutput(_))
+        )
+    }
+}
+
+fn tool_call(id: &str, name: &str, input: serde_json::Value) -> crate::providers::ProviderEvent {
+    crate::providers::ProviderEvent::ToolCall {
+        id: id.into(),
+        name: name.into(),
+        input,
+    }
+}
+
+fn then_done(event: crate::providers::ProviderEvent) -> Vec<crate::providers::ProviderEvent> {
+    vec![event, crate::providers::ProviderEvent::Done]
+}
+
+fn read_finished(id: &str, output: &str) -> api::request::input::ToolCallResult {
+    api::request::input::ToolCallResult {
+        tool_call_id: id.into(),
         result: Some(
             api::request::input::tool_call_result::Result::ReadShellCommandOutput(
                 api::ReadShellCommandOutputResult {
@@ -1279,8 +1474,310 @@ async fn the_agent_can_wait_for_a_slow_command_to_finish() {
                     result: Some(
                         api::read_shell_command_output_result::Result::CommandFinished(
                             api::ShellCommandFinished {
-                                output: "45G\t.".into(),
+                                output: output.into(),
                                 exit_code: 0,
+                                command_id: "block-7".into(),
+                                ..Default::default()
+                            },
+                        ),
+                    ),
+                },
+            ),
+        ),
+    }
+}
+
+fn write_still_running(id: &str, output: &str) -> api::request::input::ToolCallResult {
+    api::request::input::ToolCallResult {
+        tool_call_id: id.into(),
+        result: Some(
+            api::request::input::tool_call_result::Result::WriteToLongRunningShellCommand(
+                api::WriteToLongRunningShellCommandResult {
+                    result: Some(
+                        api::write_to_long_running_shell_command_result::Result::LongRunningCommandSnapshot(
+                            api::LongRunningShellCommandSnapshot {
+                                output: output.into(),
+                                command_id: "block-7".into(),
+                                ..Default::default()
+                            },
+                        ),
+                    ),
+                },
+            ),
+        ),
+    }
+}
+
+#[tokio::test]
+async fn the_agent_can_wait_for_a_slow_command_to_finish() {
+    // `du` is still running when the client stops waiting.
+    let history = vec![user_query("disk usage?"), shell_call("tc-1", "du -sh .")];
+    let mut client = FakeClient::new(history.clone());
+    let conversation = client
+        .turn(
+            tool_results_request(history.clone(), vec![still_running("tc-1")]),
+            then_done(tool_call(
+                "tc-2",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+    assert!(result_contents(&conversation)[0].contains("block-7"));
+
+    // The command goes to a CLI subagent, and the wait goes in its subtask.
+    let subagents = client.subagent_calls();
+    assert_eq!(subagents.len(), 1, "{:#?}", client.tasks);
+    let (subagent, answered) = subagents[0];
+    assert!(!answered);
+    assert!(matches!(
+        &subagent.metadata,
+        Some(api::message::tool_call::subagent::Metadata::Cli(cli)) if cli.command_id == "block-7"
+    ));
+    let subtask_id = subagent.task_id.clone();
+    let subtask = client.task(&subtask_id);
+    assert_eq!(
+        subtask.dependencies.as_ref().unwrap().parent_task_id,
+        "task-1"
+    );
+    assert_eq!(client.task_of_call("tc-2"), subtask_id);
+    // Under a fresh id: it leaves the history when the subagent ends.
+    assert_ne!(client.id("tc-2"), "tc-2");
+
+    // It finishes; the subagent ends with how it ended, and the reply goes to
+    // the conversation.
+    let conversation = client
+        .turn(
+            tool_results_request(vec![], vec![read_finished("tc-2", "45G\t.")]),
+            says_done(),
+        )
+        .await;
+    let contents = result_contents(&conversation);
+    assert_eq!(contents.len(), 2, "{contents:#?}");
+    assert!(contents[0].contains("still running"), "{contents:#?}");
+    assert!(contents[1].contains("45G"), "{contents:#?}");
+    assert!(
+        client.subagent_calls()[0].1,
+        "the subagent should have ended"
+    );
+    assert!(client.reply_is_in_root(), "{:#?}", client.tasks);
+
+    // Later turns no longer get the subtask, but still see how the command ended.
+    let conversation = client
+        .turn(follow_up_request(vec![], "thanks"), says_done())
+        .await;
+    let contents = result_contents(&conversation);
+    assert_eq!(contents.len(), 2, "{contents:#?}");
+    assert!(contents[1].contains("45G"), "{contents:#?}");
+}
+
+#[tokio::test]
+async fn the_agent_answers_a_prompt_through_a_cli_subagent() {
+    let history = vec![
+        user_query("reset the config"),
+        shell_call("tc-1", "./setup.sh"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+
+    // The script waits at its prompt; the agent answers it.
+    client
+        .turn(
+            tool_results_request(history, vec![still_running("tc-1")]),
+            then_done(tool_call(
+                "tc-2",
+                "write_to_long_running_shell_command",
+                json!({ "command_id": "block-7", "input": "y" }),
+            )),
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+    assert_eq!(client.task_of_call("tc-2"), subtask_id);
+
+    // Still running after the answer: the agent keeps following it in the
+    // same subagent, and its result is recorded there.
+    let conversation = client
+        .turn(
+            tool_results_request(vec![], vec![write_still_running("tc-2", "Resetting...")]),
+            then_done(tool_call(
+                "tc-3",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+    assert!(
+        result_contents(&conversation)
+            .last()
+            .unwrap()
+            .contains("Resetting...")
+    );
+    assert_eq!(client.subagent_calls().len(), 1, "{:#?}", client.tasks);
+    assert_eq!(client.task_of_call("tc-3"), subtask_id);
+    assert!(client.task(&subtask_id).messages.iter().any(|m| matches!(
+        &m.message,
+        Some(api::message::Message::ToolCallResult(r)) if r.tool_call_id == client.id("tc-2")
+    )));
+
+    // On the next step, that snapshot replays from the subtask as a short
+    // record, without the hint.
+    let conversation = client
+        .turn(
+            tool_results_request(vec![], vec![read_finished("tc-3", "Config reset.")]),
+            says_done(),
+        )
+        .await;
+    let contents = result_contents(&conversation);
+    let replayed = contents
+        .iter()
+        .find(|c| c.contains("Resetting..."))
+        .unwrap();
+    assert!(
+        replayed.contains("was still running at this point"),
+        "{contents:#?}"
+    );
+    assert!(
+        !replayed.contains("The terminal can't run another command"),
+        "{contents:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_new_message_from_the_user_ends_the_subagent() {
+    let history = vec![user_query("disk usage?"), shell_call("tc-1", "du -sh .")];
+    let mut client = FakeClient::new(history.clone());
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            says_done(),
+        )
+        .await;
+    assert!(!client.subagent_calls()[0].1);
+
+    client
+        .turn(follow_up_request(vec![], "never mind"), says_done())
+        .await;
+    assert!(
+        client.subagent_calls()[0].1,
+        "the subagent should have ended"
+    );
+    assert!(client.reply_is_in_root(), "{:#?}", client.tasks);
+
+    // From then on, the model sees it stopped following the command, as a
+    // short record: the command_id, no hint repeated on every request.
+    let conversation = client
+        .turn(follow_up_request(vec![], "what next?"), says_done())
+        .await;
+    let contents = result_contents(&conversation);
+    let ended = contents.last().unwrap();
+    assert!(
+        ended.contains("Stopped following command block-7"),
+        "{contents:#?}"
+    );
+    assert!(
+        !ended.contains("read_shell_command_output"),
+        "{contents:#?}"
+    );
+}
+
+/// The user's turns in the conversation the provider got.
+fn user_turns(conversation: &crate::model::Conversation) -> Vec<&str> {
+    conversation
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            NeutralMsg::User(text) => Some(text.as_str()),
+            NeutralMsg::Assistant { .. } | NeutralMsg::ToolResults(_) => None,
+        })
+        .collect()
+}
+
+/// `request` from a client that lists the tools for CLI subagents as Warp's
+/// does (`get_supported_cli_agent_tools`), hand-back included.
+fn offering_transfer(mut request: api::Request) -> api::Request {
+    use api::ToolType as T;
+    request.settings = Some(api::request::Settings {
+        supported_cli_agent_tools: [
+            T::WriteToLongRunningShellCommand,
+            T::ReadShellCommandOutput,
+            T::Grep,
+            T::FileGlob,
+            T::FileGlobV2,
+            T::TransferShellCommandControlToUser,
+            T::ReadFiles,
+            T::SearchCodebase,
+        ]
+        .into_iter()
+        .map(|t| t as i32)
+        .collect(),
+        ..Default::default()
+    });
+    request
+}
+
+/// The `transfer_shell_command_control_to_user` calls in `task`.
+fn transfers(task: &api::Task) -> Vec<&str> {
+    task.messages
+        .iter()
+        .filter_map(|m| match &m.message {
+            Some(api::message::Message::ToolCall(api::message::ToolCall {
+                tool: Some(api::message::tool_call::Tool::TransferShellCommandControlToUser(t)),
+                ..
+            })) => Some(t.reason.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_subagent_that_stops_hands_the_command_to_the_user() {
+    let history = vec![
+        user_query("start the server"),
+        shell_call("tc-1", "npm start"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+
+    // The model says it's done but the command keeps running.
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            vec![
+                crate::providers::ProviderEvent::TextDelta("The server is up.".into()),
+                crate::providers::ProviderEvent::Done,
+            ],
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+    // The card sits under the model's reply, so it doesn't repeat it.
+    assert_eq!(
+        transfers(client.task(&subtask_id)),
+        vec!["It's still running, and the agent is done with it."]
+    );
+    assert!(
+        !client.subagent_calls()[0].1,
+        "the subagent waits for the user"
+    );
+
+    // The command finishes while the user has it; the subagent ends with that.
+    let transfer_id = client
+        .task(&subtask_id)
+        .messages
+        .iter()
+        .find_map(|m| match &m.message {
+            Some(api::message::Message::ToolCall(call)) => Some(call.tool_call_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let finished = api::request::input::ToolCallResult {
+        tool_call_id: transfer_id,
+        result: Some(
+            api::request::input::tool_call_result::Result::TransferShellCommandControlToUser(
+                api::TransferShellCommandControlToUserResult {
+                    result: Some(
+                        api::transfer_shell_command_control_to_user_result::Result::CommandFinished(
+                            api::ShellCommandFinished {
+                                output: "stopped".into(),
+                                exit_code: 130,
+                                command_id: "block-7".into(),
                                 ..Default::default()
                             },
                         ),
@@ -1289,13 +1786,1541 @@ async fn the_agent_can_wait_for_a_slow_command_to_finish() {
             ),
         ),
     };
-    let (_, conversation) =
-        run_fake_turn(&tool_results_request(history, vec![finished]), says_done()).await;
-    assert_tool_calls_answered(&conversation.messages);
+    let conversation = client
+        .turn(
+            offering_transfer(tool_results_request(vec![], vec![finished])),
+            says_done(),
+        )
+        .await;
+    assert!(
+        result_contents(&conversation)
+            .last()
+            .unwrap()
+            .contains("finished while the user had it"),
+        "{conversation:#?}"
+    );
+    assert!(
+        client.subagent_calls()[0].1,
+        "the subagent should have ended"
+    );
+    assert!(client.reply_is_in_root(), "{:#?}", client.tasks);
+}
+
+#[tokio::test]
+async fn without_the_hand_back_tool_a_stopping_subagent_just_ends() {
+    let history = vec![
+        user_query("start the server"),
+        shell_call("tc-1", "npm start"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    client
+        .turn(
+            tool_results_request(history, vec![still_running("tc-1")]),
+            says_done(),
+        )
+        .await;
+    assert!(
+        client.subagent_calls()[0].1,
+        "the subagent should have ended"
+    );
+    assert!(transfers(&client.tasks[1]).is_empty());
+}
+
+/// The tools the provider was offered.
+fn tool_names(conversation: &crate::model::Conversation) -> Vec<&str> {
+    conversation
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect()
+}
+
+/// Whether `task` has the user's message `text`.
+fn has_user_query(task: &api::Task, text: &str) -> bool {
+    task.messages
+        .iter()
+        .any(|m| matches!(&m.message, Some(api::message::Message::UserQuery(q)) if q.query == text))
+}
+
+/// A message typed while the agent follows a command: the client sends it to
+/// that command's subagent.
+fn message_to_subagent(text: &str) -> api::Request {
+    let mut request = offering_transfer(follow_up_request(vec![], text));
+    if let Some(api::request::input::Type::UserInputs(inputs)) =
+        &mut request.input.as_mut().unwrap().r#type
+        && let Some(api::request::input::user_inputs::user_input::Input::UserQuery(query)) =
+            &mut inputs.inputs[0].input
+    {
+        query.intended_agent = api::AgentType::Cli as i32;
+    }
+    request
+}
+
+#[tokio::test]
+async fn a_message_to_the_subagent_stays_with_it() {
+    let history = vec![
+        user_query("reset the config"),
+        shell_call("tc-1", "./setup.sh"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            then_done(tool_call(
+                "tc-2",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+
+    // The user changes their mind while the agent follows the command. The
+    // answer goes in the subagent, where the client can ask to approve it.
+    let conversation = client
+        .turn(
+            message_to_subagent("answer n instead"),
+            then_done(tool_call(
+                "tc-3",
+                "write_to_long_running_shell_command",
+                json!({ "command_id": "block-7", "input": "n" }),
+            )),
+        )
+        .await;
+    assert!(
+        user_turns(&conversation)
+            .last()
+            .unwrap()
+            .contains("answer n instead")
+    );
+    assert!(
+        !client.subagent_calls()[0].1,
+        "the subagent should keep going"
+    );
+    assert_eq!(client.task_of_call("tc-3"), subtask_id);
+    assert!(has_user_query(client.task(&subtask_id), "answer n instead"));
+    // It gets the tools a subagent can use.
+    let tools = tool_names(&conversation);
+    assert!(
+        tools.contains(&"transfer_shell_command_control_to_user"),
+        "{tools:?}"
+    );
+    assert!(
+        tools.contains(&"write_to_long_running_shell_command"),
+        "{tools:?}"
+    );
+    assert!(!tools.contains(&"run_shell_command"), "{tools:?}");
+
+    // The script ends; the agent gets its tools back, and what the user said
+    // in the subagent stays in the conversation.
+    let conversation = client
+        .turn(
+            offering_transfer(tool_results_request(
+                vec![],
+                vec![read_finished("tc-3", "Cancelled.")],
+            )),
+            says_done(),
+        )
+        .await;
+    assert!(
+        client.subagent_calls()[0].1,
+        "the subagent should have ended"
+    );
+    assert!(client.reply_is_in_root(), "{:#?}", client.tasks);
+    let tools = tool_names(&conversation);
+    assert!(tools.contains(&"run_shell_command"), "{tools:?}");
+    assert!(
+        !tools.contains(&"transfer_shell_command_control_to_user"),
+        "{tools:?}"
+    );
+    // A write from the main conversation would wait for an approval nobody
+    // can give (#66).
+    assert!(
+        !tools.contains(&"write_to_long_running_shell_command"),
+        "{tools:?}"
+    );
+    let conversation = client
+        .turn(follow_up_request(vec![], "thanks"), says_done())
+        .await;
     let contents = result_contents(&conversation);
-    assert_eq!(contents.len(), 2, "{contents:#?}");
-    assert!(contents[0].contains("still running"), "{contents:#?}");
-    assert!(contents[1].contains("45G"), "{contents:#?}");
+    assert!(
+        contents.last().unwrap().contains("User: answer n instead"),
+        "{contents:#?}"
+    );
+}
+
+#[tokio::test]
+async fn asking_about_a_running_command_starts_a_subagent_for_it() {
+    use api::request::input::user_inputs::user_input::Input;
+    let mut client = FakeClient::new(vec![user_query("hi"), agent_text("Hello.")]);
+
+    // The user started a build themselves and asks about it while it runs.
+    // The client sends the command with the message, and waits for the
+    // server's subtask to replace the one it started.
+    let mut request = offering_transfer(follow_up_request(vec![], ""));
+    request.input.as_mut().unwrap().r#type = Some(api::request::input::Type::UserInputs(
+        api::request::input::UserInputs {
+            inputs: vec![api::request::input::user_inputs::UserInput {
+                input: Some(Input::CliAgentUserQuery(
+                    api::request::input::CliAgentUserQuery {
+                        user_query: Some(api::request::input::UserQuery {
+                            query: "is it done yet?".into(),
+                            intended_agent: api::AgentType::Cli as i32,
+                            ..Default::default()
+                        }),
+                        running_command: Some(api::RunningShellCommand {
+                            command: "npm run build".into(),
+                            snapshot: Some(api::LongRunningShellCommandSnapshot {
+                                output: "Building...".into(),
+                                command_id: "block-7".into(),
+                                ..Default::default()
+                            }),
+                        }),
+                        run_shell_command_tool_call_id: String::new(),
+                    },
+                )),
+            }],
+        },
+    ));
+    let conversation = client
+        .turn(
+            request,
+            then_done(tool_call(
+                "tc-1",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+    let users = user_turns(&conversation);
+    let asked = users.last().unwrap();
+    assert!(
+        asked.contains("The terminal can't run another command"),
+        "{users:#?}"
+    );
+    assert!(asked.contains("npm run build"), "{users:#?}");
+    assert!(asked.contains("Building..."), "{users:#?}");
+    assert!(asked.contains("block-7"), "{users:#?}");
+    assert!(asked.contains("is it done yet?"), "{users:#?}");
+
+    // A subagent follows the command, with the message and the wait in it.
+    let subagents = client.subagent_calls();
+    assert_eq!(subagents.len(), 1, "{:#?}", client.tasks);
+    assert!(matches!(
+        &subagents[0].0.metadata,
+        Some(api::message::tool_call::subagent::Metadata::Cli(cli)) if cli.command_id == "block-7"
+    ));
+    let subtask_id = subagents[0].0.task_id.clone();
+    assert_eq!(
+        client
+            .task(&subtask_id)
+            .dependencies
+            .as_ref()
+            .unwrap()
+            .parent_task_id,
+        "task-1"
+    );
+    assert!(has_user_query(client.task(&subtask_id), "is it done yet?"));
+    assert_eq!(client.task_of_call("tc-1"), subtask_id);
+
+    // The next step still has the question and the command.
+    let conversation = client
+        .turn(
+            offering_transfer(tool_results_request(
+                vec![],
+                vec![read_finished("tc-1", "Built.")],
+            )),
+            says_done(),
+        )
+        .await;
+    let users = user_turns(&conversation);
+    let asked = users.last().unwrap();
+    assert!(asked.contains("Building..."), "{users:#?}");
+    assert!(asked.contains("is it done yet?"), "{users:#?}");
+    // Kept in the subagent call as a short record.
+    assert!(
+        !asked.contains("The terminal can't run another command"),
+        "{users:#?}"
+    );
+    assert!(
+        client.subagent_calls()[0].1,
+        "the subagent should have ended"
+    );
+
+    // And after the subagent ends, the question is still in the conversation.
+    let conversation = client
+        .turn(follow_up_request(vec![], "thanks"), says_done())
+        .await;
+    let contents = result_contents(&conversation);
+    assert!(
+        contents.last().unwrap().contains("User: is it done yet?"),
+        "{contents:#?}"
+    );
+}
+
+/// ⌘I on a command the user started: `query` about `command`, which has
+/// printed `output` so far.
+fn ask_about_running_command(query: &str, command: &str, output: &str) -> api::Request {
+    use api::request::input::user_inputs::user_input::Input;
+    let mut request = offering_transfer(follow_up_request(vec![], ""));
+    request.input.as_mut().unwrap().r#type = Some(api::request::input::Type::UserInputs(
+        api::request::input::UserInputs {
+            inputs: vec![api::request::input::user_inputs::UserInput {
+                input: Some(Input::CliAgentUserQuery(
+                    api::request::input::CliAgentUserQuery {
+                        user_query: Some(api::request::input::UserQuery {
+                            query: query.into(),
+                            intended_agent: api::AgentType::Cli as i32,
+                            ..Default::default()
+                        }),
+                        running_command: Some(api::RunningShellCommand {
+                            command: command.into(),
+                            snapshot: Some(api::LongRunningShellCommandSnapshot {
+                                output: output.into(),
+                                command_id: "block-7".into(),
+                                ..Default::default()
+                            }),
+                        }),
+                        run_shell_command_tool_call_id: String::new(),
+                    },
+                )),
+            }],
+        },
+    ));
+    request
+}
+
+#[tokio::test]
+async fn a_conversation_that_starts_with_a_running_command_keeps_it() {
+    // The first thing in the conversation is a question about a command the
+    // user started.
+    let mut client = FakeClient::new(vec![]);
+    client
+        .turn(
+            ask_about_running_command("is it done yet?", "npm run build", "Building..."),
+            then_done(tool_call(
+                "tc-1",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+    client
+        .turn(
+            offering_transfer(tool_results_request(
+                vec![],
+                vec![read_finished("tc-1", "Built.")],
+            )),
+            says_done(),
+        )
+        .await;
+    assert!(
+        client.subagent_calls()[0].1,
+        "the subagent should have ended"
+    );
+
+    // Once the subagent has ended, the conversation still starts with the
+    // user's command, and the question is still in it.
+    let conversation = client
+        .turn(follow_up_request(vec![], "thanks"), says_done())
+        .await;
+    let Some(NeutralMsg::User(first)) = conversation.messages.first() else {
+        panic!("expected the user first: {:#?}", conversation.messages);
+    };
+    assert!(first.contains("npm run build"), "{first}");
+    assert!(first.contains("Building..."), "{first}");
+    let contents = result_contents(&conversation);
+    assert!(
+        contents.last().unwrap().contains("User: is it done yet?"),
+        "{contents:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_command_that_ends_closes_its_subagent_with_the_result() {
+    let history = vec![
+        user_query("run the build"),
+        shell_call("tc-1", "./build.sh"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    client
+        .turn(
+            tool_results_request(history, vec![still_running("tc-1")]),
+            then_done(tool_call(
+                "tc-2",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+
+    // The command's result and the subagent's end go to the client together,
+    // so a stream cut off after the result can't leave the subagent open.
+    use futures::StreamExt as _;
+    let request = client.send(tool_results_request(
+        vec![],
+        vec![read_finished("tc-2", "Built.")],
+    ));
+    let provider = FakeProvider {
+        sent: Default::default(),
+        reply: says_done(),
+    };
+    let events: Vec<_> = crate::engine::run_turn_with(&request, |_, _| Box::new(provider))
+        .collect()
+        .await;
+    let batches: Vec<Vec<api::Message>> = events
+        .into_iter()
+        .filter_map(|event| match event.unwrap().r#type {
+            Some(api::response_event::Type::ClientActions(actions)) => Some(
+                actions
+                    .actions
+                    .into_iter()
+                    .filter_map(|action| match action.action {
+                        Some(api::client_action::Action::AddMessagesToTask(add)) => {
+                            Some(add.messages)
+                        }
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect();
+    let is_result = |m: &api::Message, subagent: bool| {
+        matches!(&m.message, Some(api::message::Message::ToolCallResult(r))
+            if matches!(r.result, Some(api::message::tool_call_result::Result::Subagent(_))) == subagent)
+    };
+    let batch = batches
+        .iter()
+        .find(|batch| batch.iter().any(|m| is_result(m, false)))
+        .expect("the command's result");
+    let recorded = batch.iter().position(|m| is_result(m, false)).unwrap();
+    let ended = batch
+        .iter()
+        .position(|m| is_result(m, true))
+        .expect("the subagent's end in the same batch");
+    assert!(recorded < ended);
+}
+
+#[tokio::test]
+async fn a_subagent_that_answers_after_its_tool_call_keeps_waiting_once() {
+    let history = vec![
+        user_query("run the build"),
+        shell_call("tc-1", "./build.sh"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            then_done(tool_call(
+                "tc-2",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+
+    // The user asks; the model reads first and writes after its call, in the
+    // same step. That text goes with the call, so it isn't the answer yet.
+    client
+        .turn(
+            message_to_subagent("how far along is it?"),
+            vec![
+                tool_call(
+                    "tc-3",
+                    "read_shell_command_output",
+                    json!({ "command_id": "block-7", "wait_seconds": 0 }),
+                ),
+                crate::providers::ProviderEvent::TextDelta("Checking now.".into()),
+                crate::providers::ProviderEvent::Done,
+            ],
+        )
+        .await;
+    let says = |text: &str| {
+        vec![
+            crate::providers::ProviderEvent::TextDelta(text.into()),
+            crate::providers::ProviderEvent::Done,
+        ]
+    };
+    let last_call = |client: &FakeClient| match client
+        .task(&subtask_id)
+        .messages
+        .last()
+        .and_then(|m| m.message.as_ref())
+    {
+        Some(api::message::Message::ToolCall(call)) => call.tool_call_id.clone(),
+        other => panic!("expected a wait on the command, got {other:#?}"),
+    };
+
+    // The answer comes on the next step: the subagent keeps waiting.
+    client
+        .turn(
+            offering_transfer(tool_results_request(vec![], vec![still_running("tc-3")])),
+            says("Still compiling."),
+        )
+        .await;
+    assert!(transfers(client.task(&subtask_id)).is_empty());
+    let wait_id = last_call(&client);
+
+    // Answered once: when that wait comes back, the command is handed over.
+    client
+        .turn_without_model(offering_transfer(tool_results_request(
+            vec![],
+            vec![still_running(&wait_id)],
+        )))
+        .await;
+    assert_eq!(transfers(client.task(&subtask_id)).len(), 1);
+}
+
+#[tokio::test]
+async fn an_answer_cut_off_by_an_error_still_waits_for_the_real_one() {
+    let history = vec![
+        user_query("run the build"),
+        shell_call("tc-1", "./build.sh"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            then_done(tool_call(
+                "tc-2",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+
+    // The user asks; the model starts to say it'll check, and the provider
+    // fails before its tool call. The client keeps the text.
+    let request = client.send(message_to_subagent("how far along is it?"));
+    let (actions, _) = run_fake_turn(
+        &request,
+        vec![
+            crate::providers::ProviderEvent::TextDelta("I'll check.".into()),
+            crate::providers::ProviderEvent::Error("connection reset".into()),
+        ],
+    )
+    .await;
+    client.apply(actions);
+
+    // Picked up again: the model reads the output, then answers.
+    client
+        .turn(
+            offering_transfer(tool_results_request(vec![], vec![])),
+            then_done(tool_call(
+                "tc-3",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7", "wait_seconds": 0 }),
+            )),
+        )
+        .await;
+    client
+        .turn(
+            offering_transfer(tool_results_request(vec![], vec![still_running("tc-3")])),
+            vec![
+                crate::providers::ProviderEvent::TextDelta("About halfway.".into()),
+                crate::providers::ProviderEvent::Done,
+            ],
+        )
+        .await;
+    let subtask = client.task(&subtask_id);
+    assert!(transfers(subtask).is_empty(), "{subtask:#?}");
+    assert!(matches!(
+        subtask.messages.last().and_then(|m| m.message.as_ref()),
+        Some(api::message::Message::ToolCall(call))
+            if call.tool_call_id.starts_with(crate::tools::ANSWERED_WAIT_ID_PREFIX)
+    ));
+}
+
+#[tokio::test]
+async fn a_command_handed_back_is_followed_not_handed_over_again() {
+    let history = vec![
+        user_query("run the build"),
+        shell_call("tc-1", "./build.sh"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    let says = |text: &str| {
+        vec![
+            crate::providers::ProviderEvent::TextDelta(text.into()),
+            crate::providers::ProviderEvent::Done,
+        ]
+    };
+    // The model stops while the build runs: the command goes to the user.
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            says("It's building."),
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+    let transfer_id = client
+        .task(&subtask_id)
+        .messages
+        .iter()
+        .find_map(|m| match &m.message {
+            Some(api::message::Message::ToolCall(call))
+                if matches!(
+                    call.tool,
+                    Some(api::message::tool_call::Tool::TransferShellCommandControlToUser(_))
+                ) =>
+            {
+                Some(call.tool_call_id.clone())
+            }
+            _ => None,
+        })
+        .expect("a hand-over");
+
+    // The user gives it back while it still runs. The client doesn't answer
+    // the hand-over; it resumes the conversation. The model acknowledges.
+    let conversation = client
+        .turn(
+            resume_with(Some(build_block(None))),
+            says("Got it, I'll keep watching."),
+        )
+        .await;
+    let contents = result_contents(&conversation);
+    assert!(
+        contents
+            .last()
+            .unwrap()
+            .contains("The user handed the command back to you."),
+        "{contents:#?}"
+    );
+    // The hand-over has its result in the subtask now.
+    assert!(client.task(&subtask_id).messages.iter().any(|m| matches!(
+        &m.message,
+        Some(api::message::Message::ToolCallResult(r)) if r.tool_call_id == transfer_id
+    )));
+    let subtask = client.task(&subtask_id);
+    assert_eq!(transfers(subtask).len(), 1, "{subtask:#?}");
+    assert!(matches!(
+        subtask.messages.last().and_then(|m| m.message.as_ref()),
+        Some(api::message::Message::ToolCall(api::message::ToolCall {
+            tool: Some(api::message::tool_call::Tool::ReadShellCommandOutput(_)),
+            ..
+        }))
+    ));
+}
+
+#[tokio::test]
+async fn a_command_the_user_took_over_and_gave_back_is_followed() {
+    let history = vec![
+        user_query("run the build"),
+        shell_call("tc-1", "./build.sh"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            then_done(tool_call(
+                "tc-2",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+
+    // The user takes over while the agent waits (the client cancels the wait),
+    // then gives the command back: the client resumes the conversation.
+    client
+        .turn(
+            resume_with(Some(build_block(None))),
+            vec![
+                crate::providers::ProviderEvent::TextDelta("Back on it.".into()),
+                crate::providers::ProviderEvent::Done,
+            ],
+        )
+        .await;
+    let subtask = client.task(&subtask_id);
+    assert!(transfers(subtask).is_empty(), "{subtask:#?}");
+    assert!(matches!(
+        subtask.messages.last().and_then(|m| m.message.as_ref()),
+        Some(api::message::Message::ToolCall(api::message::ToolCall {
+            tool: Some(api::message::tool_call::Tool::ReadShellCommandOutput(_)),
+            ..
+        }))
+    ));
+}
+
+/// What the client sends when the user gives a command back, or when it exits
+/// while the user has it: a resume with the command's block attached.
+fn resume_with(block: Option<api::ExecutedShellCommand>) -> api::Request {
+    let mut request = offering_transfer(follow_up_request(vec![], ""));
+    let input = request.input.as_mut().unwrap();
+    input.r#type = Some(api::request::input::Type::ResumeConversation(
+        api::request::input::ResumeConversation {},
+    ));
+    if let Some(block) = block {
+        #[allow(deprecated)] // Still what the client attaches a block as.
+        input
+            .context
+            .get_or_insert_with(Default::default)
+            .executed_shell_commands
+            .push(block);
+    }
+    request
+}
+
+/// The build's block: still running, or finished with an exit code.
+fn build_block(exit_code: Option<i32>) -> api::ExecutedShellCommand {
+    api::ExecutedShellCommand {
+        command: "./build.sh".into(),
+        output: "Build done.".into(),
+        command_id: "block-7".into(),
+        exit_code: exit_code.unwrap_or_default(),
+        finished_ts: exit_code.map(|_| prost_types::Timestamp::default()),
+        ..Default::default()
+    }
+}
+
+/// A build the model handed to the user, with the hand-over still pending.
+async fn handed_over_build() -> (FakeClient, String) {
+    let history = vec![
+        user_query("run the build"),
+        shell_call("tc-1", "./build.sh"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            vec![
+                crate::providers::ProviderEvent::TextDelta("It's building.".into()),
+                crate::providers::ProviderEvent::Done,
+            ],
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+    assert_eq!(transfers(client.task(&subtask_id)).len(), 1);
+    (client, subtask_id)
+}
+
+#[tokio::test]
+async fn a_command_that_exits_while_the_user_has_it_ends_its_subagent() {
+    let (mut client, subtask_id) = handed_over_build().await;
+
+    // The build exits while the user has it: the client resumes with its block.
+    let conversation = client
+        .turn(resume_with(Some(build_block(Some(0)))), says_done())
+        .await;
+    let contents = result_contents(&conversation);
+    assert!(
+        contents
+            .iter()
+            .any(|content| content.contains("The command finished while the user had it.")),
+        "{contents:#?}"
+    );
+    assert!(
+        !contents
+            .iter()
+            .any(|content| content.contains("handed the command back")),
+        "{contents:#?}"
+    );
+    assert!(
+        client.subagent_calls()[0].1,
+        "the subagent should have ended"
+    );
+    assert!(client.reply_is_in_root(), "{:#?}", client.tasks);
+    assert_eq!(transfers(client.task(&subtask_id)).len(), 1);
+}
+
+#[tokio::test]
+async fn a_command_the_user_took_over_and_ended_closes_its_subagent() {
+    let history = vec![
+        user_query("run the build"),
+        shell_call("tc-1", "./build.sh"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            then_done(tool_call(
+                "tc-2",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+
+    // The user takes over while the agent waits (the client cancels the wait)
+    // and stops the build: the client resumes with the finished block.
+    let conversation = client
+        .turn(resume_with(Some(build_block(Some(130)))), says_done())
+        .await;
+    let contents = result_contents(&conversation);
+    assert!(contents.last().unwrap().contains("130"), "{contents:#?}");
+    assert!(
+        client.subagent_calls()[0].1,
+        "the subagent should have ended"
+    );
+    assert!(client.reply_is_in_root(), "{:#?}", client.tasks);
+}
+
+#[tokio::test]
+async fn a_resume_without_the_command_is_not_a_hand_back() {
+    let (mut client, subtask_id) = handed_over_build().await;
+
+    // A resume after an error, or the Resume button: no block attached.
+    let conversation = client.turn(resume_with(None), says_done()).await;
+    let contents = result_contents(&conversation);
+    assert!(
+        !contents
+            .iter()
+            .any(|content| content.contains("handed the command back")),
+        "{contents:#?}"
+    );
+    assert!(
+        !client
+            .task(&subtask_id)
+            .messages
+            .iter()
+            .any(|m| matches!(&m.message, Some(api::message::Message::ToolCallResult(_)))),
+        "the hand-over is still the user's: {:#?}",
+        client.task(&subtask_id)
+    );
+    // Nothing came back, so a reply with nothing more to do hands it over again.
+    assert_eq!(transfers(client.task(&subtask_id)).len(), 2);
+}
+
+#[tokio::test]
+async fn a_command_that_exits_with_no_call_to_answer_still_closes_its_subagent() {
+    let history = vec![
+        user_query("run the build"),
+        shell_call("tc-1", "./build.sh"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            then_done(tool_call(
+                "tc-2",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+    // The wait returns and the provider fails before the model replies: the
+    // subagent's latest call has its result.
+    client
+        .turn(
+            offering_transfer(tool_results_request(vec![], vec![still_running("tc-2")])),
+            vec![crate::providers::ProviderEvent::Error(
+                "connection reset".into(),
+            )],
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+
+    // The user takes over and stops the build.
+    let conversation = client
+        .turn(resume_with(Some(build_block(Some(130)))), says_done())
+        .await;
+    assert!(
+        matches!(conversation.messages.last(), Some(crate::model::NeutralMsg::User(text))
+            if text.contains("The command finished while the user had it.") && text.contains("130")),
+        "{:#?}",
+        conversation.messages.last()
+    );
+    assert!(
+        client.subagent_calls()[0].1,
+        "the subagent should have ended"
+    );
+    assert!(client.reply_is_in_root(), "{:#?}", client.tasks);
+    assert!(transfers(client.task(&subtask_id)).is_empty());
+}
+
+#[tokio::test]
+async fn a_read_of_another_command_isnt_answered_with_this_ones_end() {
+    let history = vec![
+        user_query("run the build"),
+        shell_call("tc-1", "./build.sh"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    // The subagent reads an earlier command, not the build it follows.
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            then_done(tool_call(
+                "tc-2",
+                "read_shell_command_output",
+                json!({ "command_id": "block-3" }),
+            )),
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+    let read_id = client.id("tc-2");
+
+    // The build exits while the user has it.
+    client
+        .turn(resume_with(Some(build_block(Some(0)))), says_done())
+        .await;
+    assert!(
+        !client.task(&subtask_id).messages.iter().any(|m| matches!(
+            &m.message,
+            Some(api::message::Message::ToolCallResult(r)) if r.tool_call_id == read_id
+        )),
+        "{:#?}",
+        client.task(&subtask_id)
+    );
+    assert!(
+        client.subagent_calls()[0].1,
+        "the subagent should have ended"
+    );
+    assert!(client.reply_is_in_root(), "{:#?}", client.tasks);
+}
+
+#[tokio::test]
+async fn a_hand_back_that_fails_ends_the_subagent() {
+    let history = vec![
+        user_query("start the server"),
+        shell_call("tc-1", "npm start"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            vec![
+                crate::providers::ProviderEvent::TextDelta("The server is up.".into()),
+                crate::providers::ProviderEvent::Done,
+            ],
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+    let transfer_id = client
+        .task(&subtask_id)
+        .messages
+        .iter()
+        .find_map(|m| match &m.message {
+            Some(api::message::Message::ToolCall(call)) => Some(call.tool_call_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    // The command is gone by the time the client hands it over.
+    let gone = api::request::input::ToolCallResult {
+        tool_call_id: transfer_id,
+        result: Some(
+            api::request::input::tool_call_result::Result::TransferShellCommandControlToUser(
+                api::TransferShellCommandControlToUserResult {
+                    result: Some(
+                        api::transfer_shell_command_control_to_user_result::Result::Error(
+                            api::ShellCommandError {
+                                r#type: Some(api::shell_command_error::Type::CommandNotFound(())),
+                            },
+                        ),
+                    ),
+                },
+            ),
+        ),
+    };
+    client
+        .turn(
+            offering_transfer(tool_results_request(vec![], vec![gone])),
+            says_done(),
+        )
+        .await;
+    assert!(
+        client.subagent_calls()[0].1,
+        "the subagent should have ended"
+    );
+    assert!(client.reply_is_in_root(), "{:#?}", client.tasks);
+    assert_eq!(transfers(client.task(&subtask_id)).len(), 1);
+}
+
+#[tokio::test]
+async fn a_subagent_call_that_cant_be_used_leaves_a_note_and_keeps_waiting() {
+    let history = vec![
+        user_query("start the server"),
+        shell_call("tc-1", "npm start"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    // The subagent tries to run another command, which it isn't offered.
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            then_done(tool_call(
+                "tc-2",
+                "run_shell_command",
+                json!({ "command": "curl localhost:3000" }),
+            )),
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+    let subtask = client.task(&subtask_id);
+    // The note is in the subagent's reply, and it waits for the command
+    // instead of handing it over.
+    assert!(
+        subtask.messages.iter().any(|m| matches!(
+            &m.message,
+            Some(api::message::Message::AgentOutput(o)) if o.text.contains("Skipped a `run_shell_command` call")
+        )),
+        "{subtask:#?}"
+    );
+    assert!(transfers(subtask).is_empty(), "{subtask:#?}");
+    assert!(
+        subtask.messages.iter().any(|m| matches!(
+            &m.message,
+            Some(api::message::Message::ToolCall(api::message::ToolCall {
+                tool: Some(api::message::tool_call::Tool::ReadShellCommandOutput(r)),
+                ..
+            })) if r.command_id == "block-7"
+        )),
+        "{subtask:#?}"
+    );
+    assert!(!client.subagent_calls()[0].1);
+}
+
+#[tokio::test]
+async fn a_second_skipped_call_in_a_row_hands_the_command_over() {
+    let history = vec![
+        user_query("start the server"),
+        shell_call("tc-1", "npm start"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    let run_curl = |id: &str| {
+        then_done(tool_call(
+            id,
+            "run_shell_command",
+            json!({ "command": "curl localhost:3000" }),
+        ))
+    };
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            run_curl("tc-2"),
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+    // The engine's wait after the first skip.
+    let wait_id = |client: &FakeClient| {
+        client
+            .task(&subtask_id)
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| match &m.message {
+                Some(api::message::Message::ToolCall(call)) => Some(call.tool_call_id.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let first_wait = wait_id(&client);
+    assert!(
+        first_wait.starts_with(crate::tools::SKIPPED_WAIT_ID_PREFIX),
+        "{first_wait}"
+    );
+    assert!(transfers(client.task(&subtask_id)).is_empty());
+
+    // The wait returns with the command still running, and the model tries
+    // the same call again: the command goes to the user.
+    client
+        .turn(
+            offering_transfer(tool_results_request(
+                vec![],
+                vec![still_running(&first_wait)],
+            )),
+            run_curl("tc-3"),
+        )
+        .await;
+    let subtask = client.task(&subtask_id);
+    assert_eq!(transfers(subtask).len(), 1, "{subtask:#?}");
+    assert!(!client.subagent_calls()[0].1);
+}
+
+#[tokio::test]
+async fn a_message_or_a_hand_back_after_a_skipped_call_starts_the_count_again() {
+    let history = vec![
+        user_query("start the server"),
+        shell_call("tc-1", "npm start"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    let run_curl = |id: &str| {
+        then_done(tool_call(
+            id,
+            "run_shell_command",
+            json!({ "command": "curl localhost:3000" }),
+        ))
+    };
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            run_curl("tc-2"),
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+    let waits_after_a_skip = |client: &FakeClient| {
+        matches!(
+            client.task(&subtask_id).messages.last().and_then(|m| m.message.as_ref()),
+            Some(api::message::Message::ToolCall(call))
+                if call.tool_call_id.starts_with(crate::tools::SKIPPED_WAIT_ID_PREFIX)
+        )
+    };
+    assert!(waits_after_a_skip(&client));
+
+    // The user writes to the subagent; the model's next call is skipped too,
+    // but it's the first since the message, so the agent keeps waiting.
+    client
+        .turn(message_to_subagent("try curl"), run_curl("tc-3"))
+        .await;
+    let subtask = client.task(&subtask_id);
+    assert!(transfers(subtask).is_empty(), "{subtask:#?}");
+    assert!(!client.subagent_calls()[0].1);
+    assert!(waits_after_a_skip(&client), "{subtask:#?}");
+
+    // The same after the user takes the command over and gives it back.
+    client
+        .turn(resume_with(Some(build_block(None))), run_curl("tc-4"))
+        .await;
+    let subtask = client.task(&subtask_id);
+    assert!(transfers(subtask).is_empty(), "{subtask:#?}");
+    assert!(!client.subagent_calls()[0].1);
+    assert!(waits_after_a_skip(&client), "{subtask:#?}");
+}
+
+#[tokio::test]
+async fn the_prompt_mentions_handing_over_only_to_a_subagent() {
+    const HAND_OVER: &str = "hand it to them with `transfer_shell_command_control_to_user`";
+    const ONE_AT_A_TIME: &str = "The terminal runs one command at a time.";
+    let history = vec![user_query("disk usage?"), shell_call("tc-1", "du -sh .")];
+    let mut client = FakeClient::new(history.clone());
+    let conversation = client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            says_done(),
+        )
+        .await;
+    assert!(
+        conversation.system_prompt.contains(ONE_AT_A_TIME),
+        "{}",
+        conversation.system_prompt
+    );
+    assert!(
+        conversation.system_prompt.contains(HAND_OVER),
+        "{}",
+        conversation.system_prompt
+    );
+
+    // The agent itself isn't offered the hand-back tool, so it isn't told about it.
+    let conversation = client
+        .turn(
+            offering_transfer(follow_up_request(vec![], "never mind")),
+            says_done(),
+        )
+        .await;
+    assert!(
+        !conversation.system_prompt.contains(HAND_OVER),
+        "{}",
+        conversation.system_prompt
+    );
+}
+
+/// The agent can't type into a running command, but the subagent that follows
+/// it can, so the agent isn't told to avoid commands that ask for input.
+#[tokio::test]
+async fn the_agent_is_told_a_command_that_asks_for_input_can_be_answered() {
+    const FINE_TO_RUN: &str =
+        "A command that waits for input (a prompt, a password) is fine to run";
+    const CANT_TYPE: &str = "you can't type into it";
+    let mut client = FakeClient::new(vec![]);
+    let conversation = client
+        .turn(
+            offering_transfer(follow_up_request(vec![], "run the installer")),
+            says_done(),
+        )
+        .await;
+    let prompt = &conversation.system_prompt;
+    assert!(prompt.contains(FINE_TO_RUN), "{prompt}");
+    assert!(!prompt.contains(CANT_TYPE), "{prompt}");
+
+    // A client whose subagents can't write either: the agent asks the user.
+    let mut request = offering_transfer(follow_up_request(vec![], "run the installer"));
+    let settings = request.settings.as_mut().unwrap();
+    let write = api::ToolType::WriteToLongRunningShellCommand as i32;
+    settings
+        .supported_cli_agent_tools
+        .retain(|tool| *tool != write);
+    let conversation = client.turn(request, says_done()).await;
+    let prompt = &conversation.system_prompt;
+    assert!(prompt.contains(CANT_TYPE), "{prompt}");
+    assert!(!prompt.contains(FINE_TO_RUN), "{prompt}");
+}
+
+#[tokio::test]
+async fn after_answering_the_user_the_subagent_keeps_following_the_command() {
+    let history = vec![
+        user_query("run the build and tell me when it's done"),
+        shell_call("tc-1", "./build.sh"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            then_done(tool_call(
+                "tc-2",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+
+    // The user asks how it's going; the agent answers in text only.
+    client
+        .turn(
+            message_to_subagent("how far along is it?"),
+            vec![
+                crate::providers::ProviderEvent::TextDelta(
+                    "Still compiling. I'll tell you when it's done.".into(),
+                ),
+                crate::providers::ProviderEvent::Done,
+            ],
+        )
+        .await;
+
+    // It goes back to waiting for the build instead of handing it over.
+    let subtask = client.task(&subtask_id);
+    assert!(transfers(subtask).is_empty(), "{subtask:#?}");
+    // A new wait, right after the answer.
+    let wait = match subtask.messages.last().and_then(|m| m.message.as_ref()) {
+        Some(api::message::Message::ToolCall(api::message::ToolCall {
+            tool_call_id,
+            tool: Some(api::message::tool_call::Tool::ReadShellCommandOutput(read)),
+        })) => (tool_call_id.clone(), read.clone()),
+        other => panic!("expected a wait on the command, got {other:#?}"),
+    };
+    assert_ne!(wait.0, client.id("tc-2"));
+    assert_eq!(wait.1.command_id, "block-7");
+    assert!(matches!(
+        wait.1.delay,
+        Some(api::message::tool_call::read_shell_command_output::Delay::OnCompletion(()))
+    ));
+    assert!(
+        !client.subagent_calls()[0].1,
+        "the subagent should keep going"
+    );
+
+    // When the build finishes, the agent reports it.
+    client
+        .turn(
+            offering_transfer(tool_results_request(
+                vec![],
+                vec![read_finished(&wait.0, "Build finished.")],
+            )),
+            says_done(),
+        )
+        .await;
+    assert!(
+        client.subagent_calls()[0].1,
+        "the subagent should have ended"
+    );
+    assert!(client.reply_is_in_root(), "{:#?}", client.tasks);
+}
+
+#[tokio::test]
+async fn once_answered_a_command_still_running_is_handed_over_without_the_model() {
+    let history = vec![
+        user_query("start the dev server"),
+        shell_call("tc-1", "./serve.sh"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            then_done(tool_call(
+                "tc-2",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+    client
+        .turn(
+            message_to_subagent("is it up?"),
+            vec![
+                crate::providers::ProviderEvent::TextDelta("Yes, it's serving.".into()),
+                crate::providers::ProviderEvent::Done,
+            ],
+        )
+        .await;
+    let wait_id = match client
+        .task(&subtask_id)
+        .messages
+        .last()
+        .and_then(|m| m.message.as_ref())
+    {
+        Some(api::message::Message::ToolCall(call)) => call.tool_call_id.clone(),
+        other => panic!("expected a wait on the command, got {other:#?}"),
+    };
+
+    // The wait comes back (the client caps it at two minutes) with the server
+    // still running: nothing for the model to do, so it isn't run.
+    client
+        .turn_without_model(offering_transfer(tool_results_request(
+            vec![],
+            vec![still_running(&wait_id)],
+        )))
+        .await;
+    let subtask = client.task(&subtask_id);
+    assert!(
+        subtask.messages.iter().any(|m| matches!(&m.message,
+            Some(api::message::Message::ToolCallResult(result)) if result.tool_call_id == wait_id)),
+        "the wait's result should be recorded: {subtask:#?}"
+    );
+    assert_eq!(transfers(subtask).len(), 1, "{subtask:#?}");
+}
+
+#[tokio::test]
+async fn a_subagent_that_looks_first_still_answers_the_user_and_keeps_waiting() {
+    let history = vec![
+        user_query("run the build and tell me when it's done"),
+        shell_call("tc-1", "./build.sh"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            then_done(tool_call(
+                "tc-2",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+
+    // The user asks; the agent says it'll check, and checks the output first.
+    client
+        .turn(
+            message_to_subagent("how far along is it?"),
+            vec![
+                crate::providers::ProviderEvent::TextDelta("Let me check.".into()),
+                tool_call(
+                    "tc-3",
+                    "read_shell_command_output",
+                    json!({ "command_id": "block-7", "wait_seconds": 0 }),
+                ),
+                crate::providers::ProviderEvent::Done,
+            ],
+        )
+        .await;
+    let snapshot = api::request::input::ToolCallResult {
+        tool_call_id: "tc-3".into(),
+        result: Some(
+            api::request::input::tool_call_result::Result::ReadShellCommandOutput(
+                api::ReadShellCommandOutputResult {
+                    command: "./build.sh".into(),
+                    result: Some(
+                        api::read_shell_command_output_result::Result::LongRunningCommandSnapshot(
+                            api::LongRunningShellCommandSnapshot {
+                                output: "  Compiling ui...".into(),
+                                command_id: "block-7".into(),
+                                ..Default::default()
+                            },
+                        ),
+                    ),
+                },
+            ),
+        ),
+    };
+
+    // Then answers, on the next step: it goes back to waiting, not handing over.
+    client
+        .turn(
+            offering_transfer(tool_results_request(vec![], vec![snapshot])),
+            vec![
+                crate::providers::ProviderEvent::TextDelta("It's compiling the UI.".into()),
+                crate::providers::ProviderEvent::Done,
+            ],
+        )
+        .await;
+    let subtask = client.task(&subtask_id);
+    assert!(transfers(subtask).is_empty(), "{subtask:#?}");
+    let wait_id = match subtask.messages.last().and_then(|m| m.message.as_ref()) {
+        Some(api::message::Message::ToolCall(api::message::ToolCall {
+            tool_call_id,
+            tool: Some(api::message::tool_call::Tool::ReadShellCommandOutput(_)),
+        })) => tool_call_id.clone(),
+        other => panic!("expected a wait on the command, got {other:#?}"),
+    };
+
+    // The answer stands: when that wait comes back with the command still
+    // running, the command is handed over without running the model.
+    let still = api::request::input::ToolCallResult {
+        tool_call_id: wait_id,
+        result: Some(
+            api::request::input::tool_call_result::Result::ReadShellCommandOutput(
+                api::ReadShellCommandOutputResult {
+                    command: "./build.sh".into(),
+                    result: Some(
+                        api::read_shell_command_output_result::Result::LongRunningCommandSnapshot(
+                            api::LongRunningShellCommandSnapshot {
+                                output: "  Packaging...".into(),
+                                command_id: "block-7".into(),
+                                ..Default::default()
+                            },
+                        ),
+                    ),
+                },
+            ),
+        ),
+    };
+    client
+        .turn_without_model(offering_transfer(tool_results_request(vec![], vec![still])))
+        .await;
+    assert_eq!(transfers(client.task(&subtask_id)).len(), 1);
+}
+
+#[tokio::test]
+async fn a_blank_reply_to_the_user_hands_the_command_over() {
+    let history = vec![
+        user_query("start the server"),
+        shell_call("tc-1", "npm start"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            then_done(tool_call(
+                "tc-2",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+
+    // Nothing comes back for the user's message: don't wait on the command
+    // for an answer that isn't coming.
+    client
+        .turn(
+            message_to_subagent("is it up?"),
+            vec![crate::providers::ProviderEvent::Done],
+        )
+        .await;
+    assert_eq!(transfers(client.task(&subtask_id)).len(), 1);
+}
+
+#[tokio::test]
+async fn reading_a_command_that_is_gone_keeps_following_this_one() {
+    let history = vec![user_query("disk usage?"), shell_call("tc-1", "du -sh .")];
+    let mut client = FakeClient::new(history.clone());
+    // The subagent follows block-7 but reads a command_id that isn't running.
+    client
+        .turn(
+            tool_results_request(history, vec![still_running("tc-1")]),
+            then_done(tool_call(
+                "tc-2",
+                "read_shell_command_output",
+                json!({ "command_id": "block-9" }),
+            )),
+        )
+        .await;
+    let gone = api::request::input::ToolCallResult {
+        tool_call_id: "tc-2".into(),
+        result: Some(
+            api::request::input::tool_call_result::Result::ReadShellCommandOutput(
+                api::ReadShellCommandOutputResult {
+                    result: Some(api::read_shell_command_output_result::Result::Error(
+                        api::ShellCommandError {
+                            r#type: Some(api::shell_command_error::Type::CommandNotFound(())),
+                        },
+                    )),
+                    ..Default::default()
+                },
+            ),
+        ),
+    };
+    client
+        .turn(
+            tool_results_request(vec![], vec![gone]),
+            then_done(tool_call(
+                "tc-3",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+    assert!(
+        !client.subagent_calls()[0].1,
+        "the subagent for block-7 should keep going"
+    );
+    assert_eq!(
+        client.task_of_call("tc-3"),
+        client.subagent_calls()[0].0.task_id
+    );
+}
+
+#[tokio::test]
+async fn without_the_hand_back_tool_a_subagent_ends_with_what_was_said() {
+    let history = vec![
+        user_query("run the build"),
+        shell_call("tc-1", "./build.sh"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    // A client that doesn't offer the hand-back tool.
+    let no_transfer = |mut request: api::Request| {
+        request.settings = None;
+        request
+    };
+    client
+        .turn(
+            tool_results_request(history, vec![still_running("tc-1")]),
+            then_done(tool_call(
+                "tc-2",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+    client
+        .turn(
+            no_transfer(message_to_subagent("how far along is it?")),
+            vec![
+                crate::providers::ProviderEvent::TextDelta("Halfway.".into()),
+                crate::providers::ProviderEvent::Done,
+            ],
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+    let wait_id = match client
+        .task(&subtask_id)
+        .messages
+        .last()
+        .and_then(|m| m.message.as_ref())
+    {
+        Some(api::message::Message::ToolCall(call)) => call.tool_call_id.clone(),
+        other => panic!("expected a wait, got {other:#?}"),
+    };
+    let still = api::request::input::ToolCallResult {
+        tool_call_id: wait_id,
+        ..write_still_running("", "Packaging...")
+    };
+    // The wait comes back with the build still running: the subagent ends
+    // without running the model.
+    client
+        .turn_without_model(tool_results_request(vec![], vec![still]))
+        .await;
+    assert!(
+        client.subagent_calls()[0].1,
+        "the subagent should have ended"
+    );
+    let ended = client.tasks[0]
+        .messages
+        .iter()
+        .find_map(|m| match &m.message {
+            Some(api::message::Message::ToolCallResult(api::message::ToolCallResult {
+                result: Some(api::message::tool_call_result::Result::Subagent(s)),
+                ..
+            })) => Some(s.payload.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(ended.contains("User: how far along is it?"), "{ended}");
+    assert!(ended.contains("You: Halfway."), "{ended}");
 }
 
 // ---- read_files results (#63) ----
