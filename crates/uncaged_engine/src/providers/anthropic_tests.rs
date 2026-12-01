@@ -1,9 +1,12 @@
+use futures::StreamExt as _;
 use serde_json::{Value, json};
 
-use super::{StreamState, build_messages};
-use crate::model::{NeutralMsg, ToolResult, ToolUse};
-use crate::providers::ProviderEvent;
+use super::{AnthropicProvider, StreamState, build_messages};
+use crate::config::Effort;
+use crate::model::{Conversation, NeutralMsg, ToolResult, ToolUse};
+use crate::providers::fake_server::FakeServer;
 use crate::providers::sse::SseDecoder;
+use crate::providers::{Provider as _, ProviderEvent, effort_fallback, replay_fallback};
 use crate::reasoning::{
     Reasoning, ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire,
 };
@@ -340,4 +343,121 @@ fn a_turn_with_only_reasoning_is_not_sent() {
     // The two user turns merge; no assistant turn holds only thinking.
     assert_eq!(built.len(), 1);
     assert_eq!(built[0]["role"], "user");
+}
+
+// ---- falling back when the API rejects replayed thinking ----
+
+const BINDING_ERROR: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\"."}}"#;
+
+const SAYS_DONE: &str = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}
+data: {"type":"content_block_stop","index":0}
+data: {"type":"message_stop"}
+"#;
+
+fn provider(server: &FakeServer, model: &str) -> AnthropicProvider {
+    AnthropicProvider {
+        api_key: "test-key".into(),
+        model: model.into(),
+        base_url: server.base_url.clone(),
+        max_tokens: 1024,
+        effort: Some(Effort::High),
+    }
+}
+
+/// A tool turn whose thinking `provider`'s model produced.
+fn replaying_conversation(provider: &AnthropicProvider) -> Conversation {
+    let mut thought = block("I should list the files.", thinking("sig-1"), 0);
+    thought.replay.origin = provider.origin();
+    Conversation {
+        system_prompt: "system".into(),
+        messages: tool_turn(vec![thought]),
+        tools: Vec::new(),
+    }
+}
+
+fn thinking_blocks(request: &Value) -> usize {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["content"].as_array().unwrap())
+        .filter(|b| b["type"] == "thinking" || b["type"] == "redacted_thinking")
+        .count()
+}
+
+#[tokio::test]
+async fn a_rejected_thinking_block_is_stripped_and_retried_once_without_touching_effort() {
+    let server = FakeServer::start(vec![
+        (400, BINDING_ERROR),
+        (200, SAYS_DONE),
+        (200, SAYS_DONE),
+    ])
+    .await;
+    let provider = provider(&server, "claude-opus-5-5");
+
+    let events: Vec<_> = provider
+        .stream(replaying_conversation(&provider))
+        .collect()
+        .await;
+
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::TextDelta("Done.".into()),
+            ProviderEvent::Done
+        ]
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(thinking_blocks(&requests[0]), 1);
+    assert_eq!(thinking_blocks(&requests[1]), 0);
+    // Text and tool calls stay; effort stays too.
+    assert_eq!(requests[1]["messages"][1]["content"][0]["type"], "text");
+    assert_eq!(requests[1]["messages"][1]["content"][1]["type"], "tool_use");
+    assert_eq!(requests[1]["output_config"]["effort"], "high");
+    assert!(!effort_fallback::known_unsupported(
+        &server.base_url,
+        "claude-opus-5-5"
+    ));
+    assert!(replay_fallback::known_rejected(
+        &server.base_url,
+        "claude-opus-5-5"
+    ));
+
+    // The next request to this model doesn't replay at all.
+    let events: Vec<_> = provider
+        .stream(replaying_conversation(&provider))
+        .collect()
+        .await;
+    assert_eq!(events.last(), Some(&ProviderEvent::Done));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(thinking_blocks(&requests[2]), 0);
+}
+
+#[tokio::test]
+async fn an_unrelated_400_keeps_the_thinking_and_fails() {
+    let error = r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: must be at most 128000"}}"#;
+    let server = FakeServer::start(vec![(400, error), (200, SAYS_DONE)]).await;
+    let provider = provider(&server, "claude-opus-5-5");
+
+    let events: Vec<_> = provider
+        .stream(replaying_conversation(&provider))
+        .collect()
+        .await;
+
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(message)] if message.contains("max_tokens")),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert!(!replay_fallback::known_rejected(
+        &server.base_url,
+        "claude-opus-5-5"
+    ));
+    assert!(!effort_fallback::known_unsupported(
+        &server.base_url,
+        "claude-opus-5-5"
+    ));
 }

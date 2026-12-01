@@ -13,7 +13,7 @@ use futures::stream::BoxStream;
 use serde_json::{Value, json};
 
 use super::sse::SseDecoder;
-use super::{Provider, ProviderEvent, effort_fallback};
+use super::{Provider, ProviderEvent, effort_fallback, replay_fallback};
 use crate::config::Effort;
 use crate::model::{Conversation, NeutralMsg};
 use crate::reasoning::{
@@ -88,25 +88,45 @@ impl OpenAiProvider {
             body["tool_choice"] = json!("auto");
         }
 
+        if replay_fallback::known_rejected(&self.base_url, &self.model) {
+            strip_replay(&mut body);
+        }
+        let replayed = carries_replay(&body);
+
+        // At most one retry for each fallback, the replay one first: an error
+        // about a `reasoning…` field would also match the effort check.
+        let mut replay_retried = false;
+        let mut effort_retried = false;
+        // Whether the last retry was the one without reasoning: if that one
+        // succeeds, the reasoning was the problem.
+        let mut retried_without_replay = false;
         let mut response = self.send(&body).await?;
-        if !response.status().is_success() {
+        while !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
-            if effort.is_some() && effort_fallback::rejects_effort(status, &text) {
+            if replayed && !replay_retried && replay_fallback::chat_may_reject_replay(status) {
+                // The server may not take reasoning on messages: try without.
+                strip_replay(&mut body);
+                replay_retried = true;
+                retried_without_replay = true;
+            } else if effort.is_some()
+                && !effort_retried
+                && effort_fallback::rejects_effort(status, &text)
+            {
                 // The model doesn't take an effort setting: send it without.
                 effort_fallback::remember_unsupported(&self.base_url, &self.model);
                 if let Some(object) = body.as_object_mut() {
                     object.remove("reasoning_effort");
                 }
-                response = self.send(&body).await?;
-                if !response.status().is_success() {
-                    let status = response.status();
-                    let text = response.text().await.unwrap_or_default();
-                    anyhow::bail!("OpenAI-compatible API error {status}: {text}");
-                }
+                effort_retried = true;
+                retried_without_replay = false;
             } else {
                 anyhow::bail!("OpenAI-compatible API error {status}: {text}");
             }
+            response = self.send(&body).await?;
+        }
+        if retried_without_replay {
+            replay_fallback::remember_rejected(&self.base_url, &self.model);
         }
 
         let mut decoder = SseDecoder::new();
@@ -368,6 +388,34 @@ fn add_reasoning(message: &mut Value, reasoning: &[Reasoning], origin: &Reasonin
     }
     for (key, text) in texts {
         message[key] = json!(text);
+    }
+}
+
+/// The message fields replayed reasoning travels in.
+const REPLAY_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_details"];
+
+/// Whether the request body sends reasoning back.
+fn carries_replay(body: &Value) -> bool {
+    body["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|message| {
+            REPLAY_FIELDS
+                .iter()
+                .any(|field| message.get(field).is_some())
+        })
+    })
+}
+
+/// Removes replayed reasoning from every message of the request body.
+fn strip_replay(body: &mut Value) {
+    let Some(messages) = body["messages"].as_array_mut() else {
+        return;
+    };
+    for message in messages {
+        if let Some(message) = message.as_object_mut() {
+            for field in REPLAY_FIELDS {
+                message.remove(field);
+            }
+        }
     }
 }
 

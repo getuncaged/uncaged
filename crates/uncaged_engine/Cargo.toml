@@ -33,3 +33,5 @@ uncaged_agent_api.workspace = true
 [dev-dependencies]
 # Encodes a task the way the client stores it, to test that replay data survives a restore.
 prost.workspace = true
+# The provider tests make real requests to a local server; reqwest needs a TLS provider installed.
+rustls.workspace = true

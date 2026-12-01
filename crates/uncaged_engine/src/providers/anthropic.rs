@@ -8,7 +8,7 @@ use futures::stream::BoxStream;
 use serde_json::{Value, json};
 
 use super::sse::SseDecoder;
-use super::{Provider, ProviderEvent, effort_fallback};
+use super::{Provider, ProviderEvent, effort_fallback, replay_fallback};
 use crate::config::Effort;
 use crate::model::{Conversation, NeutralMsg};
 use crate::reasoning::{
@@ -76,26 +76,42 @@ impl AnthropicProvider {
         if let Some(effort) = effort {
             body["output_config"] = json!({ "effort": effort.anthropic_value() });
         }
+        if replay_fallback::known_rejected(&self.base_url, &self.model) {
+            strip_replay(&mut body);
+        }
+        let replayed = carries_replay(&body);
 
+        // At most one retry for each fallback, the replay one first: its
+        // error mentions `thinking`, which the effort check would also match.
+        let mut replay_retried = false;
+        let mut effort_retried = false;
         let mut response = self.send(&body).await?;
-        if !response.status().is_success() {
+        while !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
-            if effort.is_some() && effort_fallback::rejects_effort(status, &text) {
+            if replayed
+                && !replay_retried
+                && replay_fallback::anthropic_rejects_replay(status, &text)
+            {
+                // A replayed thinking block was refused (preserved thinking's
+                // history check): send the history without any.
+                replay_fallback::remember_rejected(&self.base_url, &self.model);
+                strip_replay(&mut body);
+                replay_retried = true;
+            } else if effort.is_some()
+                && !effort_retried
+                && effort_fallback::rejects_effort(status, &text)
+            {
                 // The model doesn't take an effort setting: send it without.
                 effort_fallback::remember_unsupported(&self.base_url, &self.model);
                 if let Some(object) = body.as_object_mut() {
                     object.remove("output_config");
                 }
-                response = self.send(&body).await?;
-                if !response.status().is_success() {
-                    let status = response.status();
-                    let text = response.text().await.unwrap_or_default();
-                    anyhow::bail!("Anthropic API error {status}: {text}");
-                }
+                effort_retried = true;
             } else {
                 anyhow::bail!("Anthropic API error {status}: {text}");
             }
+            response = self.send(&body).await?;
         }
 
         let mut decoder = SseDecoder::new();
@@ -333,6 +349,38 @@ fn reasoning_block(reasoning: &Reasoning, origin: &ReasoningOrigin) -> Option<Va
             "data": data,
         })),
         ReasoningPayload::ChatCompletions { .. } => None,
+    }
+}
+
+fn is_replayed_block(block: &Value) -> bool {
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("thinking" | "redacted_thinking")
+    )
+}
+
+/// Whether the request body sends thinking blocks back.
+fn carries_replay(body: &Value) -> bool {
+    body["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|message| {
+            message["content"]
+                .as_array()
+                .is_some_and(|content| content.iter().any(is_replayed_block))
+        })
+    })
+}
+
+/// Removes every thinking and redacted thinking block from the request body,
+/// keeping text and tool calls. Removing all of them is always valid; the
+/// API rejects removing only some.
+fn strip_replay(body: &mut Value) {
+    let Some(messages) = body["messages"].as_array_mut() else {
+        return;
+    };
+    for message in messages {
+        if let Some(content) = message["content"].as_array_mut() {
+            content.retain(|block| !is_replayed_block(block));
+        }
     }
 }
 

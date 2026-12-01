@@ -1,9 +1,12 @@
+use futures::StreamExt as _;
 use serde_json::{Value, json};
 
-use super::{StreamState, build_messages};
+use super::{OpenAiProvider, StreamState, build_messages};
+use crate::config::Effort;
 use crate::model::{Conversation, NeutralMsg, ToolResult, ToolUse};
-use crate::providers::ProviderEvent;
+use crate::providers::fake_server::FakeServer;
 use crate::providers::sse::SseDecoder;
+use crate::providers::{Provider as _, ProviderEvent, effort_fallback, replay_fallback};
 use crate::reasoning::{
     ChatTextField, Reasoning, ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire,
 };
@@ -317,4 +320,166 @@ fn reasoning_from_another_model_or_server_is_dropped() {
         assert!(built[2].get("reasoning_content").is_none(), "{other:?}");
         assert_eq!(built[2]["content"], "Listing.");
     }
+}
+
+// ---- falling back when a server rejects replayed reasoning ----
+
+const SAYS_DONE: &str = r#"data: {"choices":[{"index":0,"delta":{"content":"Done."},"finish_reason":"stop"}]}
+data: [DONE]
+"#;
+
+const UNKNOWN_FIELD: &str = r#"{"error":{"message":"Unrecognized request argument supplied: reasoning_content","type":"invalid_request_error"}}"#;
+
+const NO_EFFORT: &str = r#"{"error":{"message":"reasoning_effort is not supported with this model","type":"invalid_request_error"}}"#;
+
+fn provider(server: &FakeServer, model: &str) -> OpenAiProvider {
+    OpenAiProvider {
+        base_url: server.base_url.clone(),
+        api_key: None,
+        model: model.into(),
+        max_tokens: 1024,
+        effort: Some(Effort::High),
+    }
+}
+
+/// A tool turn whose `reasoning_content` `provider`'s model produced.
+fn replaying_conversation(provider: &OpenAiProvider) -> Conversation {
+    conversation(
+        Some("Listing."),
+        vec![reasoning(
+            "The user wants a listing.",
+            chat_replay(
+                provider.origin(),
+                Some(ChatTextField::ReasoningContent),
+                Vec::new(),
+            ),
+        )],
+    )
+}
+
+async fn run(provider: &OpenAiProvider) -> Vec<ProviderEvent> {
+    provider
+        .stream(replaying_conversation(provider))
+        .collect()
+        .await
+}
+
+#[tokio::test]
+async fn a_rejected_reasoning_field_is_dropped_before_effort_is_blamed() {
+    let server = FakeServer::start(vec![
+        (400, UNKNOWN_FIELD),
+        (200, SAYS_DONE),
+        (200, SAYS_DONE),
+    ])
+    .await;
+    let provider = provider(&server, "kimi-k2-thinking");
+
+    let events = run(&provider).await;
+
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::TextDelta("Done.".into()),
+            ProviderEvent::Done
+        ]
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0]["messages"][2]["reasoning_content"],
+        "The user wants a listing."
+    );
+    assert!(
+        requests[1]["messages"][2]
+            .get("reasoning_content")
+            .is_none()
+    );
+    assert_eq!(requests[1]["messages"][2]["content"], "Listing.");
+    assert_eq!(requests[1]["reasoning_effort"], "high");
+    assert!(replay_fallback::known_rejected(
+        &server.base_url,
+        "kimi-k2-thinking"
+    ));
+    assert!(!effort_fallback::known_unsupported(
+        &server.base_url,
+        "kimi-k2-thinking"
+    ));
+
+    // The next request to this model doesn't replay.
+    run(&provider).await;
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[2]["messages"][2]
+            .get("reasoning_content")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn when_effort_was_the_problem_the_effort_fallback_still_runs_and_replay_stays() {
+    let server =
+        FakeServer::start(vec![(400, NO_EFFORT), (400, NO_EFFORT), (200, SAYS_DONE)]).await;
+    let provider = provider(&server, "deepseek-reasoner");
+
+    let events = run(&provider).await;
+
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[1]["messages"][2]
+            .get("reasoning_content")
+            .is_none()
+    );
+    assert_eq!(requests[1]["reasoning_effort"], "high");
+    assert!(requests[2].get("reasoning_effort").is_none());
+    // Only the retry without effort succeeded: the reasoning wasn't the
+    // problem, so it is still sent next time.
+    assert!(effort_fallback::known_unsupported(
+        &server.base_url,
+        "deepseek-reasoner"
+    ));
+    assert!(!replay_fallback::known_rejected(
+        &server.base_url,
+        "deepseek-reasoner"
+    ));
+}
+
+#[tokio::test]
+async fn the_fallbacks_retry_at_most_twice() {
+    let server = FakeServer::start(vec![
+        (400, NO_EFFORT),
+        (400, NO_EFFORT),
+        (400, NO_EFFORT),
+        (200, SAYS_DONE),
+    ])
+    .await;
+    let provider = provider(&server, "deepseek-chat");
+
+    let events = run(&provider).await;
+
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(message)] if message.contains("400")),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn an_error_other_than_a_400_does_not_drop_the_reasoning() {
+    let server = FakeServer::start(vec![(401, r#"{"error":"bad key"}"#)]).await;
+    let provider = provider(&server, "deepseek-reasoner-401");
+
+    let events = run(&provider).await;
+
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(_)]),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert!(!replay_fallback::known_rejected(
+        &server.base_url,
+        "deepseek-reasoner-401"
+    ));
 }

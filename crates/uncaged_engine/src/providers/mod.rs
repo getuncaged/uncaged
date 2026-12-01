@@ -7,7 +7,11 @@
 mod acp;
 mod anthropic;
 mod effort_fallback;
+#[cfg(test)]
+#[path = "fake_server_tests.rs"]
+mod fake_server;
 mod openai;
+mod replay_fallback;
 mod sse;
 
 use futures::stream::BoxStream;
