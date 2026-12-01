@@ -799,6 +799,33 @@ impl AgentViewController {
         Ok(conversation_id)
     }
 
+    /// Turns an inline (long-running-command) agent view into the ordinary
+    /// chronological view of the same conversation, in place. For when the
+    /// command ends while the agent is still replying: the inline view hides
+    /// the conversation's turns, and with no agent view the reply isn't drawn
+    /// either. An in-place switch doesn't stop the conversation.
+    pub fn switch_inline_to_chronological(&mut self, ctx: &mut ModelContext<Self>) {
+        let AgentViewState::Active {
+            conversation_id,
+            origin,
+            display_mode: AgentViewDisplayMode::Inline,
+            ..
+        } = &self.agent_view_state
+        else {
+            return;
+        };
+        let (conversation_id, origin) = (*conversation_id, origin.clone());
+        self.exit_agent_view_internal(true, ctx);
+        if let Err(err) = self.enter_agent_view_internal(
+            Some(conversation_id),
+            origin,
+            AgentViewDisplayMode::Chronological,
+            ctx,
+        ) {
+            log::warn!("Could not switch the inline agent view to chronological: {err:?}");
+        }
+    }
+
     /// Exits the active agent view, if there is one.
     ///
     /// Uncaged: exiting is a mode switch, not a navigation -- it never asks for
