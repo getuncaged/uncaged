@@ -219,17 +219,40 @@ fn a_rejection_is_recorded_and_cleared_by_the_next_successful_refresh() {
             .effort_unsupported,
         ["qwen"]
     );
+    // A rejection kept under the server itself, with no connection known then.
+    modify_at(&path, |cache| {
+        cache.connections.insert(
+            server.to_string(),
+            CachedDiscovery {
+                server: server.to_string(),
+                effort_unsupported: vec!["qwen".to_string()],
+                ..Default::default()
+            },
+        );
+    })
+    .unwrap();
     modify_at(&path, |cache| {
         cache.record_success("lmstudio", server, vec![model("qwen", None)], 3)
     })
     .unwrap();
+    let cache = load_from(&path);
     assert!(
-        load_from(&path)
+        cache
             .entry("lmstudio", server)
             .unwrap()
             .effort_unsupported
             .is_empty()
     );
+    // Every entry for the server forgets it, so the model takes effort again.
+    assert!(
+        cache
+            .entry("custom-2", server)
+            .unwrap()
+            .effort_unsupported
+            .is_empty()
+    );
+    assert!(!cache.rejected(server, "qwen"));
+    assert!(!cache.effort_state(&conn).rejected);
 }
 
 #[test]

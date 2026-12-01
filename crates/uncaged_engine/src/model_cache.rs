@@ -259,7 +259,11 @@ impl ModelCache {
     }
 
     /// Record a successful discovery for connection `id` on `server`: its models
-    /// replace the old ones, the error and the effort rejections are cleared.
+    /// replace the old ones, and the error and the effort rejections are cleared.
+    /// A rejection is recorded on every entry for its server (see
+    /// [`Self::record_rejection`]), so it's cleared from all of them, the entry
+    /// kept under the server itself included; otherwise [`Self::rejected`] would
+    /// still find it.
     pub(crate) fn record_success(
         &mut self,
         id: &str,
@@ -267,6 +271,13 @@ impl ModelCache {
         models: Vec<ModelInfo>,
         at: u64,
     ) {
+        for entry in self
+            .connections
+            .values_mut()
+            .filter(|entry| entry.server == server)
+        {
+            entry.effort_unsupported.clear();
+        }
         self.connections.insert(
             id.to_string(),
             CachedDiscovery {
