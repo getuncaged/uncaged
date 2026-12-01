@@ -14,7 +14,7 @@
 
 use futures::StreamExt as _;
 
-use crate::config::{ProviderConfig, UncagedConfig};
+use crate::config::{AcpEffort, ProviderConfig, UncagedConfig};
 use crate::proto::api;
 
 const BASE_URL: &str = "http://127.0.0.1:1234/v1";
@@ -42,6 +42,9 @@ fn acp_config() -> UncagedConfig {
             command: vec!["claude-code-acp".to_string()],
             model: Some("sonnet".to_string()),
             effort: None,
+            effort_via: AcpEffort::ClaudeCodeOptions,
+            effort_levels: Vec::new(),
+            connection_id: None,
         },
     }
 }

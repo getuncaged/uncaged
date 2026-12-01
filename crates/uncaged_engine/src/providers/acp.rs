@@ -31,7 +31,9 @@ use tokio::process::Command;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::{Provider, ProviderEvent};
+use crate::acp_config::{self, AgentConfig};
 use crate::code_search;
+use crate::config::AcpEffort;
 use crate::model::{Conversation, NeutralMsg};
 
 /// A live CLI process plus the ACP session opened against it. Held across turns.
@@ -44,9 +46,16 @@ struct AcpSession {
     /// place (Claude Code files its sessions by folder).
     working_directory: Option<String>,
     /// The model and effort the session is running with, so a change in the menu can be
-    /// applied to the live session instead of waiting for the next spawn.
+    /// applied to the live session instead of waiting for the next spawn. For an agent
+    /// given its effort as a config option, `effort` is the value Uncaged set on its
+    /// thought-level option (`None`: left as the agent had it).
     model: Option<String>,
     effort: Option<String>,
+    /// The session config options the agent advertised, as of its latest answer.
+    config: AgentConfig,
+    /// The thought-level option's value when the session opened, put back when the
+    /// choice returns to Default.
+    initial_thought_level: Option<String>,
     /// Monotonic JSON-RPC request id — must keep climbing for the life of the
     /// session so responses can be matched unambiguously.
     next_id: u64,
@@ -72,6 +81,11 @@ fn slot_for(conversation_id: &str) -> SessionSlot {
 /// / `~/.local/bin` are invisible to it. Ask the user's login shell for the real
 /// PATH once (markers guard against noisy rc output) and reuse it for spawns.
 static USER_PATH: LazyLock<Option<String>> = LazyLock::new(|| {
+    // Tests spawn fake agents by absolute path and must not run the developer's shell
+    // profile.
+    if cfg!(test) {
+        return None;
+    }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
     // A Unix login-shell PATH probe; Windows has no login shell to ask, so the console-window
     // flash the lint guards against doesn't arise here.
@@ -114,8 +128,17 @@ pub struct AcpProvider {
     /// Passed to the agent at `session/new` (best-effort — agents that don't
     /// understand a model hint ignore it). `None` lets the CLI use its default.
     pub model: Option<String>,
-    /// Forwarded to Claude Code's Agent SDK options at `session/new`; other agents ignore it.
+    /// The effort; see `effort_via` for how it's sent.
     pub effort: Option<String>,
+    /// How the effort reaches the agent: Claude Code's Agent SDK options at
+    /// `session/new` (the level as resolved), or the agent's `thought_level` config
+    /// option (the saved choice, resolved against the levels the agent advertises).
+    pub effort_via: AcpEffort,
+    /// Manual levels that replace the agent's advertised ones (config option only).
+    pub effort_levels: Vec<String>,
+    /// The roster connection under which the agent's options are remembered for the
+    /// picker (config option only).
+    pub connection_id: Option<String>,
     /// The tab's agent-thread id; the key under which we keep the CLI session.
     pub conversation_id: String,
     /// The terminal's folder when the turn was sent. A new session starts there; a live
@@ -154,9 +177,11 @@ impl AcpProvider {
             *guard = Some(self.open_session(None, working_directory, tx).await?);
         }
 
-        // Effort is fixed when a session is created, so a changed effort reopens the session,
-        // resuming the same conversation so the agent keeps its context.
-        if let Some(session) = guard.as_ref()
+        // Claude Code's effort is fixed when a session is created, so a changed effort
+        // reopens the session, resuming the same conversation so the agent keeps its
+        // context. A config option is set on the live session below instead.
+        if self.effort_via == AcpEffort::ClaudeCodeOptions
+            && let Some(session) = guard.as_ref()
             && session.effort != self.effort
         {
             let resume = session.session_id.clone();
@@ -172,9 +197,14 @@ impl AcpProvider {
         let session = guard.as_mut().expect("session established above");
         if session.model != self.model {
             if let Some(model) = self.model.as_ref().filter(|m| !m.is_empty()) {
-                set_model(session, model, tx).await;
+                self.select_model(session, model, tx).await;
             }
             session.model = self.model.clone();
+        }
+
+        // After the model, whose change can change the levels the agent offers.
+        if self.effort_via == AcpEffort::ConfigOption {
+            self.apply_thought_level(session, tx).await;
         }
 
         // Reuse the live session for this turn. If the pipe breaks mid-turn,
@@ -265,8 +295,13 @@ impl AcpProvider {
             .and_then(code_search::acp_server_entry)
             .into_iter()
             .collect();
+        // Only Claude Code reads its effort here; every other agent gets a config option.
+        let claude_code_effort = self
+            .effort
+            .as_deref()
+            .filter(|_| self.effort_via == AcpEffort::ClaudeCodeOptions);
         let new_session =
-            new_session_params(&cwd, mcp_servers, self.effort.as_deref(), resume.as_deref());
+            new_session_params(&cwd, mcp_servers, claude_code_effort, resume.as_deref());
         send(&mut stdin, 2, "session/new", new_session).await?;
         let session = read_result(&mut lines, &mut stdin, 2, tx).await?;
         let session_id = session
@@ -274,6 +309,7 @@ impl AcpProvider {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let config = AgentConfig::parse(session.get("configOptions"));
 
         // Select the configured model. Agents that advertise `availableModels` in
         // the `session/new` result accept `session/set_model` (Claude Code's ids are
@@ -286,14 +322,111 @@ impl AcpProvider {
             session_id,
             working_directory,
             model: self.model.clone(),
-            effort: self.effort.clone(),
+            effort: claude_code_effort.map(str::to_string),
+            initial_thought_level: config
+                .thought_level
+                .as_ref()
+                .map(|option| option.current_value.clone()),
+            config,
             next_id: 3,
         };
+        self.remember_options(&session);
         if let Some(model) = self.model.as_ref().filter(|m| !m.is_empty()) {
-            set_model(&mut session, model, tx).await;
+            self.select_model(&mut session, model, tx).await;
         }
         Ok(session)
     }
+
+    /// Select `model` on a live session: through the agent's `model` config option when
+    /// it has one, else `session/set_model`. Claude Code keeps `session/set_model`.
+    /// Best-effort either way.
+    async fn select_model(
+        &self,
+        session: &mut AcpSession,
+        model: &str,
+        tx: &mpsc::UnboundedSender<ProviderEvent>,
+    ) {
+        let option = session
+            .config
+            .model
+            .as_ref()
+            .filter(|_| self.effort_via == AcpEffort::ConfigOption)
+            .map(|option| (option.id.clone(), option.current_value.clone()));
+        match option {
+            Some((_, current)) if current == model => {}
+            Some((config_id, _)) => {
+                set_config_option(session, &config_id, model, tx).await;
+                self.remember_options(session);
+            }
+            None => set_model(session, model, tx).await,
+        }
+    }
+
+    /// Bring the agent's thought-level option in line with the saved choice: set the
+    /// level when one is chosen, and put back the agent's own value when the choice
+    /// returns to Default on a session where a level was set. With Default on a new
+    /// session, or an agent without the option, nothing is sent.
+    async fn apply_thought_level(
+        &self,
+        session: &mut AcpSession,
+        tx: &mpsc::UnboundedSender<ProviderEvent>,
+    ) {
+        let Some(option) = session.config.thought_level.clone() else {
+            return;
+        };
+        let wanted =
+            acp_config::thought_level_value(&option, self.effort.as_deref(), &self.effort_levels);
+        if wanted == session.effort {
+            return;
+        }
+        let value = wanted
+            .clone()
+            .or_else(|| session.initial_thought_level.clone());
+        if let Some(value) = value {
+            set_config_option(session, &option.id, &value, tx).await;
+            self.remember_options(session);
+        }
+        // Set once, even if the agent refused it, so a refusal isn't repeated every turn.
+        session.effort = wanted;
+    }
+
+    /// Keep what the agent advertises for the picker, under the connection.
+    fn remember_options(&self, session: &AcpSession) {
+        if self.effort_via == AcpEffort::ConfigOption
+            && let Some(connection_id) = &self.connection_id
+        {
+            acp_config::remember(connection_id, &session.config);
+        }
+    }
+}
+
+/// Set a session config option (`session/set_config_option`), best effort, and take
+/// the agent's options from its answer, which lists them all as they now stand.
+async fn set_config_option(
+    session: &mut AcpSession,
+    config_id: &str,
+    value: &str,
+    tx: &mpsc::UnboundedSender<ProviderEvent>,
+) {
+    let id = session.next_id;
+    session.next_id += 1;
+    let params = set_config_option_params(&session.session_id, config_id, value);
+    if send(&mut session.stdin, id, "session/set_config_option", params)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    if let Ok(result) = read_result(&mut session.lines, &mut session.stdin, id, tx).await
+        && let Some(options) = result.get("configOptions")
+    {
+        session.config = AgentConfig::parse(Some(options));
+    }
+}
+
+/// The `session/set_config_option` params for a `select` option.
+fn set_config_option_params(session_id: &str, config_id: &str, value: &str) -> Value {
+    json!({ "sessionId": session_id, "configId": config_id, "value": value })
 }
 
 /// The `session/new` params. Claude Code's ACP adapter spreads

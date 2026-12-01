@@ -434,8 +434,9 @@ mod imp {
     /// `connection_id` (`None` for one not saved yet) from `preset` over `wire` to
     /// `base_url`, running `model` with `saved`, the manual levels typed so far and the
     /// send `style` chosen (a key; `None` follows the preset), would offer and send, with
-    /// what discovery learned about that model on that server. A connection that isn't
-    /// saved yet has discovered nothing.
+    /// what discovery learned about that model on that server, or, for a CLI agent, the
+    /// levels it advertised on that connection. A connection that isn't saved yet has
+    /// discovered nothing.
     pub fn effort_view(
         connection_id: Option<&str>,
         preset: &str,
@@ -447,11 +448,11 @@ mod imp {
         style: Option<&str>,
     ) -> EffortView {
         let model = model.trim();
+        let connection_id = connection_id.filter(|id| !id.is_empty());
         let discovered = connection_id
-            .filter(|id| !id.is_empty())
             .map(|id| uncaged_engine::load_model_cache().effort_for(id, wire, base_url, model))
             .unwrap_or_default();
-        effort_view_of(uncaged_engine::resolve_effort(
+        effort_view_of(uncaged_engine::resolve_known_effort(
             &uncaged_engine::EffortInputs {
                 wire,
                 preset,
@@ -463,6 +464,7 @@ mod imp {
                 rejected: discovered.rejected,
                 style: style.and_then(EffortStyle::from_key),
             },
+            connection_id.unwrap_or_default(),
         ))
     }
 

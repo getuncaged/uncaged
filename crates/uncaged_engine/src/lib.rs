@@ -26,6 +26,7 @@
 //! private), calls the model, and streams the result back as the `ResponseEvent`
 //! actions the UI renders.
 
+mod acp_config;
 mod catalog;
 mod code_search;
 mod config;
@@ -52,6 +53,7 @@ mod live_tests;
 #[cfg(test)]
 mod tests;
 
+pub use acp_config::resolve_effort as resolve_known_effort;
 pub use catalog::{
     CUSTOM_PRESET_ID, Group, PRESETS, Preset, Wire, allows_multiple as preset_allows_multiple,
     preset_by_id, presets_in,
@@ -60,7 +62,7 @@ pub use code_search::{
     SearchFn as CodeSearchFn, SearchRequest as CodeSearchRequest, start as start_code_search_server,
 };
 pub use config::{
-    ANTHROPIC_DEFAULT_BASE_URL, LMSTUDIO_DEFAULT_BASE_URL, OLLAMA_DEFAULT_BASE_URL,
+    ANTHROPIC_DEFAULT_BASE_URL, AcpEffort, LMSTUDIO_DEFAULT_BASE_URL, OLLAMA_DEFAULT_BASE_URL,
     OPENAI_DEFAULT_BASE_URL, OPENROUTER_DEFAULT_BASE_URL, ProviderConfig, UncagedConfig, active,
     config_path, reload, save,
 };

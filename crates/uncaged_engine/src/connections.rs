@@ -16,10 +16,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{Preset, Wire};
-use crate::config::{ProviderConfig, UncagedConfig};
+use crate::config::{AcpEffort, ProviderConfig, UncagedConfig};
 use crate::effort::{EffortInputs, EffortState};
 use crate::effort_style::EffortStyle;
-use crate::{catalog, config, effort, effort_style, model_cache};
+use crate::{acp_config, catalog, config, effort, effort_style, model_cache};
 
 const DEFAULT_MAX_TOKENS: u32 = 8192;
 
@@ -174,6 +174,32 @@ impl Connection {
         })
     }
 
+    /// Whether this connection's effort goes to its agent as an ACP session config
+    /// option: a CLI agent other than Claude Code (#79).
+    pub fn effort_via_config_option(&self) -> bool {
+        acp_config::uses_config_option(&self.wire, &self.preset)
+    }
+
+    /// This connection's effort as far as it's known now: for a CLI agent other than
+    /// Claude Code, with the levels its agent advertised at the connection's last
+    /// session ([`acp_config::resolve_effort`]).
+    pub fn known_effort_state(&self) -> EffortState {
+        acp_config::resolve_effort(
+            &EffortInputs {
+                wire: &self.wire,
+                preset: &self.preset,
+                base_url: &self.base_url,
+                model: &self.model,
+                saved: self.effort.as_deref(),
+                manual: &self.effort_levels,
+                discovered: None,
+                rejected: false,
+                style: self.effort_style,
+            },
+            &self.id,
+        )
+    }
+
     /// Project this connection onto the engine's single-provider config shape.
     ///
     /// The effort is the level resolved for the current model, with the levels
@@ -196,10 +222,23 @@ impl Connection {
                 effort: effort.clone(),
                 effort_style,
             },
+            // A CLI agent other than Claude Code resolves its choice against the levels
+            // it advertises when its session starts (#79).
+            "cli" if self.effort_via_config_option() => ProviderConfig::Acp {
+                command: self.cli_command.clone(),
+                model: Some(self.model.clone()).filter(|m| !m.trim().is_empty()),
+                effort: self.effort.clone(),
+                effort_via: AcpEffort::ConfigOption,
+                effort_levels: self.effort_levels.clone(),
+                connection_id: Some(self.id.clone()),
+            },
             "cli" => ProviderConfig::Acp {
                 command: self.cli_command.clone(),
                 model: Some(self.model.clone()).filter(|m| !m.trim().is_empty()),
                 effort,
+                effort_via: AcpEffort::ClaudeCodeOptions,
+                effort_levels: Vec::new(),
+                connection_id: None,
             },
             // openai_compatible and anything else.
             _ => ProviderConfig::OpenAiCompatible {
@@ -737,6 +776,8 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             command,
             model,
             effort,
+            effort_levels,
+            ..
         } => Connection {
             id: roster.unique_id("cli-agent"),
             preset: match_cli_preset(command).to_string(),
@@ -751,7 +792,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             cli_command: command.clone(),
             max_tokens: DEFAULT_MAX_TOKENS,
             effort: effort.clone(),
-            effort_levels: Vec::new(),
+            effort_levels: effort_levels.clone(),
             effort_style: None,
             needs_key: false,
             local: true,

@@ -80,7 +80,8 @@ pub struct EffortContext {
     /// "anthropic" | "openai_compatible" | "cli".
     pub wire: String,
     /// The saved connection being edited; `None` for a new one, which has no discovered
-    /// models yet. Its models can be refreshed from the editor.
+    /// models yet. Its models can be refreshed from the editor, and a CLI agent's levels
+    /// are the ones it advertised on this connection.
     pub connection_id: Option<String>,
 }
 

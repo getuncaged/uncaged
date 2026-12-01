@@ -249,3 +249,35 @@ fn the_editor_says_when_models_were_last_refreshed() {
     };
     assert_eq!(days.describe(now), "Models last refreshed 3 days ago.");
 }
+
+#[test]
+fn claude_code_keeps_its_built_in_levels() {
+    let view = effort_view(
+        Some("claude-code"),
+        "claude-code",
+        "cli",
+        "",
+        "sonnet",
+        Some("max"),
+        &[],
+        None,
+    );
+    assert_eq!(levels(&view), ["Low", "Medium", "High", "Max"]);
+    assert_eq!(view.effective.as_deref(), Some("max"));
+}
+
+#[test]
+fn another_cli_agent_has_no_levels_before_its_first_session() {
+    let view = effort_view(
+        Some("codex-never-run"),
+        "codex",
+        "cli",
+        "",
+        "gpt-5-codex",
+        Some("high"),
+        &[],
+        None,
+    );
+    assert!(view.levels.is_empty());
+    assert!(!view.offered());
+}
