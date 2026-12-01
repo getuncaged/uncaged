@@ -135,7 +135,14 @@ jobs:
         with:
           tool: cargo-nextest
 
+      # The engine (crates/uncaged_engine) turns the client protocol into model
+      # calls; most contributor work lands there. Its tests are quick, so they
+      # run first, and the app's tests still run if they fail.
+      - name: cargo nextest (uncaged_engine)
+        run: cargo nextest run -p uncaged_engine --no-fail-fast
+
       - name: cargo nextest (uncaged lib)
+        if: success() || failure()
         env:
           DISABLE_AUTO_UPDATE: "true"
         run: cargo nextest run -p uncaged --lib --no-fail-fast
