@@ -34,6 +34,7 @@ mod effort;
 mod engine;
 mod fsutil;
 mod model;
+mod model_cache;
 mod models;
 mod proto;
 mod providers;
@@ -74,6 +75,9 @@ pub use effort::{
     label as effort_label, parse_levels as parse_effort_levels, resolve as resolve_effort,
 };
 pub use engine::{EngineStream, run_turn};
+pub use model_cache::{
+    DiscoveredEffort, DiscoveryStatus, ModelCache, load as load_model_cache, merged_models,
+};
 pub use models::discover as discover_models;
 
 /// Whether the local engine is currently active (enabled with a valid backend).

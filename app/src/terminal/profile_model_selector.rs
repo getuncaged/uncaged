@@ -390,11 +390,13 @@ impl ProfileModelSelector {
     }
 
     /// Ask the active connection's provider which models it serves, in the background, and
-    /// rebuild the menu with them if it is still open when the answer arrives.
+    /// rebuild the menu with them if it is still open when the answer arrives. Only when
+    /// they were never asked for this connection's server: saving or activating a
+    /// connection, and the editor's Refresh models button, refresh them after that.
     fn discover_uncaged_models(&mut self, ctx: &mut ViewContext<Self>) {
         let Some(id) = crate::uncaged::connections()
             .into_iter()
-            .find(|c| c.is_active && c.wire != "cli")
+            .find(|c| c.is_active && c.wire != "cli" && !c.discovery.attempted())
             .map(|c| c.id)
         else {
             return;
@@ -466,13 +468,21 @@ impl ProfileModelSelector {
                     clickable: false,
                     right_side_fields: None,
                 };
+                // Also shown for a single model when it rejected effort, so the menu can
+                // say so.
                 let show_models = conn.models.len() > 1
-                    || (conn.models.len() == 1 && conn.models[0] != conn.model);
+                    || (conn.models.len() == 1 && conn.models[0] != conn.model)
+                    || !conn.effort_unsupported_models.is_empty();
                 if show_models {
                     items.push(section_header("Model"));
                     for model in &conn.models {
                         let is_current = model == &conn.model;
-                        let mut model_fields = MenuItemFields::new(format!("    {model}"))
+                        let label = if conn.effort_unsupported_models.contains(model) {
+                            format!("    {model} · {}", crate::uncaged::EFFORT_UNSUPPORTED_LABEL)
+                        } else {
+                            format!("    {model}")
+                        };
+                        let mut model_fields = MenuItemFields::new(label)
                             .with_override_text_color(sub_color)
                             .with_on_select_action(
                                 ProfileModelSelectorAction::SelectUncagedModel {

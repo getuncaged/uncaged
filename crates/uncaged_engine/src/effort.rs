@@ -9,7 +9,8 @@
 //!
 //! The levels a model offers come from, in order:
 //!   1. the connection's manual **Effort levels** field;
-//!   2. levels discovered from the provider (added by #76, #78 and #79);
+//!   2. levels discovered from the provider ([`crate::model_cache`]; #76, and
+//!      later #78 and #79);
 //!   3. the built-in table for the preset ([`crate::catalog::builtin_effort_levels`]).
 //!
 //! Whether a level is actually sent is decided later, where the request is built,
@@ -147,9 +148,11 @@ pub struct EffortInputs<'a> {
     /// The manual **Effort levels** field. Non-empty overrides everything else.
     pub manual: &'a [String],
     /// Levels discovered from the provider for `model`. `None` when nothing was
-    /// discovered (always, until discovery lands); `Some(&[])` when the provider
-    /// said the model has none.
+    /// discovered; `Some(&[])` when the provider said the model has none.
     pub discovered: Option<&'a [String]>,
+    /// The model rejected the effort parameter since its models were last
+    /// refreshed, so requests leave effort out (product invariant 10).
+    pub rejected: bool,
 }
 
 /// A connection's effort, resolved for its current model.
@@ -168,6 +171,9 @@ pub struct EffortState {
     pub adjusted: bool,
     /// The replay gate keeps `effective` out of the request for this model.
     pub held_back: bool,
+    /// The model rejected the effort parameter since its models were last
+    /// refreshed: requests to it leave effort out until the next refresh.
+    pub rejected: bool,
 }
 
 /// The current model's levels and where they came from: the manual field, then
@@ -210,6 +216,7 @@ pub fn resolve(inputs: &EffortInputs) -> EffortState {
         effective,
         adjusted,
         held_back,
+        rejected: inputs.rejected,
     }
 }
 

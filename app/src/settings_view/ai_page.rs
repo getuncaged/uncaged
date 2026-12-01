@@ -1872,6 +1872,7 @@ impl AISettingsPageView {
             EffortContext {
                 preset: conn.preset.clone(),
                 wire: conn.wire.clone(),
+                connection_id: Some(conn.id.clone()).filter(|id| !id.is_empty()),
             },
             conn.effort.saved.clone(),
             &conn.manual_effort_levels,

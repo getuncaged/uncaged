@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{Preset, Wire};
 use crate::config::{ProviderConfig, UncagedConfig};
 use crate::effort::{EffortInputs, EffortState};
+use crate::model_cache;
 use crate::{catalog, config, effort};
 
 const DEFAULT_MAX_TOKENS: u32 = 8192;
@@ -140,8 +141,10 @@ impl Connection {
 
     /// This connection's effort, resolved for its current model: the levels it
     /// offers, the level to send and whether the saved choice was stepped down.
-    /// `discovered` is what the provider reported for the model, if anything.
-    pub fn effort_state(&self, discovered: Option<&[String]>) -> EffortState {
+    /// `discovered` is what the provider reported for the model, if anything, and
+    /// `rejected` whether the model rejected effort since the last refresh. The
+    /// [model cache](crate::model_cache::ModelCache::effort_state) fills both in.
+    pub fn effort_state(&self, discovered: Option<&[String]>, rejected: bool) -> EffortState {
         effort::resolve(&EffortInputs {
             wire: &self.wire,
             preset: &self.preset,
@@ -150,17 +153,18 @@ impl Connection {
             saved: self.effort.as_deref(),
             manual: &self.effort_levels,
             discovered,
+            rejected,
         })
     }
 
     /// Project this connection onto the engine's single-provider config shape.
     ///
-    /// The effort is the level resolved for the current model (nothing when the
-    /// model supports none); the replay gate is applied later, where each
-    /// request is built.
+    /// The effort is the level resolved for the current model, with the levels
+    /// discovery reported (nothing when the model supports none); the replay
+    /// gate and recorded rejections are applied later, where each request is
+    /// built.
     pub fn to_provider(&self) -> ProviderConfig {
-        // Discovered levels join here once discovery lands (#76, #78, #79).
-        let effort = self.effort_state(None).effective;
+        let effort = model_cache::load().effort_state(self).effective;
         match self.wire.as_str() {
             "anthropic" => ProviderConfig::Anthropic {
                 api_key: self.api_key.clone().unwrap_or_default(),
@@ -561,7 +565,7 @@ fn first_free(base: &str, sep: &str, taken: impl Fn(&str) -> bool) -> String {
 /// Whether two base URLs point at the same server: equal scheme, host and port
 /// (default ports normalized). A URL that doesn't parse never matches, so a
 /// stored key is dropped rather than risked.
-fn same_server(a: &str, b: &str) -> bool {
+pub(crate) fn same_server(a: &str, b: &str) -> bool {
     let origin = |url: &str| reqwest::Url::parse(url.trim()).ok().map(|u| u.origin());
     let (Some(a), Some(b)) = (origin(a), origin(b)) else {
         return false;
@@ -631,6 +635,18 @@ fn project(roster: &Roster) -> anyhow::Result<()> {
         }),
         _ => config::disable(),
     }
+}
+
+/// Re-project connection `id` into `engine.json` if it's the active one, after
+/// discovery changed what its model supports. Reads the roster under its lock
+/// but never writes it.
+pub(crate) fn reproject_if_active(id: &str) -> anyhow::Result<()> {
+    let _lock = crate::fsutil::FileLock::acquire(&roster_path())?;
+    let roster = read()?;
+    if roster.active_id.as_deref() == Some(id) {
+        project(&roster)?;
+    }
+    Ok(())
 }
 
 /// Best-effort reconstruction of a roster [`Connection`] from an existing

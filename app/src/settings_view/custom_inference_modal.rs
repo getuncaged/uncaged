@@ -21,7 +21,7 @@ use crate::editor::{
 };
 use crate::modal::{Modal, ModalViewState};
 use crate::ui_components::icons::Icon;
-use crate::uncaged::{EffortView, DEFAULT_EFFORT_LABEL};
+use crate::uncaged::{DiscoveryView, EffortView, DEFAULT_EFFORT_LABEL};
 use crate::view_components::action_button::{ActionButton, DangerSecondaryTheme};
 use crate::view_components::{Dropdown, DropdownItem};
 
@@ -72,6 +72,9 @@ pub struct EffortContext {
     pub preset: String,
     /// "anthropic" | "openai_compatible" | "cli".
     pub wire: String,
+    /// The saved connection being edited; `None` for a new one, which has no discovered
+    /// models yet. Its models can be refreshed from the editor.
+    pub connection_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +86,8 @@ pub enum CustomEndpointModalAction {
     RemoveEndpoint,
     /// Choose an effort level; `None` is Default.
     SelectEffort(Option<String>),
+    /// Ask the saved connection's provider for its models and their levels again.
+    RefreshModels,
 }
 
 /// What kind of backend this modal is editing. The same form serves both an
@@ -129,6 +134,11 @@ pub struct CustomEndpointModal {
     effort_choice: Option<String>,
     /// The effort resolved for the fields as they stand.
     effort: EffortView,
+    refresh_models_mouse_state: MouseStateHandle,
+    /// When the edited connection's models were last discovered, or why that failed.
+    discovery: DiscoveryView,
+    /// A **Refresh models** request is running.
+    refreshing_models: bool,
 }
 
 impl CustomEndpointModal {
@@ -305,6 +315,9 @@ impl CustomEndpointModal {
             effort_context: None,
             effort_choice: None,
             effort: EffortView::default(),
+            refresh_models_mouse_state: Default::default(),
+            discovery: DiscoveryView::default(),
+            refreshing_models: false,
         }
     }
 
@@ -449,6 +462,12 @@ impl CustomEndpointModal {
         manual_levels: &[String],
         ctx: &mut ViewContext<Self>,
     ) {
+        self.discovery = context
+            .connection_id
+            .as_deref()
+            .map(crate::uncaged::discovery)
+            .unwrap_or_default();
+        self.refreshing_models = false;
         self.effort_context = Some(context);
         self.effort_choice = choice;
         let text = crate::uncaged::format_effort_levels(manual_levels);
@@ -477,6 +496,7 @@ impl CustomEndpointModal {
             &self.effort_levels_editor.as_ref(ctx).buffer_text(ctx),
         );
         let effort = crate::uncaged::effort_view(
+            context.connection_id.as_deref(),
             &context.preset,
             &context.wire,
             &base_url,
@@ -521,10 +541,69 @@ impl CustomEndpointModal {
         self.refresh_effort(ctx);
     }
 
+    /// The saved connection whose models **Refresh models** asks for, if the editor is
+    /// open on one that has an API to ask (a CLI agent picks its own models).
+    fn refreshable_connection(&self) -> Option<&str> {
+        if self.kind != EndpointKind::Api {
+            return None;
+        }
+        self.effort_context
+            .as_ref()?
+            .connection_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Ask the saved connection's provider for its models and levels, off the UI thread,
+    /// then show the outcome and the levels it found.
+    fn refresh_models(&mut self, ctx: &mut ViewContext<Self>) {
+        if self.refreshing_models {
+            return;
+        }
+        let Some(id) = self.refreshable_connection().map(str::to_string) else {
+            return;
+        };
+        self.refreshing_models = true;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::uncaged::discover_models(&id));
+        });
+        ctx.spawn(rx, |me, result, ctx| {
+            if let Ok(Err(err)) = result {
+                log::info!("Uncaged: couldn't refresh models: {err}");
+            }
+            me.refreshing_models = false;
+            // The editor may have moved to another connection meanwhile; show its state.
+            me.discovery = me
+                .refreshable_connection()
+                .map(crate::uncaged::discovery)
+                .unwrap_or_default();
+            me.refresh_effort(ctx);
+            ctx.notify();
+        });
+        ctx.notify();
+    }
+
+    /// The line beside **Refresh models**: when the models were last refreshed, and the
+    /// failure if the latest refresh failed.
+    fn discovery_note(&self) -> String {
+        if self.refreshing_models {
+            return "Refreshing models…".to_string();
+        }
+        self.discovery.describe(crate::uncaged::unix_now())
+    }
+
     /// The note under the effort control: why a choice isn't sent as chosen, how to add
     /// levels, or what changing effort costs.
     fn effort_note(&self) -> String {
         let effort = &self.effort;
+        if effort.rejected {
+            return format!(
+                "This model {}: it rejected the effort parameter, so requests go without it. \
+                 Refreshing models clears this.",
+                crate::uncaged::EFFORT_UNSUPPORTED_LABEL
+            );
+        }
         if effort.levels.is_empty() {
             return "This model has no known effort levels. Add them under Effort levels to choose one."
                 .to_string();
@@ -602,6 +681,8 @@ impl CustomEndpointModal {
         self.effort_context = None;
         self.effort_choice = None;
         self.effort = EffortView::default();
+        self.discovery = DiscoveryView::default();
+        self.refreshing_models = false;
     }
 
     /// Re-applies theme-derived text colors to every editor in the modal.
@@ -1183,6 +1264,55 @@ impl View for CustomEndpointModal {
                 .with_margin_bottom(24.)
                 .finish(),
             );
+
+            // Refresh models: ask the saved connection's provider again (#76).
+            if self.refreshable_connection().is_some() {
+                let mut refresh_button = appearance
+                    .ui_builder()
+                    .button(
+                        ButtonVariant::Secondary,
+                        self.refresh_models_mouse_state.clone(),
+                    )
+                    .with_text_label("Refresh models".to_string())
+                    .with_style(UiComponentStyles {
+                        font_size: Some(14.),
+                        padding: Some(Coords::uniform(6.).left(8.).right(8.)),
+                        ..Default::default()
+                    });
+                if self.refreshing_models {
+                    refresh_button = refresh_button.disabled();
+                }
+                column.add_child(
+                    Container::new(
+                        refresh_button
+                            .build()
+                            .on_click(move |ctx, _, _| {
+                                ctx.dispatch_typed_action(CustomEndpointModalAction::RefreshModels);
+                            })
+                            .finish(),
+                    )
+                    .with_margin_bottom(4.)
+                    .finish(),
+                );
+                column.add_child(
+                    Container::new(
+                        ConstrainedBox::new(
+                            Text::new(
+                                self.discovery_note(),
+                                appearance.ui_font_family(),
+                                LABEL_FONT_SIZE,
+                            )
+                            .with_color(theme.nonactive_ui_text_color().into())
+                            .soft_wrap(true)
+                            .finish(),
+                        )
+                        .with_width(INPUT_WIDTH)
+                        .finish(),
+                    )
+                    .with_margin_bottom(24.)
+                    .finish(),
+                );
+            }
         }
 
         // Bottom buttons row
@@ -1339,6 +1469,7 @@ impl TypedActionView for CustomEndpointModal {
             CustomEndpointModalAction::SelectEffort(effort) => {
                 self.select_effort(effort.clone(), ctx)
             }
+            CustomEndpointModalAction::RefreshModels => self.refresh_models(ctx),
         }
     }
 }
