@@ -190,6 +190,15 @@ done
             FakeAgent { dir }
         }
 
+        /// Change what the agent answers to `session/set_config_option` from now on.
+        fn answer_set_config_option(&self, config_options: Value) {
+            std::fs::write(
+                self.dir.path().join("set_config_option.json"),
+                json!({ "configOptions": config_options }).to_string(),
+            )
+            .unwrap();
+        }
+
         fn path(&self, name: &str) -> String {
             self.dir.path().join(name).to_string_lossy().into_owned()
         }
@@ -382,6 +391,46 @@ done
             acp_config::advertised("acp-tests-gemini"),
             Advertised::NoLevels
         );
+    }
+
+    /// [`codex_like_options`] with the model and thought level the agent reports.
+    fn codex_like_options_at(model: &str, thought_level: &str) -> Value {
+        let mut options = codex_like_options();
+        options[0]["currentValue"] = json!(model);
+        options[1]["currentValue"] = json!(thought_level);
+        options
+    }
+
+    #[tokio::test]
+    async fn a_level_the_agent_reset_is_set_again_but_a_refusal_is_not_repeated() {
+        let agent = FakeAgent::new(codex_like_options());
+        agent.answer_set_config_option(codex_like_options_at("gpt-5-codex", "high"));
+        let turns = Turns::new("acp-tests-agent-reset");
+        let on_codex = AcpProvider {
+            model: Some("gpt-5-codex".into()),
+            ..provider(&agent, AcpEffort::ConfigOption, Some("high"))
+        };
+        turns.run(&on_codex).await;
+        // Unchanged, and the agent still reports it: not sent again.
+        turns.run(&on_codex).await;
+
+        // Switching the model resets the agent's level to its default.
+        agent.answer_set_config_option(codex_like_options_at("gpt-5", "default"));
+        let on_gpt5 = AcpProvider {
+            model: Some("gpt-5".into()),
+            ..on_codex.clone()
+        };
+        turns.run(&on_gpt5).await;
+        // The agent keeps reporting its default (it refused the level): the level
+        // isn't sent again every turn.
+        turns.run(&on_gpt5).await;
+
+        let values: Vec<Value> = agent
+            .params_of("session/set_config_option")
+            .into_iter()
+            .map(|params| params["value"].clone())
+            .collect();
+        assert_eq!(values, [json!("high"), json!("gpt-5"), json!("high")]);
     }
 
     #[tokio::test]

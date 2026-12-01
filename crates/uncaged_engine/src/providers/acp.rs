@@ -57,6 +57,10 @@ struct AcpSession {
     /// choice returns to Default. `None` when the agent didn't report one: then
     /// nothing is put back.
     initial_thought_level: Option<String>,
+    /// The thought-level option's value as the agent reported it after Uncaged last
+    /// applied the level (or when the session opened). A different value later means
+    /// the agent changed it by itself, e.g. after a model change.
+    thought_level_seen: Option<String>,
     /// Monotonic JSON-RPC request id — must keep climbing for the life of the
     /// session so responses can be matched unambiguously.
     next_id: u64,
@@ -328,6 +332,10 @@ impl AcpProvider {
                 .thought_level
                 .as_ref()
                 .and_then(|option| option.current_value.clone()),
+            thought_level_seen: config
+                .thought_level
+                .as_ref()
+                .and_then(|option| option.current_value.clone()),
             config,
             next_id: 3,
         };
@@ -368,7 +376,9 @@ impl AcpProvider {
     /// Bring the agent's thought-level option in line with the saved choice: set the
     /// level when one is chosen, and put back the agent's own value when the choice
     /// returns to Default on a session where a level was set. With Default on a new
-    /// session, or an agent without the option, nothing is sent.
+    /// session, or an agent without the option, nothing is sent. A level already set
+    /// is set again only when the agent has since reported another value by itself
+    /// (it reset it, e.g. after a model change); a refused level isn't repeated.
     async fn apply_thought_level(
         &self,
         session: &mut AcpSession,
@@ -379,7 +389,11 @@ impl AcpProvider {
         };
         let wanted =
             acp_config::thought_level_value(&option, self.effort.as_deref(), &self.effort_levels);
-        if wanted == session.effort {
+        let reported = option.current_value.clone();
+        let reset_by_agent = wanted.is_some()
+            && reported != session.thought_level_seen
+            && reported != wanted;
+        if wanted == session.effort && !reset_by_agent {
             return;
         }
         let value = wanted
@@ -391,6 +405,11 @@ impl AcpProvider {
         }
         // Set once, even if the agent refused it, so a refusal isn't repeated every turn.
         session.effort = wanted;
+        session.thought_level_seen = session
+            .config
+            .thought_level
+            .as_ref()
+            .and_then(|option| option.current_value.clone());
     }
 
     /// Keep what the agent advertises for the picker, under the connection.
