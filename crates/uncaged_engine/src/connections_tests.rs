@@ -163,6 +163,7 @@ fn cli_connection(preset: &str, command: &str, effort: Option<&str>) -> connecti
         max_tokens: 8192,
         effort: effort.map(str::to_string),
         effort_levels: vec![],
+        effort_style: None,
         needs_key: false,
         local: true,
     }
