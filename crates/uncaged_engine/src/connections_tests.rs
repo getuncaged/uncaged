@@ -29,7 +29,12 @@ fn isolate() -> PathBuf {
         std::env::set_var("UNCAGED_CONNECTIONS", dir.join("connections.json"));
         // Make sure a stray UNCAGED_* provider override in the environment can't
         // leak into these tests.
-        for k in ["UNCAGED_PROVIDER", "UNCAGED_ENABLED", "UNCAGED_API_KEY"] {
+        for k in [
+            "UNCAGED_PROVIDER",
+            "UNCAGED_ENABLED",
+            "UNCAGED_API_KEY",
+            "UNCAGED_MODEL_CACHE",
+        ] {
             std::env::remove_var(k);
         }
     }
@@ -508,7 +513,7 @@ fn a_model_switch_keeps_the_choice_and_projects_the_step_down() {
     assert_eq!(conn.base_url, "https://api.openai.com/v1");
     assert_eq!(conn.api_key.as_deref(), Some("sk-test"));
     assert_eq!(projected_effort().as_deref(), Some("high"));
-    let state = conn.effort_state(None);
+    let state = conn.effort_state(None, false);
     assert!(state.adjusted);
 
     // A model with no known levels sends nothing; switching back restores the choice.
@@ -538,7 +543,7 @@ fn a_held_back_level_is_still_projected_for_the_request_builder_to_gate() {
     let state = connections::load()
         .get(&added.id)
         .unwrap()
-        .effort_state(None);
+        .effort_state(None, false);
     assert!(state.held_back);
 }
 
@@ -794,7 +799,7 @@ fn openrouter_sends_the_reasoning_object_by_default() {
     assert_eq!(projected_effort().as_deref(), Some("high"));
     // No live check of the reasoning object is recorded, so the request builder
     // holds it back.
-    assert!(conn.effort_state(None).held_back);
+    assert!(conn.effort_state(None, false).held_back);
 }
 
 #[test]
@@ -809,7 +814,7 @@ fn a_custom_endpoint_can_be_set_to_never_send_effort() {
     let conn = connections::load().get(&added.id).unwrap().clone();
     assert_eq!(conn.effort_style, Some(EffortStyle::Never));
     assert_eq!(projected_style(), Some(EffortStyle::Never));
-    let state = conn.effort_state(None);
+    let state = conn.effort_state(None, false);
     assert_eq!(state.style, Some(EffortStyle::Never));
     assert!(
         !state.held_back,
@@ -886,6 +891,57 @@ fn a_malformed_effort_style_falls_back_to_the_presets_on_its_own() {
     );
 }
 
+// ── the model cache (#76) ───────────────────────────────────────────────────
+
+#[test]
+fn a_rejection_goes_to_the_model_cache_and_never_to_the_roster() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let added = connections::add_configured(
+        "openai",
+        fields(
+            "OpenAI".into(),
+            "https://api.openai.com/v1".into(),
+            "gpt-4o".into(),
+            Some("sk-test".into()),
+            vec![],
+        ),
+    )
+    .unwrap();
+    let roster_before = std::fs::read(dir.join("connections.json")).unwrap();
+
+    // As the provider records it after a 400 naming the parameter.
+    crate::model_cache::record_effort_rejection("https://api.openai.com/v1/", "gpt-4o");
+
+    assert_eq!(
+        crate::model_cache::cache_path(),
+        dir.join("model_cache.json"),
+        "the cache sits next to the roster"
+    );
+    assert!(crate::model_cache::effort_rejected(
+        "https://api.openai.com/v1",
+        "gpt-4o"
+    ));
+    assert!(!crate::model_cache::effort_rejected(
+        "https://api.openai.com/v1",
+        "gpt-5"
+    ));
+    let cache = crate::model_cache::load();
+    assert_eq!(
+        cache
+            .entry(&added.id, "https://api.openai.com/v1")
+            .unwrap()
+            .effort_unsupported,
+        ["gpt-4o"]
+    );
+    let conn = connections::load().get(&added.id).unwrap().clone();
+    assert!(cache.effort_state(&conn).rejected);
+    assert_eq!(
+        std::fs::read(dir.join("connections.json")).unwrap(),
+        roster_before
+    );
+}
+
 #[test]
 fn a_seeding_engine_json_keeps_a_style_that_differs_from_the_presets() {
     let _guard = ENV_LOCK.lock().unwrap();
@@ -907,4 +963,59 @@ fn a_seeding_engine_json_keeps_a_style_that_differs_from_the_presets() {
     let conn = seeded.active().unwrap();
     assert_eq!(conn.preset, "openrouter");
     assert_eq!(conn.effort_style, Some(EffortStyle::Never));
+}
+
+#[test]
+fn discovered_levels_are_projected_without_rewriting_the_roster() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let mut edit = fields(
+        "Claude".into(),
+        String::new(),
+        "claude-new".into(),
+        Some("sk-ant-test".into()),
+        vec![],
+    );
+    edit.effort = Some("max".into());
+    let added = connections::add_configured("anthropic", edit).unwrap();
+    assert!(added.active);
+    assert_eq!(
+        projected_effort().as_deref(),
+        Some("max"),
+        "the built-in table"
+    );
+    let roster_before = std::fs::read(dir.join("connections.json")).unwrap();
+
+    let server = crate::model_cache::server_key("anthropic", "");
+    crate::model_cache::modify_at(&crate::model_cache::cache_path(), |cache| {
+        cache.record_success(
+            &added.id,
+            &server,
+            vec![crate::model_cache::ModelInfo {
+                id: "claude-new".into(),
+                effort: Some(crate::model_cache::EffortSpec {
+                    levels: vec!["low".into(), "medium".into(), "high".into()],
+                    ..Default::default()
+                }),
+            }],
+            1,
+        )
+    })
+    .unwrap();
+    connections::reproject_if_active(&added.id).unwrap();
+
+    assert_eq!(projected_effort().as_deref(), Some("high"));
+    assert_eq!(
+        std::fs::read(dir.join("connections.json")).unwrap(),
+        roster_before
+    );
+    // The saved choice is kept.
+    assert_eq!(
+        connections::load()
+            .get(&added.id)
+            .unwrap()
+            .effort
+            .as_deref(),
+        Some("max")
+    );
 }

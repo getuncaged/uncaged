@@ -35,6 +35,7 @@ mod effort_style;
 mod engine;
 mod fsutil;
 mod model;
+mod model_cache;
 mod models;
 mod proto;
 mod providers;
@@ -76,6 +77,9 @@ pub use effort::{
 };
 pub use effort_style::EffortStyle;
 pub use engine::{EngineStream, run_turn};
+pub use model_cache::{
+    DiscoveredEffort, DiscoveryStatus, ModelCache, load as load_model_cache, merged_models,
+};
 pub use models::discover as discover_models;
 
 /// Whether the local engine is currently active (enabled with a valid backend).

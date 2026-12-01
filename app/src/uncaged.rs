@@ -44,10 +44,10 @@ pub struct ConnectionView {
     /// A short host/endpoint label for the row subtitle.
     pub endpoint: String,
     pub model: String,
-    /// The selectable models for this connection's platform (from the preset),
-    /// for the inline model menu. Always includes the active `model` so the
-    /// menu can show it even when the preset list is empty (locally-discovered
-    /// or custom endpoints).
+    /// The selectable models for this connection, for the inline model menu: the
+    /// preset's list plus the ones the provider reported, without duplicates.
+    /// Always includes the active `model` so the menu can show it even when both
+    /// are empty (custom endpoints).
     pub models: Vec<String>,
     pub cli_command: Vec<String>,
     /// The connection's effort, resolved for its current model.
@@ -57,6 +57,11 @@ pub struct ConnectionView {
     /// How effort is sent, when the connection changed it from its preset's (an
     /// [`EffortStyleOption::key`]); `None` follows the preset.
     pub effort_style: Option<String>,
+    /// The models of `models` that rejected the effort parameter since the last
+    /// refresh; the menu marks them as not supporting effort.
+    pub effort_unsupported_models: Vec<String>,
+    /// When the connection's models were last discovered, or why that failed.
+    pub discovery: DiscoveryView,
     pub needs_key: bool,
     pub local: bool,
     /// "Ready" | "Needs key" | "Incomplete".
@@ -89,13 +94,17 @@ pub struct EffortView {
     pub held_back: bool,
     /// The connection is set to never send effort (#75).
     pub never_sent: bool,
+    /// The model rejected the effort parameter since its models were last refreshed, so
+    /// requests to it carry none (#76).
+    pub rejected: bool,
 }
 
 impl EffortView {
     /// Whether the picker offers an effort menu: the model has known levels, and effort
-    /// is sent to it (not held back, and the connection doesn't say never).
+    /// is sent to it (not held back, the connection doesn't say never, and the model
+    /// hasn't rejected it).
     pub fn offered(&self) -> bool {
-        !self.levels.is_empty() && !self.held_back && !self.never_sent
+        !self.levels.is_empty() && !self.held_back && !self.never_sent && !self.rejected
     }
 
     /// The label of a level value, or "Default" for `None`.
@@ -114,6 +123,64 @@ impl EffortView {
 
 /// How Default (send nothing) shows in the picker and editor.
 pub const DEFAULT_EFFORT_LABEL: &str = "Default";
+
+/// How a model that rejected effort is marked in the picker and editor.
+pub const EFFORT_UNSUPPORTED_LABEL: &str = "doesn't support effort";
+
+/// Model discovery's state for one connection, as the editor shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiscoveryView {
+    /// When discovery last succeeded, in seconds since the Unix epoch.
+    pub last_success: Option<u64>,
+    /// Why the latest attempt failed, if it did.
+    pub failure: Option<String>,
+}
+
+impl DiscoveryView {
+    /// Whether discovery has run for the connection's current server at all.
+    pub fn attempted(&self) -> bool {
+        self.last_success.is_some() || self.failure.is_some()
+    }
+
+    /// The editor's line about it at time `now` (seconds since the Unix epoch): when
+    /// the models were last refreshed, and the failure if the latest attempt failed.
+    pub fn describe(&self, now: u64) -> String {
+        let last = match self.last_success {
+            Some(at) => format!(
+                "Models last refreshed {}.",
+                time_ago(now.saturating_sub(at))
+            ),
+            None => "Models haven't been refreshed yet.".to_string(),
+        };
+        match &self.failure {
+            Some(failure) => {
+                let failure = failure.trim().trim_end_matches('.');
+                format!("Couldn't refresh models: {failure}. {last}")
+            }
+            None => last,
+        }
+    }
+}
+
+/// "just now", "5 minutes ago", "1 hour ago", "3 days ago".
+fn time_ago(seconds: u64) -> String {
+    let (count, unit) = match seconds {
+        0..60 => return "just now".to_string(),
+        60..3_600 => (seconds / 60, "minute"),
+        3_600..86_400 => (seconds / 3_600, "hour"),
+        _ => (seconds / 86_400, "day"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural} ago")
+}
+
+/// The current time in seconds since the Unix epoch, for [`DiscoveryView::describe`].
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
 
 /// The fields the connection editor saves.
 #[derive(Clone, Debug, Default)]
@@ -149,13 +216,6 @@ pub struct EffortStyleOption {
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-
-/// Model lists the providers reported, by connection id. Filled by [`discover_models`]; read
-/// when building each [`ConnectionView`].
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
-static DISCOVERED_MODELS: std::sync::LazyLock<
-    Mutex<std::collections::HashMap<String, Vec<String>>>,
-> = std::sync::LazyLock::new(Default::default);
 
 use uncaged_core::ui::icons::Icon;
 
@@ -236,11 +296,19 @@ pub fn set_engine_active_for_test(active: Option<bool>) {
 // ── native implementation ───────────────────────────────────────────────────
 #[cfg(not(target_family = "wasm"))]
 mod imp {
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, Mutex};
+
     use uncaged_engine::EffortStyle;
 
     use super::{
-        CatalogSection, ConnectionEdit, ConnectionView, EffortStyleOption, EffortView, PresetView,
+        CatalogSection, ConnectionEdit, ConnectionView, DiscoveryView, EffortStyleOption,
+        EffortView, PresetView,
     };
+
+    /// Connections whose models are being discovered in the background, so a burst of
+    /// saves and switches asks each provider once.
+    static DISCOVERING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
     /// Whether the local Uncaged engine is configured and active.
     pub fn engine_active() -> bool {
@@ -295,8 +363,11 @@ mod imp {
         }
     }
 
-    fn connection_view(c: &uncaged_engine::Connection, active_id: Option<&str>) -> ConnectionView {
-        let preset = uncaged_engine::preset_by_id(&c.preset);
+    fn connection_view(
+        c: &uncaged_engine::Connection,
+        active_id: Option<&str>,
+        cache: &uncaged_engine::ModelCache,
+    ) -> ConnectionView {
         let endpoint = if c.wire == "cli" {
             if c.cli_command.is_empty() {
                 "no command".to_string()
@@ -306,21 +377,7 @@ mod imp {
         } else {
             host_label(&c.base_url)
         };
-        // The menu's model list: the preset's known models, guaranteeing the
-        // connection's current model is present (it may be a custom edit, or the
-        // preset list may be empty for locally-discovered endpoints).
-        let mut models: Vec<String> = preset.models.iter().map(|m| m.to_string()).collect();
-        // Then whatever the provider itself reported serving, the last time it was asked.
-        if let Some(discovered) = super::DISCOVERED_MODELS.lock().unwrap().get(&c.id) {
-            for model in discovered {
-                if !models.contains(model) {
-                    models.push(model.clone());
-                }
-            }
-        }
-        if !c.model.trim().is_empty() && !models.iter().any(|m| m == &c.model) {
-            models.insert(0, c.model.clone());
-        }
+        let status = cache.status_for(c);
         ConnectionView {
             id: c.id.clone(),
             preset: c.preset.clone(),
@@ -329,11 +386,17 @@ mod imp {
             base_url: c.base_url.clone(),
             endpoint,
             model: c.model.clone(),
-            models,
+            // The preset's models, then the ones the provider reported, and the current one.
+            models: cache.models_for(c),
             cli_command: c.cli_command.clone(),
-            effort: effort_view_of(c.effort_state(None)),
+            effort: effort_view_of(cache.effort_state(c)),
             manual_effort_levels: c.effort_levels.clone(),
             effort_style: c.effort_style.map(|style| style.key().to_string()),
+            effort_unsupported_models: cache.effort_unsupported_for(c),
+            discovery: DiscoveryView {
+                last_success: status.last_success,
+                failure: status.failure.map(|(_, message)| message),
+            },
             needs_key: c.needs_key,
             local: c.local,
             status: c.status().to_string(),
@@ -363,14 +426,18 @@ mod imp {
             adjusted: state.adjusted,
             held_back: state.held_back,
             never_sent: state.style == Some(EffortStyle::Never),
+            rejected: state.rejected,
         }
     }
 
-    /// The effort the editor shows while it's being filled in: what a connection from
-    /// `preset` over `wire` to `base_url`, running `model` with `saved`, the manual
-    /// levels typed so far and the send `style` chosen (a key; `None` follows the
-    /// preset), would offer and send.
+    /// The effort the editor shows while it's being filled in: what connection
+    /// `connection_id` (`None` for one not saved yet) from `preset` over `wire` to
+    /// `base_url`, running `model` with `saved`, the manual levels typed so far and the
+    /// send `style` chosen (a key; `None` follows the preset), would offer and send, with
+    /// what discovery learned about that model on that server. A connection that isn't
+    /// saved yet has discovered nothing.
     pub fn effort_view(
+        connection_id: Option<&str>,
         preset: &str,
         wire: &str,
         base_url: &str,
@@ -379,15 +446,21 @@ mod imp {
         manual_levels: &[String],
         style: Option<&str>,
     ) -> EffortView {
+        let model = model.trim();
+        let discovered = connection_id
+            .filter(|id| !id.is_empty())
+            .map(|id| uncaged_engine::load_model_cache().effort_for(id, wire, base_url, model))
+            .unwrap_or_default();
         effort_view_of(uncaged_engine::resolve_effort(
             &uncaged_engine::EffortInputs {
                 wire,
                 preset,
                 base_url,
-                model: model.trim(),
+                model,
                 saved,
                 manual: manual_levels,
-                discovered: None,
+                discovered: discovered.levels.as_deref(),
+                rejected: discovered.rejected,
                 style: style.and_then(EffortStyle::from_key),
             },
         ))
@@ -435,11 +508,32 @@ mod imp {
     pub fn connections() -> Vec<ConnectionView> {
         let roster = uncaged_engine::roster();
         let active = roster.active_id.clone();
+        let cache = uncaged_engine::load_model_cache();
         roster
             .connections
             .iter()
-            .map(|c| connection_view(c, active.as_deref()))
+            .map(|c| connection_view(c, active.as_deref(), &cache))
             .collect()
+    }
+
+    /// Discover connection `id`'s models in the background (product invariant 12): after
+    /// it's saved or activated. Nothing waits for it; requests use whatever is known.
+    fn discover_in_background(id: &str) {
+        if !DISCOVERING
+            .lock()
+            .is_ok_and(|mut running| running.insert(id.to_string()))
+        {
+            return;
+        }
+        let id = id.to_string();
+        std::thread::spawn(move || {
+            if let Err(err) = uncaged_engine::discover_models(&id) {
+                log::info!("Uncaged: couldn't refresh the models of {id}: {err}");
+            }
+            if let Ok(mut running) = DISCOVERING.lock() {
+                running.remove(&id);
+            }
+        });
     }
 
     /// Create a connection from a catalog preset — or, if one already exists for
@@ -447,6 +541,9 @@ mod imp {
     pub fn connect(preset_id: &str) -> Result<String, String> {
         let result = uncaged_engine::connect_or_focus(preset_id).map_err(|e| e.to_string());
         super::invalidate_active_provider_icon();
+        if let Ok(id) = &result {
+            discover_in_background(id);
+        }
         result
     }
 
@@ -458,6 +555,7 @@ mod imp {
         connection_view(
             &uncaged_engine::Connection::from_preset(preset, String::new()),
             None,
+            &uncaged_engine::ModelCache::default(),
         )
     }
 
@@ -473,6 +571,9 @@ mod imp {
             .map(|added| (added.id, added.active))
             .map_err(|e| e.to_string());
         super::invalidate_active_provider_icon();
+        if let Ok((id, _)) = &result {
+            discover_in_background(id);
+        }
         result
     }
 
@@ -480,6 +581,9 @@ mod imp {
     pub fn activate(id: &str) -> Result<(), String> {
         let result = uncaged_engine::set_active_connection(id).map_err(|e| e.to_string());
         super::invalidate_active_provider_icon();
+        if result.is_ok() {
+            discover_in_background(id);
+        }
         result
     }
 
@@ -499,6 +603,9 @@ mod imp {
             .map(|outcome| outcome.key_cleared)
             .map_err(|e| e.to_string());
         super::invalidate_active_provider_icon();
+        if result.is_ok() {
+            discover_in_background(id);
+        }
         result
     }
     /// Switch a connection to another model, keeping everything else (its effort choice
@@ -513,15 +620,20 @@ mod imp {
     pub fn set_effort(id: &str, effort: Option<&str>) -> Result<(), String> {
         uncaged_engine::set_connection_effort(id, effort).map_err(|e| e.to_string())
     }
-    /// Ask the connection's provider which models it serves and remember the answer, so
-    /// [`connections`] lists them. Blocking: run it off the UI thread.
+    /// Ask the connection's provider which models it serves, and which effort levels they
+    /// take, and record the answer in the model cache, so [`connections`] lists them. On
+    /// failure the last good answer stays. Blocking: run it off the UI thread.
     pub fn discover_models(id: &str) -> Result<(), String> {
-        let models = uncaged_engine::discover_models(id).map_err(|e| e.to_string())?;
-        super::DISCOVERED_MODELS
-            .lock()
-            .unwrap()
-            .insert(id.to_string(), models);
-        Ok(())
+        uncaged_engine::discover_models(id).map_err(|e| e.to_string())
+    }
+
+    /// Model discovery's state for connection `id`.
+    pub fn discovery(id: &str) -> DiscoveryView {
+        connections()
+            .into_iter()
+            .find(|c| c.id == id)
+            .map(|c| c.discovery)
+            .unwrap_or_default()
     }
 }
 
@@ -529,12 +641,16 @@ mod imp {
 
 #[cfg(target_family = "wasm")]
 mod imp {
-    use super::{CatalogSection, ConnectionEdit, ConnectionView, EffortStyleOption, EffortView};
+    use super::{
+        CatalogSection, ConnectionEdit, ConnectionView, DiscoveryView, EffortStyleOption,
+        EffortView,
+    };
 
     pub fn engine_active() -> bool {
         false
     }
     pub fn effort_view(
+        _connection_id: Option<&str>,
         _preset: &str,
         _wire: &str,
         _base_url: &str,
@@ -593,10 +709,13 @@ mod imp {
     pub fn discover_models(_id: &str) -> Result<(), String> {
         Err("The local engine is not available on this build.".to_string())
     }
+    pub fn discovery(_id: &str) -> DiscoveryView {
+        DiscoveryView::default()
+    }
 }
 
 pub use imp::{
-    activate, add_configured, catalog_sections, connect, connections, discover_models,
+    activate, add_configured, catalog_sections, connect, connections, discover_models, discovery,
     effort_styles, effort_view, engine_active, format_effort_levels, parse_effort_levels,
     preset_allows_multiple, preset_seed, remove, set_effort, set_model, update,
 };

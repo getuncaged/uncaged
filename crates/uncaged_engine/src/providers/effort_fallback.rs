@@ -1,30 +1,22 @@
 //! Recovering when a provider rejects the effort parameter.
 //!
-//! The effort levels are fixed per wire, but not every model accepts them: a
-//! non-reasoning OpenAI model, a local server or an older Claude model answers
-//! an `effort` / `reasoning_effort` / `reasoning` it doesn't support with HTTP
-//! 400. Without this, every turn on that connection fails. Instead the request
-//! is sent once more without the parameter, and the model is remembered so
-//! later turns skip it from the start (until the app restarts, or the setting
-//! changes to a model that takes it). An endpoint that always rejects it is
-//! better set to never send effort (#75). Spec: specs/GH46.
-
-use std::collections::HashSet;
-use std::sync::{LazyLock, Mutex};
+//! Not every model accepts the effort levels it's offered: a non-reasoning
+//! OpenAI model, a local server or an older Claude model answers an `effort` /
+//! `reasoning_effort` / `reasoning` it doesn't support with HTTP 400. Without
+//! this, every turn on that connection fails. Instead the request is sent once
+//! more without the parameter, and the rejection is recorded in the model cache
+//! ([`crate::model_cache`]), so later turns, in this run of the app and the next,
+//! skip it from the start until the connection's models are refreshed. An
+//! endpoint that always rejects it is better set to never send effort (#75).
+//! Spec: specs/GH46 (product invariant 10).
 
 use serde_json::Value;
 
-static EFFORT_UNSUPPORTED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
-
-fn key(base_url: &str, model: &str) -> String {
-    format!("{}\n{model}", base_url.trim_end_matches('/'))
-}
+use crate::model_cache;
 
 /// Whether to leave effort out for this model: it rejected it before.
 pub(super) fn known_unsupported(base_url: &str, model: &str) -> bool {
-    EFFORT_UNSUPPORTED
-        .lock()
-        .is_ok_and(|set| set.contains(&key(base_url, model)))
+    model_cache::effort_rejected(base_url, model)
 }
 
 /// Whether an error response says the effort parameter was the problem: a 400
@@ -65,12 +57,10 @@ pub(super) fn strip_effort(body: &mut Value) {
     }
 }
 
-/// Remember that this model rejected effort.
+/// Remember that this model rejected effort, until its models are refreshed.
 pub(super) fn remember_unsupported(base_url: &str, model: &str) {
     tracing::info!("uncaged: {model} doesn't take an effort setting; sending requests without it");
-    if let Ok(mut set) = EFFORT_UNSUPPORTED.lock() {
-        set.insert(key(base_url, model));
-    }
+    model_cache::record_effort_rejection(base_url, model);
 }
 
 #[cfg(test)]

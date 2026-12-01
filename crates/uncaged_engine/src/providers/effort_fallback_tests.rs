@@ -1,7 +1,7 @@
 use reqwest::StatusCode;
 use serde_json::json;
 
-use super::{known_unsupported, rejects_effort, remember_unsupported, strip_effort};
+use super::{rejects_effort, strip_effort};
 
 #[test]
 fn a_400_naming_the_parameter_is_an_effort_rejection() {
@@ -21,20 +21,6 @@ fn other_errors_are_not() {
         StatusCode::UNAUTHORIZED,
         r#"{"error":{"message":"invalid reasoning_effort key"}}"#
     ));
-}
-
-#[test]
-fn a_rejecting_model_is_remembered_per_server() {
-    assert!(!known_unsupported(
-        "http://fallback-test:1234/v1",
-        "plain-model"
-    ));
-    remember_unsupported("http://fallback-test:1234/v1/", "plain-model");
-    assert!(known_unsupported(
-        "http://fallback-test:1234/v1",
-        "plain-model"
-    ));
-    assert!(!known_unsupported("http://other-server/v1", "plain-model"));
 }
 
 #[test]

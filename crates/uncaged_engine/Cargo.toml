@@ -31,5 +31,6 @@ uuid.workspace = true
 uncaged_agent_api.workspace = true
 
 [dev-dependencies]
-# The fake-server tests build a reqwest client, which needs a TLS crypto provider.
+# The fake-server and discovery tests make real requests to a local server
+# through a reqwest client, which needs a TLS crypto provider installed.
 rustls.workspace = true
