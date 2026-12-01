@@ -111,6 +111,12 @@ pub fn cache_path() -> PathBuf {
     if let Ok(explicit) = std::env::var("UNCAGED_MODEL_CACHE") {
         return PathBuf::from(explicit);
     }
+    // The provider tests record effort rejections without pointing the roster
+    // anywhere; they must not write next to the user's real roster.
+    #[cfg(test)]
+    if std::env::var_os("UNCAGED_CONNECTIONS").is_none() {
+        return std::env::temp_dir().join("uncaged-unit-tests-model_cache.json");
+    }
     connections::roster_path().with_file_name("model_cache.json")
 }
 

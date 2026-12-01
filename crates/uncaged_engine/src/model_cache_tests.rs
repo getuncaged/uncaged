@@ -329,8 +329,14 @@ fn the_cache_lives_next_to_the_roster() {
     // `roster_path` follows `UNCAGED_CONNECTIONS`, so tests that point it into a
     // temp dir also keep the cache there. Checked without changing the env.
     let roster = connections::roster_path();
-    if std::env::var_os("UNCAGED_MODEL_CACHE").is_none() {
+    if std::env::var_os("UNCAGED_MODEL_CACHE").is_some() {
+        return;
+    }
+    if std::env::var_os("UNCAGED_CONNECTIONS").is_some() {
         assert_eq!(cache_path(), roster.with_file_name("model_cache.json"));
+    } else {
+        // Unit tests that leave the roster at home keep the cache out of it.
+        assert!(cache_path().starts_with(std::env::temp_dir()));
     }
 }
 
