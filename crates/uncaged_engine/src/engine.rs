@@ -129,6 +129,10 @@ struct SubagentPlan {
     /// Whether the reply answers the user's message to that subagent (or the
     /// user just handed the command back), so text alone keeps following it.
     answers_user: bool,
+    /// Whether this request only brings back the engine's wait after an
+    /// answer, with the command still running: the command is handed over
+    /// without running the model.
+    answered_wait_returned: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -279,6 +283,24 @@ fn plan_subagents(parsed: &request_parse::ParsedHistory) -> SubagentPlan {
     {
         subtask.waiting_after_skip = false;
     }
+    // The wait the engine added after the subagent answered the user came
+    // back, and the command is still running: there's nothing new for the
+    // model, so the command is handed over without asking it. The client caps
+    // that wait at two minutes, so asking would run the model again every
+    // couple of minutes (and an ACP agent would get the output as a prompt).
+    // The snapshot is marked preempted, but only the cap can end this wait
+    // early: the client shows `Check now` only beside a countdown, and an
+    // on-completion wait (`wait_for`) has none.
+    plan.answered_wait_returned = !fresh_input
+        && parsed.user_query.is_none()
+        && match (&plan.target, parsed.new_tool_results.as_slice()) {
+            (Some(SubagentTarget::Existing(subtask)), [result]) => {
+                result.tool_call_id.starts_with(ANSWERED_WAIT_ID_PREFIX)
+                    && matches!(command_state(result),
+                        Some(CommandState::Running(id)) if id == subtask.command_id)
+            }
+            _ => false,
+        };
     plan
 }
 
@@ -359,6 +381,7 @@ async fn drive(
     // The reply's task, and if it's a subagent's, the subagent call and the
     // command it follows.
     let answers_user = subagents.answers_user;
+    let answered_wait_returned = subagents.answered_wait_returned;
     let (task_id, subagent) = match subagents.target {
         Some(SubagentTarget::Existing(subtask)) => (subtask.task_id.clone(), Some(subtask)),
         Some(SubagentTarget::New {
@@ -401,6 +424,21 @@ async fn drive(
             &task_id,
             wire::user_query_message(&message_id, query, &request_id),
         ));
+    }
+    // 3b. The wait after an answer came back with the command still running
+    //     (see `SubagentPlan::answered_wait_returned`): stop following it
+    //     without running the model.
+    if let Some(subtask) = subagent.as_ref().filter(|_| answered_wait_returned) {
+        actions.push(stop_following(
+            &registry,
+            subtask,
+            &root_task_id,
+            STOPPED_FOLLOWING,
+            &request_id,
+        ));
+        let _ = tx.unbounded_send(Ok(wire::client_actions(actions)));
+        let _ = tx.unbounded_send(Ok(wire::finished_done()));
+        return;
     }
     if !actions.is_empty() {
         let _ = tx.unbounded_send(Ok(wire::client_actions(actions)));
@@ -499,7 +537,7 @@ async fn drive(
     if let (Some(subtask), false) = (subagent, called_tool) {
         let answered = !reply_text.trim().is_empty();
         let reason = match reply_text.trim() {
-            "" => "The agent stopped following this command.",
+            "" => STOPPED_FOLLOWING,
             text => text,
         };
         let message_id = request_parse::new_id();
@@ -522,29 +560,8 @@ async fn drive(
                     &request_id,
                 ),
             )
-        } else if registry.offers(BUILTIN_TRANSFER_TO_USER) {
-            let tool_call_id = request_parse::new_id();
-            wire::add_message(
-                &task_id,
-                wire::tool_call_message(
-                    &message_id,
-                    &tool_call_id,
-                    // Not `reason`: the card sits under the model's reply,
-                    // which would show twice.
-                    transfer_to_user(HANDED_OVER_REASON),
-                    &request_id,
-                ),
-            )
         } else {
-            wire::add_message(
-                &root_task_id,
-                wire::subagent_result_message(
-                    &message_id,
-                    &subtask.call_id,
-                    &ended_subagent(&subtask, reason),
-                    &request_id,
-                ),
-            )
+            stop_following(&registry, &subtask, &root_task_id, reason, &request_id)
         };
         let _ = tx.unbounded_send(Ok(wire::client_actions(vec![action])));
     }
@@ -553,9 +570,48 @@ async fn drive(
     let _ = tx.unbounded_send(Ok(wire::finished_done()));
 }
 
+/// Stops a subagent following its command: hands the command to the user,
+/// or, when the client doesn't offer that, ends the subagent with `reason`.
+fn stop_following(
+    registry: &ToolRegistry,
+    subtask: &request_parse::CliSubtask,
+    root_task_id: &str,
+    reason: &str,
+    request_id: &str,
+) -> api::ClientAction {
+    let message_id = request_parse::new_id();
+    if registry.offers(BUILTIN_TRANSFER_TO_USER) {
+        let tool_call_id = request_parse::new_id();
+        wire::add_message(
+            &subtask.task_id,
+            wire::tool_call_message(
+                &message_id,
+                &tool_call_id,
+                // Not `reason`: the card sits under the model's reply, which
+                // would show twice.
+                transfer_to_user(HANDED_OVER_REASON),
+                request_id,
+            ),
+        )
+    } else {
+        wire::add_message(
+            root_task_id,
+            wire::subagent_result_message(
+                &message_id,
+                &subtask.call_id,
+                &ended_subagent(subtask, reason),
+                request_id,
+            ),
+        )
+    }
+}
+
 /// Why the engine hands a command to the user when the subagent stops
 /// without a next step (shown on the hand-over card).
 const HANDED_OVER_REASON: &str = "It's still running, and the agent is done with it.";
+
+/// How a subagent ended when it stopped without saying anything.
+const STOPPED_FOLLOWING: &str = "The agent stopped following this command.";
 
 /// The ids of the tool calls already in `conversation`.
 fn used_tool_call_ids(conversation: &Conversation) -> HashSet<String> {

@@ -802,6 +802,19 @@ async fn run_fake_turn(
     request: &api::Request,
     reply: Vec<crate::providers::ProviderEvent>,
 ) -> (Vec<api::client_action::Action>, crate::model::Conversation) {
+    let (actions, conversation) = run_engine_turn(request, reply).await;
+    (actions, conversation.expect("the provider was called"))
+}
+
+/// Runs one turn of the engine with a fake provider that replies `reply`:
+/// the client actions, and what the provider was sent, if it was called.
+async fn run_engine_turn(
+    request: &api::Request,
+    reply: Vec<crate::providers::ProviderEvent>,
+) -> (
+    Vec<api::client_action::Action>,
+    Option<crate::model::Conversation>,
+) {
     use futures::StreamExt as _;
     let sent = std::sync::Arc::new(std::sync::Mutex::new(None));
     let provider = FakeProvider {
@@ -820,11 +833,7 @@ async fn run_fake_turn(
         .flatten()
         .filter_map(|action| action.action)
         .collect();
-    let conversation = sent
-        .lock()
-        .unwrap()
-        .take()
-        .expect("the provider was called");
+    let conversation = sent.lock().unwrap().take();
     (actions, conversation)
 }
 
@@ -1407,6 +1416,13 @@ impl FakeClient {
         self.note_ids(&reply, &actions);
         self.apply(actions);
         conversation
+    }
+
+    /// Sends `request` for a turn the engine handles without the model.
+    async fn turn_without_model(&mut self, request: api::Request) {
+        let (actions, conversation) = run_engine_turn(&self.send(request), vec![]).await;
+        assert!(conversation.is_none(), "the model was run");
+        self.apply(actions);
     }
 
     /// The task a tool call is in.
@@ -2248,22 +2264,12 @@ async fn a_subagent_that_answers_after_its_tool_call_keeps_waiting_once() {
     assert!(transfers(client.task(&subtask_id)).is_empty());
     let wait_id = last_call(&client);
 
-    // Answered once: after another look, the next reply hands over.
+    // Answered once: when that wait comes back, the command is handed over.
     client
-        .turn(
-            offering_transfer(tool_results_request(vec![], vec![still_running(&wait_id)])),
-            then_done(tool_call(
-                "tc-4",
-                "read_shell_command_output",
-                json!({ "command_id": "block-7", "wait_seconds": 0 }),
-            )),
-        )
-        .await;
-    client
-        .turn(
-            offering_transfer(tool_results_request(vec![], vec![still_running("tc-4")])),
-            says("The server is ready."),
-        )
+        .turn_without_model(offering_transfer(tool_results_request(
+            vec![],
+            vec![still_running(&wait_id)],
+        )))
         .await;
     assert_eq!(transfers(client.task(&subtask_id)).len(), 1);
 }
@@ -3014,6 +3020,60 @@ async fn after_answering_the_user_the_subagent_keeps_following_the_command() {
 }
 
 #[tokio::test]
+async fn once_answered_a_command_still_running_is_handed_over_without_the_model() {
+    let history = vec![
+        user_query("start the dev server"),
+        shell_call("tc-1", "./serve.sh"),
+    ];
+    let mut client = FakeClient::new(history.clone());
+    client
+        .turn(
+            offering_transfer(tool_results_request(history, vec![still_running("tc-1")])),
+            then_done(tool_call(
+                "tc-2",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+    let subtask_id = client.subagent_calls()[0].0.task_id.clone();
+    client
+        .turn(
+            message_to_subagent("is it up?"),
+            vec![
+                crate::providers::ProviderEvent::TextDelta("Yes, it's serving.".into()),
+                crate::providers::ProviderEvent::Done,
+            ],
+        )
+        .await;
+    let wait_id = match client
+        .task(&subtask_id)
+        .messages
+        .last()
+        .and_then(|m| m.message.as_ref())
+    {
+        Some(api::message::Message::ToolCall(call)) => call.tool_call_id.clone(),
+        other => panic!("expected a wait on the command, got {other:#?}"),
+    };
+
+    // The wait comes back (the client caps it at two minutes) with the server
+    // still running: nothing for the model to do, so it isn't run.
+    client
+        .turn_without_model(offering_transfer(tool_results_request(
+            vec![],
+            vec![still_running(&wait_id)],
+        )))
+        .await;
+    let subtask = client.task(&subtask_id);
+    assert!(
+        subtask.messages.iter().any(|m| matches!(&m.message,
+            Some(api::message::Message::ToolCallResult(result)) if result.tool_call_id == wait_id)),
+        "the wait's result should be recorded: {subtask:#?}"
+    );
+    assert_eq!(transfers(subtask).len(), 1, "{subtask:#?}");
+}
+
+#[tokio::test]
 async fn a_subagent_that_looks_first_still_answers_the_user_and_keeps_waiting() {
     let history = vec![
         user_query("run the build and tell me when it's done"),
@@ -3088,7 +3148,7 @@ async fn a_subagent_that_looks_first_still_answers_the_user_and_keeps_waiting() 
     };
 
     // The answer stands: when that wait comes back with the command still
-    // running, a reply with nothing more to do hands the command over.
+    // running, the command is handed over without running the model.
     let still = api::request::input::ToolCallResult {
         tool_call_id: wait_id,
         result: Some(
@@ -3109,13 +3169,7 @@ async fn a_subagent_that_looks_first_still_answers_the_user_and_keeps_waiting() 
         ),
     };
     client
-        .turn(
-            offering_transfer(tool_results_request(vec![], vec![still])),
-            vec![
-                crate::providers::ProviderEvent::TextDelta("It's still packaging.".into()),
-                crate::providers::ProviderEvent::Done,
-            ],
-        )
+        .turn_without_model(offering_transfer(tool_results_request(vec![], vec![still])))
         .await;
     assert_eq!(transfers(client.task(&subtask_id)).len(), 1);
 }
@@ -3245,14 +3299,10 @@ async fn without_the_hand_back_tool_a_subagent_ends_with_what_was_said() {
         tool_call_id: wait_id,
         ..write_still_running("", "Packaging...")
     };
+    // The wait comes back with the build still running: the subagent ends
+    // without running the model.
     client
-        .turn(
-            tool_results_request(vec![], vec![still]),
-            vec![
-                crate::providers::ProviderEvent::TextDelta("Nothing more to do here.".into()),
-                crate::providers::ProviderEvent::Done,
-            ],
-        )
+        .turn_without_model(tool_results_request(vec![], vec![still]))
         .await;
     assert!(
         client.subagent_calls()[0].1,
