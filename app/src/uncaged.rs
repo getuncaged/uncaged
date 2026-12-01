@@ -437,6 +437,7 @@ mod imp {
     /// what discovery learned about that model on that server, or, for a CLI agent, the
     /// levels it advertised on that connection. A connection that isn't saved yet has
     /// discovered nothing.
+    #[allow(clippy::too_many_arguments)]
     pub fn effort_view(
         connection_id: Option<&str>,
         preset: &str,
@@ -651,6 +652,7 @@ mod imp {
     pub fn engine_active() -> bool {
         false
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn effort_view(
         _connection_id: Option<&str>,
         _preset: &str,
