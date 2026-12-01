@@ -1,6 +1,6 @@
 //! Model discovery: ask a connection's provider which models it serves and,
-//! where it says, which effort levels each one takes. Spec: specs/GH46 (part 3,
-//! #76).
+//! where it says, which effort levels each one takes. Spec: specs/GH46 (parts 3
+//! and 5, #76 and #78).
 //!
 //! The catalog's preset model lists are seeds, and local servers (LM Studio, Ollama) have none
 //! at all -- what they serve is whatever the user has downloaded. So discovery asks:
@@ -8,8 +8,23 @@
 //!   `capabilities.effort.*` and `capabilities.thinking.types.*`.
 //! - **OpenRouter:** `GET …/models`, reading each model's `reasoning`
 //!   (`supported_efforts`, `default_effort`, `mandatory`).
+//! - **Ollama:** `GET /api/tags`, then `POST /api/show` per model, reading its
+//!   `thinking.values` and `thinking.default`.
+//! - **LM Studio:** `GET /api/v1/models`, reading each model's
+//!   `capabilities.reasoning.allowed_options` and `default`.
+//! - **Custom connections:** `GET …/models` for the ids, then, as a best effort,
+//!   llama.cpp's `GET /props` (`chat_template_caps.reasoning_effort_levels`) and
+//!   LiteLLM's `GET …/model_group/info` (`supports_reasoning`, with
+//!   `supported_reasoning_efforts` where the proxy has them).
 //! - **Every other OpenAI-compatible server:** `GET …/models` for the ids only;
 //!   their levels come from the built-in table.
+//!
+//! Ollama, LM Studio and llama.cpp serve their own API next to the
+//! OpenAI-compatible one, so those probes use the base URL without its `/v1`.
+//! The local probes are bounded: each has a short timeout, and Ollama's
+//! per-model calls stop at a count and a time budget. A probe that fails, or a
+//! model past the bound, keeps the levels an earlier refresh found for it, so a
+//! slow or half-broken server never erases good data.
 //!
 //! Results go to the [model cache](crate::model_cache), never to the roster.
 //!
@@ -23,11 +38,12 @@ use std::time::Duration;
 use reqwest::Url;
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use crate::connections::{self, Connection};
 use crate::effort;
-use crate::model_cache::{self, EffortSpec, ModelInfo};
+use crate::model_cache::{self, CachedDiscovery, EffortSpec, ModelInfo};
 use crate::replay_gate::GateWire;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -41,6 +57,51 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Every level OpenRouter accepts when a model has no `supported_efforts` list.
 const OPENROUTER_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The level an Ollama model that only turns thinking on or off shows for `true`.
+/// Ollama itself reads `true` as `medium` (`ThinkValue.String`), and its
+/// OpenAI-compatible endpoint turns any of `low`…`max` into `true` for such a
+/// model, so sending it switches thinking on. `false` shows as `none` (Off),
+/// which that endpoint turns into `false`.
+const OLLAMA_THINKING_ON: &str = "medium";
+
+/// Bounds on the probes that ask a local server or a proxy for levels, so a slow
+/// server can't stall discovery.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    /// How long one probe may take.
+    pub probe_timeout: Duration,
+    /// The most per-model probes (Ollama's `POST /api/show`) in one discovery.
+    pub max_model_probes: usize,
+    /// How long the per-model probes may take together. None starts after it.
+    pub model_probe_budget: Duration,
+}
+
+impl Limits {
+    pub(crate) const DEFAULT: Limits = Limits {
+        probe_timeout: Duration::from_secs(5),
+        max_model_probes: 32,
+        model_probe_budget: Duration::from_secs(20),
+    };
+}
+
+/// What one discovery found.
+#[derive(Debug, Default)]
+pub(crate) struct Found {
+    pub models: Vec<ModelInfo>,
+    /// Models whose levels a probe couldn't fetch this time (it failed, or the
+    /// model was past the [`Limits`]). They keep what an earlier refresh found.
+    pub unresolved: Vec<String>,
+}
+
+impl Found {
+    fn complete(models: Vec<ModelInfo>) -> Self {
+        Self {
+            models,
+            unresolved: Vec::new(),
+        }
+    }
+}
 
 /// Discover the models of connection `id`, record them in the model cache and,
 /// if it's the active connection, re-project it so the level sent follows the
@@ -66,11 +127,21 @@ pub fn discover(id: &str) -> anyhow::Result<()> {
 
 /// Discover `conn`'s models and record the outcome in the cache at `cache_path`.
 pub(crate) fn refresh(conn: &Connection, cache_path: &std::path::Path) -> anyhow::Result<()> {
+    refresh_with(conn, cache_path, Limits::DEFAULT)
+}
+
+/// [`refresh`], with the probes bounded by `limits`.
+pub(crate) fn refresh_with(
+    conn: &Connection,
+    cache_path: &std::path::Path,
+    limits: Limits,
+) -> anyhow::Result<()> {
     let server = model_cache::server_key(&conn.wire, &conn.base_url);
     let now = model_cache::now();
-    match discover_for(conn) {
-        Ok(models) => {
+    match discover_for(conn, limits) {
+        Ok(found) => {
             model_cache::modify_at(cache_path, |cache| {
+                let models = keep_earlier_levels(found, cache.entry(&conn.id, &server));
                 cache.record_success(&conn.id, &server, models, now)
             })?;
             Ok(())
@@ -85,6 +156,32 @@ pub(crate) fn refresh(conn: &Connection, cache_path: &std::path::Path) -> anyhow
             Err(err)
         }
     }
+}
+
+/// `found`'s models, where each unresolved one without levels takes the levels
+/// `earlier` (the last result from the same server) had for it.
+pub(crate) fn keep_earlier_levels(
+    found: Found,
+    earlier: Option<&CachedDiscovery>,
+) -> Vec<ModelInfo> {
+    let Found {
+        mut models,
+        unresolved,
+    } = found;
+    let Some(earlier) = earlier else {
+        return models;
+    };
+    for model in models
+        .iter_mut()
+        .filter(|model| model.effort.is_none() && unresolved.contains(&model.id))
+    {
+        model.effort = earlier
+            .models
+            .iter()
+            .find(|known| known.id == model.id)
+            .and_then(|known| known.effort.clone());
+    }
+    models
 }
 
 /// How discovery authenticates to the connection's server.
@@ -102,12 +199,30 @@ struct Fetcher<'a> {
     /// The connection's own server; nothing else is asked.
     server: &'a str,
     auth: Auth<'a>,
+    limits: Limits,
 }
 
 impl Fetcher<'_> {
-    /// GET `url` as JSON. Refuses a URL on another server than the connection's
-    /// own, before anything (the key included) is sent.
+    /// GET `url` as JSON, within the client's timeout.
     fn get_json(&self, url: &Url) -> anyhow::Result<Value> {
+        self.send(url, None, None)
+    }
+
+    /// A probe: GET `url`, or POST `body` to it, as JSON, within the probe
+    /// timeout.
+    fn probe(&self, url: &Url, body: Option<&Value>) -> anyhow::Result<Value> {
+        self.send(url, body, Some(self.limits.probe_timeout))
+    }
+
+    /// Send a request and read the answer as JSON. Refuses a URL on another
+    /// server than the connection's own, before anything (the key included) is
+    /// sent.
+    fn send(
+        &self,
+        url: &Url,
+        body: Option<&Value>,
+        timeout: Option<Duration>,
+    ) -> anyhow::Result<Value> {
         if !connections::same_server(self.server, url.as_str()) {
             anyhow::bail!(
                 "{url} isn't on the connection's server, so it wasn't asked: discovery only \
@@ -115,7 +230,14 @@ impl Fetcher<'_> {
                 self.server
             );
         }
-        let request = self.client.get(url.clone());
+        let request = match body {
+            Some(body) => self.client.post(url.clone()).json(body),
+            None => self.client.get(url.clone()),
+        };
+        let request = match timeout {
+            Some(timeout) => request.timeout(timeout),
+            None => request,
+        };
         let request = match self.auth {
             Auth::Anthropic(key) => {
                 let request = request.header("anthropic-version", ANTHROPIC_VERSION);
@@ -131,8 +253,9 @@ impl Fetcher<'_> {
         let status = response.status();
         if status.is_redirection() {
             anyhow::bail!(
-                "the server redirected the model list to another server, which discovery doesn't \
-                 follow (HTTP {status})"
+                "the server redirected {} to another server, which discovery doesn't follow \
+                 (HTTP {status})",
+                url.path()
             );
         }
         let body = response.text()?;
@@ -140,7 +263,7 @@ impl Fetcher<'_> {
             anyhow::bail!("HTTP {status}: {}", snippet(&body));
         }
         serde_json::from_str(&body)
-            .map_err(|err| anyhow::anyhow!("the model list isn't valid JSON ({err})"))
+            .map_err(|err| anyhow::anyhow!("{} didn't answer valid JSON ({err})", url.path()))
     }
 }
 
@@ -180,7 +303,7 @@ fn is_openrouter(conn: &Connection) -> bool {
         || GateWire::openai_compatible(&conn.base_url) == GateWire::OpenRouter
 }
 
-fn discover_for(conn: &Connection) -> anyhow::Result<Vec<ModelInfo>> {
+fn discover_for(conn: &Connection, limits: Limits) -> anyhow::Result<Found> {
     let server = model_cache::server_key(&conn.wire, &conn.base_url);
     if server.is_empty() {
         anyhow::bail!("the connection has no API endpoint");
@@ -195,21 +318,188 @@ fn discover_for(conn: &Connection) -> anyhow::Result<Vec<ModelInfo>> {
         } else {
             Auth::Bearer(key)
         },
-    };
-    let base = |path: &str| {
-        Url::parse(&format!("{server}{path}"))
-            .map_err(|err| anyhow::anyhow!("{server} isn't a valid URL ({err})"))
+        limits,
     };
     if anthropic {
-        anthropic_models(&fetcher, base("/v1/models")?)
+        anthropic_models(&fetcher, endpoint(&server, "/v1/models")?).map(Found::complete)
     } else if is_openrouter(conn) {
-        openrouter_models(&fetcher, base("/models")?)
+        openrouter_models(&fetcher, endpoint(&server, "/models")?).map(Found::complete)
     } else {
-        let body = fetcher.get_json(&base("/models")?)?;
-        Ok(parse_model_ids(&body)
-            .into_iter()
-            .map(|id| ModelInfo { id, effort: None })
-            .collect())
+        match conn.preset.as_str() {
+            "ollama" => ollama_models(&fetcher),
+            "lmstudio" => lmstudio_models(&fetcher),
+            "custom" => custom_models(&fetcher),
+            _ => model_ids(&fetcher).map(Found::complete),
+        }
+    }
+}
+
+/// `path` on `root` (a base URL without a trailing slash).
+fn endpoint(root: &str, path: &str) -> anyhow::Result<Url> {
+    Url::parse(&format!("{root}{path}"))
+        .map_err(|err| anyhow::anyhow!("{root} isn't a valid URL ({err})"))
+}
+
+/// Where a local server's own API lives: the base URL without a trailing `/v1`,
+/// e.g. `http://localhost:11434` for `http://localhost:11434/v1`.
+pub(crate) fn without_v1(server: &str) -> &str {
+    let server = server.trim_end_matches('/');
+    server.strip_suffix("/v1").unwrap_or(server)
+}
+
+/// The ids in the OpenAI-compatible `GET …/models`, without levels.
+fn model_ids(fetcher: &Fetcher) -> anyhow::Result<Vec<ModelInfo>> {
+    let body = fetcher.get_json(&endpoint(fetcher.server, "/models")?)?;
+    Ok(parse_model_ids(&body)
+        .into_iter()
+        .map(|id| ModelInfo { id, effort: None })
+        .collect())
+}
+
+/// When a local server's own model list can't be read (an older version, or a
+/// proxy in front of it), its OpenAI-compatible list still gives the ids. Their
+/// levels are unresolved, so they keep what an earlier refresh found. If that
+/// list fails too, the native list's error is reported.
+fn ids_after_failed_native_list(fetcher: &Fetcher, native: anyhow::Error) -> anyhow::Result<Found> {
+    tracing::debug!("uncaged: the server's own model list failed ({native}); reading /models");
+    let models = model_ids(fetcher).map_err(|_| native)?;
+    let unresolved = models.iter().map(|model| model.id.clone()).collect();
+    Ok(Found { models, unresolved })
+}
+
+/// Ollama: `GET /api/tags` for the models, then `POST /api/show` for each one
+/// that may think, within the [`Limits`].
+fn ollama_models(fetcher: &Fetcher) -> anyhow::Result<Found> {
+    let root = without_v1(fetcher.server);
+    let tags = fetcher
+        .probe(&endpoint(root, "/api/tags")?, None)
+        .and_then(|body| {
+            parse_ollama_tags(&body)
+                .ok_or_else(|| anyhow::anyhow!("/api/tags didn't answer a model list"))
+        });
+    let tags = match tags {
+        Ok(tags) => tags,
+        Err(err) => return ids_after_failed_native_list(fetcher, err),
+    };
+    let show = endpoint(root, "/api/show")?;
+    let started = Instant::now();
+    let mut asked = 0;
+    let mut found = Found::default();
+    for tag in tags {
+        let effort = if tag.thinks == Some(false) {
+            // Its capabilities say it doesn't think: no levels, no need to ask.
+            Some(EffortSpec::default())
+        } else if asked >= fetcher.limits.max_model_probes
+            || started.elapsed() >= fetcher.limits.model_probe_budget
+        {
+            found.unresolved.push(tag.id.clone());
+            None
+        } else {
+            asked += 1;
+            match fetcher.probe(&show, Some(&json!({"model": tag.id}))) {
+                Ok(body) => ollama_effort(&body),
+                Err(err) => {
+                    tracing::debug!("uncaged: /api/show for {} failed: {err}", tag.id);
+                    found.unresolved.push(tag.id.clone());
+                    None
+                }
+            }
+        };
+        found.models.push(ModelInfo { id: tag.id, effort });
+    }
+    Ok(found)
+}
+
+/// LM Studio: `GET /api/v1/models`, which carries each model's reasoning options.
+fn lmstudio_models(fetcher: &Fetcher) -> anyhow::Result<Found> {
+    let url = endpoint(without_v1(fetcher.server), "/api/v1/models")?;
+    let models = fetcher.probe(&url, None).and_then(|body| {
+        parse_lmstudio_models(&body)
+            .ok_or_else(|| anyhow::anyhow!("/api/v1/models didn't answer a model list"))
+    });
+    match models {
+        Ok(models) => Ok(Found::complete(models)),
+        Err(err) => ids_after_failed_native_list(fetcher, err),
+    }
+}
+
+/// A custom connection: the OpenAI-compatible ids, then levels from whichever
+/// best-effort probe answers. A probe that fails is only logged, and leaves the
+/// levels an earlier refresh found.
+fn custom_models(fetcher: &Fetcher) -> anyhow::Result<Found> {
+    let mut models = model_ids(fetcher)?;
+    let mut probe_failed = false;
+
+    // llama.cpp describes the model it serves.
+    match fetcher.probe(&endpoint(without_v1(fetcher.server), "/props")?, None) {
+        Ok(body) => apply_llamacpp_props(&mut models, &body),
+        Err(err) => {
+            tracing::debug!("uncaged: no llama.cpp /props ({err})");
+            probe_failed = true;
+        }
+    }
+
+    // LiteLLM describes each model group. It fills only what llama.cpp left.
+    match litellm_model_groups(fetcher) {
+        Ok(groups) => {
+            for model in models.iter_mut().filter(|model| model.effort.is_none()) {
+                if let Some((_, levels)) = groups.iter().find(|(group, _)| *group == model.id) {
+                    model.effort = Some(EffortSpec {
+                        levels: levels.clone(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        Err(err) => {
+            tracing::debug!("uncaged: no LiteLLM /model_group/info ({err})");
+            probe_failed = true;
+        }
+    }
+
+    let unresolved = if probe_failed {
+        models
+            .iter()
+            .filter(|model| model.effort.is_none())
+            .map(|model| model.id.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(Found { models, unresolved })
+}
+
+/// LiteLLM's `GET {base}/model_group/info`, at the base URL as it is. LiteLLM
+/// serves the route only at its root, so for a base URL ending in `/v1` the
+/// root is asked when that fails.
+fn litellm_model_groups(fetcher: &Fetcher) -> anyhow::Result<Vec<(String, Vec<String>)>> {
+    let ask = |root: &str| -> anyhow::Result<Vec<(String, Vec<String>)>> {
+        let body = fetcher.probe(&endpoint(root, "/model_group/info")?, None)?;
+        parse_litellm_model_groups(&body)
+            .ok_or_else(|| anyhow::anyhow!("/model_group/info didn't answer a list"))
+    };
+    let root = without_v1(fetcher.server);
+    match ask(fetcher.server) {
+        Ok(groups) => Ok(groups),
+        Err(err) if root == fetcher.server => Err(err),
+        Err(_) => ask(root),
+    }
+}
+
+/// Give the model llama.cpp's `/props` describes its levels: the model named by
+/// `model_alias` (the id its `/v1/models` reports), or the only model listed.
+fn apply_llamacpp_props(models: &mut [ModelInfo], body: &Value) {
+    let Some((alias, levels)) = parse_llamacpp_props(body) else {
+        return;
+    };
+    let index = alias
+        .and_then(|alias| models.iter().position(|model| model.id == alias))
+        .or_else(|| (models.len() == 1).then_some(0));
+    if let Some(model) = index.and_then(|index| models.get_mut(index)) {
+        model.effort = Some(EffortSpec {
+            levels,
+            ..Default::default()
+        });
     }
 }
 
@@ -386,6 +676,181 @@ fn openrouter_effort(model: &Value) -> Option<EffortSpec> {
         mandatory,
         thinking_types: Vec::new(),
     })
+}
+
+/// One model in Ollama's `GET /api/tags`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OllamaTag {
+    pub id: String,
+    /// Whether its `capabilities` include `thinking`; `None` when the response
+    /// has no capabilities (older Ollama).
+    pub thinks: Option<bool>,
+}
+
+/// The models in Ollama's `GET /api/tags` (`{"models": [{"model", "name",
+/// "capabilities"?}]}`). `None` when the body has no model list.
+pub(crate) fn parse_ollama_tags(body: &Value) -> Option<Vec<OllamaTag>> {
+    let models = body["models"].as_array()?;
+    Some(
+        models
+            .iter()
+            .filter_map(|model| {
+                let id = model["model"]
+                    .as_str()
+                    .or_else(|| model["name"].as_str())
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())?;
+                Some(OllamaTag {
+                    id: id.to_string(),
+                    thinks: model["capabilities"]
+                        .as_array()
+                        .map(|capabilities| has_thinking(capabilities)),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn has_thinking(capabilities: &[Value]) -> bool {
+    capabilities
+        .iter()
+        .any(|capability| capability.as_str() == Some("thinking"))
+}
+
+/// An Ollama level for one of `thinking.values`: `false` is `none` (Off), a
+/// name is itself, and `true` is [`OLLAMA_THINKING_ON`] for a model without
+/// named levels (with them, `true` only means "think at the default").
+fn ollama_level(value: &Value, named: bool) -> Option<String> {
+    match value {
+        Value::Bool(false) => Some("none".to_string()),
+        Value::Bool(true) if !named => Some(OLLAMA_THINKING_ON.to_string()),
+        Value::String(name) => effort::normalize(name),
+        Value::Bool(true) | Value::Null | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
+            None
+        }
+    }
+}
+
+/// An Ollama model's effort from its `POST /api/show`:
+/// - `thinking.values` lists the levels (booleans and names), and
+///   `thinking.default` the one used when none is sent;
+/// - without them, `capabilities` that don't include `thinking` mean the model
+///   takes none, and ones that do (an Ollama without `thinking`) mean unknown.
+pub(crate) fn ollama_effort(show: &Value) -> Option<EffortSpec> {
+    let thinking = &show["thinking"];
+    if let Some(values) = thinking["values"].as_array() {
+        let named = values.iter().any(Value::is_string);
+        let listed: Vec<String> = values
+            .iter()
+            .filter_map(|value| ollama_level(value, named))
+            .collect();
+        let levels = effort::ordered(&listed);
+        if !levels.is_empty() {
+            let default = ollama_level(&thinking["default"], named)
+                .filter(|default| levels.contains(default));
+            return Some(EffortSpec {
+                levels,
+                default,
+                ..Default::default()
+            });
+        }
+    }
+    match show["capabilities"].as_array() {
+        Some(capabilities) if !has_thinking(capabilities) => Some(EffortSpec::default()),
+        Some(_) | None => None,
+    }
+}
+
+/// The language models in LM Studio's `GET /api/v1/models` (`{"models": [{"type",
+/// "key", "capabilities"?: {"reasoning"?: {"allowed_options", "default"}}}]}`).
+/// Embedding and other non-chat models are left out. A model without
+/// `capabilities.reasoning` is unknown: LM Studio added the field in 0.4.8, so
+/// its absence doesn't say the model can't reason. `None` when the body has no
+/// model list.
+pub(crate) fn parse_lmstudio_models(body: &Value) -> Option<Vec<ModelInfo>> {
+    let models = body["models"].as_array()?;
+    Some(
+        models
+            .iter()
+            .filter(|model| matches!(model["type"].as_str(), Some("llm") | None))
+            .filter_map(|model| {
+                let id = model["key"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())?;
+                Some(ModelInfo {
+                    id: id.to_string(),
+                    effort: lmstudio_effort(&model["capabilities"]["reasoning"]),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// An LM Studio model's effort from its `capabilities.reasoning`: the levels in
+/// `allowed_options` (`off`, `on`, `low`, `medium`, `high`), kept in LM Studio's
+/// own names, and its `default`.
+fn lmstudio_effort(reasoning: &Value) -> Option<EffortSpec> {
+    let options = reasoning["allowed_options"].as_array()?;
+    let listed: Vec<&str> = options.iter().filter_map(Value::as_str).collect();
+    let levels = effort::ordered(&listed);
+    let default = reasoning["default"]
+        .as_str()
+        .and_then(effort::normalize)
+        .filter(|default| levels.contains(default));
+    Some(EffortSpec {
+        levels,
+        default,
+        ..Default::default()
+    })
+}
+
+/// llama.cpp's `GET /props`: the model it serves (`model_alias`, the id in its
+/// `/v1/models`) and the `reasoning_effort` values its chat template renders
+/// distinctly (`chat_template_caps.reasoning_effort_levels`). `None` when the
+/// template renders none, or the body isn't llama.cpp's.
+pub(crate) fn parse_llamacpp_props(body: &Value) -> Option<(Option<String>, Vec<String>)> {
+    let listed: Vec<&str> = body["chat_template_caps"]["reasoning_effort_levels"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let levels = effort::ordered(&listed);
+    if levels.is_empty() {
+        return None;
+    }
+    let alias = body["model_alias"]
+        .as_str()
+        .map(str::trim)
+        .filter(|alias| !alias.is_empty())
+        .map(str::to_string);
+    Some((alias, levels))
+}
+
+/// LiteLLM's `GET /model_group/info` (`{"data": [{"model_group",
+/// "supports_reasoning", "supported_reasoning_efforts"?}]}`): the groups whose
+/// levels are known. `supports_reasoning` alone says a model reasons but not at
+/// which levels, and LiteLLM reports `false` for models it has no data on, so
+/// only a reasoning group with `supported_reasoning_efforts` gives levels.
+/// `None` when the body has no list.
+pub(crate) fn parse_litellm_model_groups(body: &Value) -> Option<Vec<(String, Vec<String>)>> {
+    let groups = body["data"].as_array()?;
+    Some(
+        groups
+            .iter()
+            .filter(|group| group["supports_reasoning"].as_bool() == Some(true))
+            .filter_map(|group| {
+                let id = group["model_group"].as_str()?.trim();
+                let listed: Vec<&str> = group["supported_reasoning_efforts"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let levels = effort::ordered(&listed);
+                (!id.is_empty() && !levels.is_empty()).then(|| (id.to_string(), levels))
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

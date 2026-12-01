@@ -74,7 +74,9 @@ pub struct EffortSpec {
     /// when the provider says it takes none.
     #[serde(default)]
     pub levels: Vec<String>,
-    /// The level the provider uses when none is sent (OpenRouter's `default_effort`).
+    /// The level the provider uses when none is sent (OpenRouter's
+    /// `default_effort`, Ollama's `thinking.default`, LM Studio's
+    /// `capabilities.reasoning.default`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
     /// Reasoning can't be turned off (OpenRouter's `mandatory`).

@@ -1,11 +1,11 @@
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use serde_json::json;
 
 use super::*;
@@ -210,14 +210,16 @@ fn other_servers_list_ids_only() {
 /// One request the fake server received.
 #[derive(Debug, Clone)]
 struct Seen {
+    method: String,
     path: String,
     /// `x-api-key` or `authorization`, whichever was sent.
     key: Option<String>,
     anthropic_version: Option<String>,
+    body: String,
 }
 
 type Answer = (u16, Option<String>, String);
-type Handler = Arc<dyn Fn(&str) -> Answer + Send + Sync>;
+type Handler = Arc<dyn Fn(&Seen) -> Answer + Send + Sync>;
 
 #[derive(Clone)]
 struct Shared {
@@ -226,7 +228,8 @@ struct Shared {
 }
 
 /// A local HTTP server on its own thread. `handler` gets each request's path
-/// and query and returns (status, `Location`, body).
+/// and query and returns (status, `Location`, body). Handlers run on a blocking
+/// thread each, so one that sleeps doesn't hold up the next request.
 struct FakeServer {
     base_url: String,
     seen: Arc<Mutex<Vec<Seen>>>,
@@ -234,6 +237,11 @@ struct FakeServer {
 
 impl FakeServer {
     fn start(handler: impl Fn(&str) -> Answer + Send + Sync + 'static) -> Self {
+        Self::start_with(move |request| handler(&request.path))
+    }
+
+    /// [`FakeServer::start`], with the handler seeing the whole request.
+    fn start_with(handler: impl Fn(&Seen) -> Answer + Send + Sync + 'static) -> Self {
         // As the app does at startup: reqwest's clients panic without one. An
         // `Err` means another test installed it already.
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -269,8 +277,10 @@ impl FakeServer {
 
 async fn answer(
     State(shared): State<Shared>,
+    method: Method,
     uri: Uri,
     headers: HeaderMap,
+    body: String,
 ) -> (StatusCode, HeaderMap, String) {
     let path = uri
         .path_and_query()
@@ -282,12 +292,18 @@ async fn answer(
             .and_then(|value| value.to_str().ok())
             .map(str::to_string)
     };
-    shared.seen.lock().unwrap().push(Seen {
-        path: path.clone(),
+    let request = Seen {
+        method: method.to_string(),
+        path,
         key: header_text("x-api-key").or_else(|| header_text("authorization")),
         anthropic_version: header_text("anthropic-version"),
-    });
-    let (status, location, body) = (shared.handler)(&path);
+        body,
+    };
+    shared.seen.lock().unwrap().push(request.clone());
+    let handler = shared.handler.clone();
+    let (status, location, body) = tokio::task::spawn_blocking(move || handler(&request))
+        .await
+        .unwrap();
     let mut response_headers = HeaderMap::new();
     if let Some(location) = location {
         response_headers.insert(header::LOCATION, HeaderValue::from_str(&location).unwrap());
@@ -505,15 +521,15 @@ fn other_presets_get_ids_only_and_no_key_when_none_is_set() {
     let server = FakeServer::start(|_| ok(json!({"data": [{"id": "qwen"}, {"id": "llama"}]})));
     let path = temp_cache();
     let base_url = format!("{}/v1", server.base_url);
-    let conn = connection("lmstudio", "lmstudio", &base_url, None);
+    let conn = connection("together", "together", &base_url, None);
     refresh(&conn, &path).unwrap();
     assert_eq!(server.seen()[0].path, "/v1/models");
     assert_eq!(server.seen()[0].key, None);
     let cache = load_from(&path);
-    assert_eq!(cached_ids(&cache, "lmstudio", &base_url), ["qwen", "llama"]);
+    assert_eq!(cached_ids(&cache, "together", &base_url), ["qwen", "llama"]);
     assert!(
         cache
-            .entry("lmstudio", &base_url)
+            .entry("together", &base_url)
             .unwrap()
             .models
             .iter()
@@ -540,4 +556,807 @@ fn a_failed_refresh_records_why() {
             .contains("invalid key")
     );
     assert_eq!(entry.fetched_at, None);
+}
+
+// ── local servers and proxies (#78): parsers ────────────────────────────────
+
+fn spec(levels: &[&str], default: Option<&str>) -> Option<EffortSpec> {
+    Some(EffortSpec {
+        levels: levels.iter().map(|level| level.to_string()).collect(),
+        default: default.map(str::to_string),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn local_servers_own_api_is_the_base_url_without_v1() {
+    assert_eq!(
+        without_v1("http://localhost:11434/v1"),
+        "http://localhost:11434"
+    );
+    assert_eq!(
+        without_v1("http://localhost:11434/v1/"),
+        "http://localhost:11434"
+    );
+    assert_eq!(
+        without_v1("http://localhost:11434"),
+        "http://localhost:11434"
+    );
+    assert_eq!(without_v1("http://box:8080/llm/v1"), "http://box:8080/llm");
+    assert_eq!(without_v1("http://box:8080/apiv1"), "http://box:8080/apiv1");
+    assert_eq!(without_v1("http://box:8080/v1/x"), "http://box:8080/v1/x");
+}
+
+/// Shaped like Ollama's `GET /api/tags` (docs/api.md, `api.ListResponse`).
+fn ollama_tags() -> Value {
+    json!({
+        "models": [
+            {
+                "name": "qwen3:8b",
+                "model": "qwen3:8b",
+                "modified_at": "2026-11-20T10:00:00Z",
+                "size": 5_200_000_000_u64,
+                "digest": "abc",
+                "details": {"family": "qwen3", "parameter_size": "8.2B"},
+                "capabilities": ["completion", "tools", "thinking"]
+            },
+            {
+                "name": "llama3.2:latest",
+                "model": "llama3.2:latest",
+                "capabilities": ["completion", "tools"]
+            },
+            {"name": "older:latest"},
+            {"name": "", "model": ""},
+            {"digest": "no name"}
+        ]
+    })
+}
+
+#[test]
+fn ollama_tags_list_each_model_and_whether_it_thinks() {
+    let tags = parse_ollama_tags(&ollama_tags()).unwrap();
+    assert_eq!(
+        tags,
+        [
+            OllamaTag {
+                id: "qwen3:8b".into(),
+                thinks: Some(true)
+            },
+            OllamaTag {
+                id: "llama3.2:latest".into(),
+                thinks: Some(false)
+            },
+            OllamaTag {
+                id: "older:latest".into(),
+                thinks: None
+            },
+        ]
+    );
+    assert_eq!(parse_ollama_tags(&json!({"error": "nope"})), None);
+    assert_eq!(parse_ollama_tags(&json!({"models": []})), Some(vec![]));
+}
+
+#[test]
+fn ollama_show_gives_named_levels_and_the_default() {
+    // `model.Thinking`: values are booleans or names, default one of them.
+    let show = json!({
+        "capabilities": ["completion", "thinking"],
+        "thinking": {"values": [false, "low", "medium", "high"], "default": "medium"},
+        "model_info": {}
+    });
+    assert_eq!(
+        ollama_effort(&show),
+        spec(&["none", "low", "medium", "high"], Some("medium"))
+    );
+}
+
+#[test]
+fn an_ollama_model_that_only_toggles_thinking_shows_off_and_medium() {
+    let show = json!({"thinking": {"values": [true, false], "default": true}});
+    assert_eq!(
+        ollama_effort(&show),
+        spec(&["none", "medium"], Some("medium"))
+    );
+    let always = json!({"thinking": {"values": [true], "default": true}});
+    assert_eq!(ollama_effort(&always), spec(&["medium"], Some("medium")));
+}
+
+#[test]
+fn with_named_ollama_levels_true_is_only_the_default() {
+    let show = json!({"thinking": {"values": ["low", "high", true], "default": true}});
+    assert_eq!(ollama_effort(&show), spec(&["low", "high"], None));
+    let unknown_default = json!({"thinking": {"values": ["low"], "default": "ultra"}});
+    assert_eq!(ollama_effort(&unknown_default), spec(&["low"], None));
+}
+
+#[test]
+fn an_ollama_model_without_thinking_takes_no_effort_and_an_older_ollama_is_unknown() {
+    let no_thinking = json!({"capabilities": ["completion", "tools"]});
+    assert_eq!(ollama_effort(&no_thinking), spec(&[], None));
+    let null_thinking = json!({"capabilities": ["completion"], "thinking": null});
+    assert_eq!(ollama_effort(&null_thinking), spec(&[], None));
+    // Thinks, but this Ollama doesn't describe its levels.
+    let older = json!({"capabilities": ["completion", "thinking"]});
+    assert_eq!(ollama_effort(&older), None);
+    let empty = json!({"capabilities": ["thinking"], "thinking": {"values": [], "default": null}});
+    assert_eq!(ollama_effort(&empty), None);
+    assert_eq!(ollama_effort(&json!({})), None);
+}
+
+/// Shaped like LM Studio's `GET /api/v1/models` (REST API v1 docs).
+fn lmstudio_list() -> Value {
+    json!({
+        "models": [
+            {
+                "type": "llm",
+                "publisher": "openai",
+                "key": "openai/gpt-oss-20b",
+                "display_name": "gpt-oss 20B",
+                "loaded_instances": [],
+                "max_context_length": 131072,
+                "format": "gguf",
+                "capabilities": {
+                    "vision": false,
+                    "trained_for_tool_use": true,
+                    "reasoning": {"allowed_options": ["low", "medium", "high"], "default": "medium"}
+                }
+            },
+            {
+                "type": "llm",
+                "key": "qwen/qwen3-8b",
+                "capabilities": {
+                    "trained_for_tool_use": true,
+                    "reasoning": {"allowed_options": ["on", "off"], "default": "on"}
+                }
+            },
+            {
+                "type": "llm",
+                "key": "google/gemma-3-4b",
+                "capabilities": {"vision": true, "trained_for_tool_use": false}
+            },
+            {"type": "embedding", "key": "nomic-embed-text-v1.5"},
+            {"type": "llm", "display_name": "no key, skipped"}
+        ]
+    })
+}
+
+#[test]
+fn lmstudio_models_carry_their_reasoning_options() {
+    let models = parse_lmstudio_models(&lmstudio_list()).unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["openai/gpt-oss-20b", "qwen/qwen3-8b", "google/gemma-3-4b"],
+        "embedding models aren't offered for chat"
+    );
+    assert_eq!(
+        models[0].effort,
+        spec(&["low", "medium", "high"], Some("medium"))
+    );
+    assert_eq!(
+        models[1].effort,
+        spec(&["off", "on"], Some("on")),
+        "LM Studio's own names, Off first"
+    );
+    assert_eq!(models[2].effort, None, "no reasoning field: unknown");
+    assert_eq!(parse_lmstudio_models(&json!({"data": []})), None);
+}
+
+/// Shaped like llama.cpp's `GET /props` (tools/server/README.md).
+fn llamacpp_props(levels: Value) -> Value {
+    json!({
+        "default_generation_settings": {"n_ctx": 4096, "params": {}},
+        "total_slots": 1,
+        "model_alias": "qwen3-8b-q4",
+        "model_path": "/models/Qwen3-8B-Q4_K_M.gguf",
+        "chat_template": "...",
+        "chat_template_caps": {
+            "supports_tools": true,
+            "supports_reasoning_effort": true,
+            "reasoning_effort_levels": levels,
+            "reasoning_effort_rejected": []
+        },
+        "modalities": {"vision": false},
+        "build_info": "b9000-abcdef",
+        "is_sleeping": false
+    })
+}
+
+#[test]
+fn llamacpp_props_give_the_served_model_and_its_template_levels() {
+    let props = llamacpp_props(json!(["none", "low", "medium", "high"]));
+    assert_eq!(
+        parse_llamacpp_props(&props),
+        Some((
+            Some("qwen3-8b-q4".to_string()),
+            vec!["none".into(), "low".into(), "medium".into(), "high".into()]
+        ))
+    );
+    assert_eq!(
+        parse_llamacpp_props(&llamacpp_props(json!([]))),
+        None,
+        "a template without levels says nothing"
+    );
+    assert_eq!(
+        parse_llamacpp_props(&json!({"chat_template_caps": {}})),
+        None
+    );
+    assert_eq!(parse_llamacpp_props(&json!({"error": "not found"})), None);
+}
+
+/// Shaped like LiteLLM's `GET /model_group/info` (`ModelGroupInfo`).
+fn litellm_groups() -> Value {
+    json!({
+        "data": [
+            {
+                "model_group": "claude-thinking",
+                "providers": ["anthropic"],
+                "mode": "chat",
+                "supports_reasoning": true,
+                "supported_reasoning_efforts": ["low", "medium", "high"]
+            },
+            {
+                "model_group": "o-series",
+                "providers": ["openai"],
+                "supports_reasoning": true,
+                "supported_reasoning_efforts": null
+            },
+            {
+                "model_group": "plain",
+                "providers": ["openai"],
+                "supports_reasoning": false,
+                "supported_reasoning_efforts": ["low"]
+            }
+        ]
+    })
+}
+
+#[test]
+fn litellm_groups_give_levels_only_for_reasoning_models_that_list_them() {
+    assert_eq!(
+        parse_litellm_model_groups(&litellm_groups()),
+        Some(vec![(
+            "claude-thinking".to_string(),
+            vec!["low".into(), "medium".into(), "high".into()]
+        )]),
+        "supports_reasoning alone has no levels, and false is LiteLLM's default"
+    );
+    assert_eq!(parse_litellm_model_groups(&json!({"detail": "x"})), None);
+}
+
+#[test]
+fn unresolved_models_keep_the_levels_an_earlier_refresh_found() {
+    let earlier = CachedDiscovery {
+        server: "http://localhost:11434/v1".into(),
+        models: vec![
+            ModelInfo {
+                id: "a".into(),
+                effort: spec(&["low"], None),
+            },
+            ModelInfo {
+                id: "b".into(),
+                effort: spec(&["high"], None),
+            },
+        ],
+        ..Default::default()
+    };
+    let found = Found {
+        models: vec![
+            ModelInfo {
+                id: "a".into(),
+                effort: None,
+            },
+            ModelInfo {
+                id: "b".into(),
+                effort: None,
+            },
+            ModelInfo {
+                id: "c".into(),
+                effort: None,
+            },
+        ],
+        unresolved: vec!["a".into(), "c".into()],
+    };
+    let models = keep_earlier_levels(found, Some(&earlier));
+    assert_eq!(models[0].effort, spec(&["low"], None), "unresolved: kept");
+    assert_eq!(models[1].effort, None, "answered \"unknown\": not kept");
+    assert_eq!(models[2].effort, None, "nothing earlier");
+}
+
+// ── local servers and proxies (#78): against a local server ─────────────────
+
+/// Limits small enough for tests.
+const FAST: Limits = Limits {
+    probe_timeout: Duration::from_millis(300),
+    max_model_probes: 32,
+    model_probe_budget: Duration::from_secs(5),
+};
+
+fn ollama_server() -> FakeServer {
+    FakeServer::start_with(|request| match request.path.as_str() {
+        "/api/tags" => ok(ollama_tags()),
+        "/api/show" if request.body.contains("qwen3:8b") => ok(json!({
+            "capabilities": ["completion", "thinking"],
+            "thinking": {"values": [false, "low", "medium", "high"], "default": "medium"}
+        })),
+        "/api/show" => ok(json!({"capabilities": ["completion"]})),
+        _ => (404, None, "404 page not found".into()),
+    })
+}
+
+fn show_requests(server: &FakeServer) -> Vec<Seen> {
+    server
+        .seen()
+        .into_iter()
+        .filter(|seen| seen.path == "/api/show")
+        .collect()
+}
+
+fn discovered(path: &Path, id: &str, base_url: &str, model: &str) -> Option<EffortSpec> {
+    let cache = load_from(path);
+    let server = model_cache::server_key("openai_compatible", base_url);
+    cache
+        .entry(id, &server)
+        .and_then(|entry| entry.models.iter().find(|m| m.id == model).cloned())
+        .and_then(|model| model.effort)
+}
+
+#[test]
+fn ollama_discovery_reads_tags_then_shows_each_model_that_may_think() {
+    for suffix in ["/v1", "", "/v1/"] {
+        let server = ollama_server();
+        let path = temp_cache();
+        let base_url = format!("{}{suffix}", server.base_url);
+        let conn = connection("ollama", "ollama", &base_url, None);
+        refresh_with(&conn, &path, FAST).unwrap();
+
+        let seen = server.seen();
+        assert_eq!(seen[0].method, "GET");
+        assert_eq!(seen[0].path, "/api/tags", "base {base_url}");
+        let shows = show_requests(&server);
+        let asked: Vec<Value> = shows
+            .iter()
+            .map(|s| serde_json::from_str(&s.body).unwrap())
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                json!({"model": "qwen3:8b"}),
+                json!({"model": "older:latest"})
+            ],
+            "llama3.2's tags say it doesn't think, so it isn't asked"
+        );
+        assert!(shows.iter().all(|s| s.method == "POST" && s.key.is_none()));
+        assert_eq!(
+            discovered(&path, "ollama", &base_url, "qwen3:8b"),
+            spec(&["none", "low", "medium", "high"], Some("medium"))
+        );
+        assert_eq!(
+            discovered(&path, "ollama", &base_url, "llama3.2:latest"),
+            spec(&[], None)
+        );
+        assert_eq!(
+            discovered(&path, "ollama", &base_url, "older:latest"),
+            spec(&[], None)
+        );
+    }
+}
+
+#[test]
+fn ollama_show_calls_stop_at_the_cap_and_the_rest_keep_earlier_levels() {
+    let server = FakeServer::start_with(|request| match request.path.as_str() {
+        "/api/tags" => ok(json!({"models": [
+            {"model": "m1"}, {"model": "m2"}, {"model": "m3"}, {"model": "m4"}
+        ]})),
+        "/api/show" => ok(json!({"thinking": {"values": ["high"], "default": "high"}})),
+        _ => (404, None, String::new()),
+    });
+    let path = temp_cache();
+    let base_url = format!("{}/v1", server.base_url);
+    let conn = connection("ollama", "ollama", &base_url, None);
+    let key = model_cache::server_key(&conn.wire, &base_url);
+    modify_at(&path, |cache| {
+        cache.record_success(
+            "ollama",
+            &key,
+            vec![ModelInfo {
+                id: "m4".into(),
+                effort: spec(&["low"], None),
+            }],
+            5,
+        )
+    })
+    .unwrap();
+
+    let limits = Limits {
+        max_model_probes: 2,
+        ..FAST
+    };
+    refresh_with(&conn, &path, limits).unwrap();
+    assert_eq!(show_requests(&server).len(), 2, "capped");
+    assert_eq!(
+        discovered(&path, "ollama", &base_url, "m1"),
+        spec(&["high"], Some("high"))
+    );
+    assert_eq!(discovered(&path, "ollama", &base_url, "m3"), None);
+    assert_eq!(
+        discovered(&path, "ollama", &base_url, "m4"),
+        spec(&["low"], None),
+        "past the cap, the earlier levels stay"
+    );
+    assert_eq!(
+        cached_ids(&load_from(&path), "ollama", &key),
+        ["m1", "m2", "m3", "m4"]
+    );
+}
+
+#[test]
+fn a_slow_ollama_show_times_out_and_keeps_earlier_levels() {
+    let server = FakeServer::start_with(|request| match request.path.as_str() {
+        "/api/tags" => ok(json!({"models": [{"model": "slow"}, {"model": "quick"}]})),
+        "/api/show" if request.body.contains("slow") => {
+            std::thread::sleep(Duration::from_secs(3));
+            ok(json!({"thinking": {"values": ["max"], "default": "max"}}))
+        }
+        "/api/show" => ok(json!({"thinking": {"values": ["low"], "default": "low"}})),
+        _ => (404, None, String::new()),
+    });
+    let path = temp_cache();
+    let base_url = format!("{}/v1", server.base_url);
+    let conn = connection("ollama", "ollama", &base_url, None);
+    let key = model_cache::server_key(&conn.wire, &base_url);
+    modify_at(&path, |cache| {
+        cache.record_success(
+            "ollama",
+            &key,
+            vec![ModelInfo {
+                id: "slow".into(),
+                effort: spec(&["medium"], None),
+            }],
+            5,
+        )
+    })
+    .unwrap();
+
+    let started = Instant::now();
+    refresh_with(&conn, &path, FAST).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the slow probe was cut off: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        discovered(&path, "ollama", &base_url, "slow"),
+        spec(&["medium"], None)
+    );
+    assert_eq!(
+        discovered(&path, "ollama", &base_url, "quick"),
+        spec(&["low"], Some("low"))
+    );
+}
+
+#[test]
+fn ollama_show_calls_stop_when_their_time_budget_is_spent() {
+    let server = FakeServer::start_with(|request| match request.path.as_str() {
+        "/api/tags" => ok(json!({"models": [
+            {"model": "m1"}, {"model": "m2"}, {"model": "m3"}, {"model": "m4"}, {"model": "m5"}
+        ]})),
+        "/api/show" => {
+            std::thread::sleep(Duration::from_secs(2));
+            ok(json!({}))
+        }
+        _ => (404, None, String::new()),
+    });
+    let path = temp_cache();
+    let base_url = format!("{}/v1", server.base_url);
+    let conn = connection("ollama", "ollama", &base_url, None);
+    let limits = Limits {
+        probe_timeout: Duration::from_millis(200),
+        max_model_probes: 32,
+        model_probe_budget: Duration::from_millis(300),
+    };
+    let started = Instant::now();
+    refresh_with(&conn, &path, limits).unwrap();
+    let asked = show_requests(&server).len();
+    assert!((1..=2).contains(&asked), "{asked} /api/show calls");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let key = model_cache::server_key(&conn.wire, &base_url);
+    assert_eq!(
+        cached_ids(&load_from(&path), "ollama", &key),
+        ["m1", "m2", "m3", "m4", "m5"],
+        "every model is still listed"
+    );
+}
+
+#[test]
+fn an_ollama_without_api_tags_falls_back_to_the_openai_list() {
+    let server = FakeServer::start(|path| match path {
+        "/v1/models" => ok(json!({"data": [{"id": "qwen3:8b"}]})),
+        _ => (404, None, String::new()),
+    });
+    let path = temp_cache();
+    let base_url = format!("{}/v1", server.base_url);
+    let conn = connection("ollama", "ollama", &base_url, None);
+    let key = model_cache::server_key(&conn.wire, &base_url);
+    modify_at(&path, |cache| {
+        cache.record_success(
+            "ollama",
+            &key,
+            vec![ModelInfo {
+                id: "qwen3:8b".into(),
+                effort: spec(&["low", "high"], None),
+            }],
+            5,
+        )
+    })
+    .unwrap();
+    refresh_with(&conn, &path, FAST).unwrap();
+    let paths: Vec<String> = server.seen().into_iter().map(|s| s.path).collect();
+    assert_eq!(paths, ["/api/tags", "/v1/models"]);
+    assert_eq!(
+        discovered(&path, "ollama", &base_url, "qwen3:8b"),
+        spec(&["low", "high"], None),
+        "the levels /api/show found earlier stay"
+    );
+}
+
+#[test]
+fn a_stopped_ollama_fails_the_refresh_and_keeps_the_last_good_result() {
+    let server = FakeServer::start(|_| (503, None, "starting".into()));
+    let path = temp_cache();
+    let base_url = format!("{}/v1", server.base_url);
+    let conn = connection("ollama", "ollama", &base_url, None);
+    let key = model_cache::server_key(&conn.wire, &base_url);
+    modify_at(&path, |cache| {
+        cache.record_success(
+            "ollama",
+            &key,
+            vec![ModelInfo {
+                id: "qwen3:8b".into(),
+                effort: spec(&["low"], None),
+            }],
+            5,
+        )
+    })
+    .unwrap();
+    let err = refresh_with(&conn, &path, FAST).unwrap_err();
+    assert!(err.to_string().contains("503"), "{err}");
+    let cache = load_from(&path);
+    let entry = cache.entry("ollama", &key).unwrap();
+    assert_eq!(entry.fetched_at, Some(5));
+    assert_eq!(
+        discovered(&path, "ollama", &base_url, "qwen3:8b"),
+        spec(&["low"], None)
+    );
+}
+
+#[test]
+fn lmstudio_discovery_reads_its_own_model_list() {
+    for suffix in ["/v1", ""] {
+        let server = FakeServer::start(|path| match path {
+            "/api/v1/models" => ok(lmstudio_list()),
+            _ => (404, None, String::new()),
+        });
+        let path = temp_cache();
+        let base_url = format!("{}{suffix}", server.base_url);
+        let conn = connection("lmstudio", "lmstudio", &base_url, None);
+        refresh_with(&conn, &path, FAST).unwrap();
+        let paths: Vec<String> = server.seen().into_iter().map(|s| s.path).collect();
+        assert_eq!(paths, ["/api/v1/models"], "base {base_url}");
+        assert_eq!(server.seen()[0].key, None);
+        assert_eq!(
+            discovered(&path, "lmstudio", &base_url, "openai/gpt-oss-20b"),
+            spec(&["low", "medium", "high"], Some("medium"))
+        );
+        assert_eq!(
+            discovered(&path, "lmstudio", &base_url, "qwen/qwen3-8b"),
+            spec(&["off", "on"], Some("on"))
+        );
+        let key = model_cache::server_key(&conn.wire, &base_url);
+        assert!(
+            !cached_ids(&load_from(&path), "lmstudio", &key)
+                .contains(&"nomic-embed-text-v1.5".to_string())
+        );
+    }
+}
+
+#[test]
+fn an_older_lmstudio_falls_back_to_the_openai_list() {
+    let server = FakeServer::start(|path| match path {
+        "/v1/models" => ok(json!({"data": [{"id": "qwen/qwen3-8b"}]})),
+        _ => (
+            200,
+            None,
+            json!({"error": "Unexpected endpoint"}).to_string(),
+        ),
+    });
+    let path = temp_cache();
+    let base_url = format!("{}/v1", server.base_url);
+    let conn = connection("lmstudio", "lmstudio", &base_url, None);
+    refresh_with(&conn, &path, FAST).unwrap();
+    let key = model_cache::server_key(&conn.wire, &base_url);
+    assert_eq!(
+        cached_ids(&load_from(&path), "lmstudio", &key),
+        ["qwen/qwen3-8b"]
+    );
+}
+
+#[test]
+fn custom_discovery_reads_llamacpp_props_then_litellm_groups() {
+    let server = FakeServer::start(|path| match path {
+        "/v1/models" => ok(json!({"data": [
+            {"id": "qwen3-8b-q4"}, {"id": "claude-thinking"}, {"id": "plain"}
+        ]})),
+        "/props" => ok(llamacpp_props(json!(["none", "low", "medium", "high"]))),
+        "/model_group/info" => ok(json!({"data": [
+            {"model_group": "claude-thinking", "supports_reasoning": true,
+             "supported_reasoning_efforts": ["low", "high"]},
+            {"model_group": "qwen3-8b-q4", "supports_reasoning": true,
+             "supported_reasoning_efforts": ["max"]}
+        ]})),
+        _ => (404, None, String::new()),
+    });
+    let path = temp_cache();
+    let base_url = format!("{}/v1", server.base_url);
+    let conn = connection("custom", "custom", &base_url, Some("sk-proxy"));
+    refresh_with(&conn, &path, FAST).unwrap();
+
+    let seen = server.seen();
+    let paths: Vec<&str> = seen.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/v1/models",
+            "/props",
+            "/v1/model_group/info",
+            "/model_group/info"
+        ],
+        "llama.cpp without /v1; LiteLLM as is, then at its root"
+    );
+    assert!(
+        seen.iter()
+            .all(|s| s.key.as_deref() == Some("Bearer sk-proxy"))
+    );
+    assert_eq!(
+        discovered(&path, "custom", &base_url, "qwen3-8b-q4"),
+        spec(&["none", "low", "medium", "high"], None),
+        "LiteLLM doesn't overwrite what llama.cpp said"
+    );
+    assert_eq!(
+        discovered(&path, "custom", &base_url, "claude-thinking"),
+        spec(&["low", "high"], None)
+    );
+    assert_eq!(discovered(&path, "custom", &base_url, "plain"), None);
+}
+
+#[test]
+fn litellm_at_a_root_base_url_is_asked_once() {
+    let server = FakeServer::start(|path| match path {
+        "/models" => ok(json!({"data": [{"id": "claude-thinking"}]})),
+        "/model_group/info" => ok(litellm_groups()),
+        _ => (404, None, String::new()),
+    });
+    let path = temp_cache();
+    let conn = connection("custom", "custom", &server.base_url, None);
+    refresh_with(&conn, &path, FAST).unwrap();
+    let paths: Vec<String> = server.seen().into_iter().map(|s| s.path).collect();
+    assert_eq!(paths, ["/models", "/props", "/model_group/info"]);
+    assert_eq!(
+        discovered(&path, "custom", &server.base_url, "claude-thinking"),
+        spec(&["low", "medium", "high"], None)
+    );
+}
+
+#[test]
+fn failing_best_effort_probes_keep_the_ids_and_the_earlier_levels() {
+    let server = FakeServer::start(|path| match path {
+        "/v1/models" => ok(json!({"data": [{"id": "local-gguf"}, {"id": "other"}]})),
+        "/props" => (500, None, "boom".into()),
+        _ => (404, None, String::new()),
+    });
+    let path = temp_cache();
+    let base_url = format!("{}/v1", server.base_url);
+    let conn = connection("custom", "custom", &base_url, None);
+    let key = model_cache::server_key(&conn.wire, &base_url);
+    modify_at(&path, |cache| {
+        cache.record_success(
+            "custom",
+            &key,
+            vec![ModelInfo {
+                id: "local-gguf".into(),
+                effort: spec(&["low", "high"], None),
+            }],
+            5,
+        )
+    })
+    .unwrap();
+    refresh_with(&conn, &path, FAST).unwrap();
+    let cache = load_from(&path);
+    let entry = cache.entry("custom", &key).unwrap();
+    assert!(entry.error.is_none(), "best-effort probes fail quietly");
+    assert_ne!(entry.fetched_at, Some(5));
+    assert_eq!(cached_ids(&cache, "custom", &key), ["local-gguf", "other"]);
+    assert_eq!(
+        discovered(&path, "custom", &base_url, "local-gguf"),
+        spec(&["low", "high"], None)
+    );
+}
+
+#[test]
+fn a_slow_best_effort_probe_is_cut_off() {
+    let server = FakeServer::start(|path| match path {
+        "/v1/models" => ok(json!({"data": [{"id": "m"}]})),
+        "/props" => {
+            std::thread::sleep(Duration::from_secs(3));
+            ok(llamacpp_props(json!(["low"])))
+        }
+        _ => (404, None, String::new()),
+    });
+    let path = temp_cache();
+    let base_url = format!("{}/v1", server.base_url);
+    let conn = connection("custom", "custom", &base_url, None);
+    let started = Instant::now();
+    refresh_with(&conn, &path, FAST).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(discovered(&path, "custom", &base_url, "m"), None);
+}
+
+#[test]
+fn other_presets_get_no_local_probes() {
+    let server = FakeServer::start(|_| ok(json!({"data": [{"id": "llama-3.3-70b"}]})));
+    let path = temp_cache();
+    let base_url = format!("{}/openai/v1", server.base_url);
+    let conn = connection("groq", "groq", &base_url, Some("gsk-test"));
+    refresh_with(&conn, &path, FAST).unwrap();
+    let paths: Vec<String> = server.seen().into_iter().map(|s| s.path).collect();
+    assert_eq!(paths, ["/openai/v1/models"]);
+}
+
+#[test]
+fn no_local_probe_follows_a_redirect_to_another_server() {
+    // (preset, the path that redirects away)
+    let cases = [
+        ("ollama", "/api/tags"),
+        ("ollama", "/api/show"),
+        ("lmstudio", "/api/v1/models"),
+        ("custom", "/props"),
+        ("custom", "/v1/model_group/info"),
+        ("custom", "/model_group/info"),
+    ];
+    for (preset, away) in cases {
+        let other = FakeServer::start(|_| ok(json!({"models": [], "data": []})));
+        let target = format!("{}/stolen", other.base_url);
+        let server = FakeServer::start(move |path| {
+            if path == away {
+                return (302, Some(target.clone()), String::new());
+            }
+            match path {
+                "/v1/models" => ok(json!({"data": [{"id": "m"}]})),
+                "/api/tags" => ok(json!({"models": [{"model": "m"}]})),
+                _ => (404, None, String::new()),
+            }
+        });
+        let path = temp_cache();
+        let base_url = format!("{}/v1", server.base_url);
+        let conn = connection(preset, preset, &base_url, Some("sk-local-secret"));
+        refresh_with(&conn, &path, FAST).unwrap();
+        assert!(
+            server.seen().iter().any(|s| s.path == away),
+            "{preset}: {away} was asked"
+        );
+        assert!(
+            other.seen().is_empty(),
+            "{preset}: a redirect from {away} took nothing to the other server"
+        );
+        let key = model_cache::server_key("openai_compatible", &base_url);
+        assert_eq!(
+            cached_ids(&load_from(&path), preset, &key),
+            ["m"],
+            "{preset}: discovery still lists the model"
+        );
+    }
 }
