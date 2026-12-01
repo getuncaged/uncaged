@@ -6,7 +6,7 @@ use parking_lot::FairMutex;
 use serde::{Deserialize, Serialize};
 use uncaged_ui::{Entity, EntityId, ModelContext, ModelHandle, SingletonEntity};
 
-use crate::ai::agent::conversation::AIConversationId;
+use crate::ai::agent::conversation::{AIConversationId, ConversationStatus};
 use crate::ai::agent::task::TaskId;
 use crate::ai::agent::{
     AIAgentActionId, AIAgentActionResultType, AIAgentContext, CancellationReason,
@@ -212,6 +212,28 @@ impl CLISubagentController {
                 let has_agent_metadata = block.agent_interaction_metadata().is_some();
                 drop(terminal_model);
                 let removed_subagent_state = me.active_subagents_by_block.remove(&block_id);
+                // The agent may still be working on this command: a pending
+                // `read_shell_command_output` that waits for it to finish (or a
+                // write that ended it) is still running here, and completes with
+                // the result when the next prompt arrives (`BlockMetadataReceived`);
+                // the agent then replies. Cancelling here would drop that reply
+                // (#55), and leaving the agent view would hide it (#71), so
+                // neither happens while something is in flight. The status alone
+                // isn't enough: taking over a command cancels the agent's wait but
+                // leaves the conversation in progress, with nothing to finish it.
+                let agent_still_working = conversation_id.as_ref().is_some_and(|id| {
+                    BlocklistAIHistoryModel::as_ref(ctx)
+                        .conversation(id)
+                        .is_some_and(|conversation| conversation.status().is_in_progress())
+                        && (me
+                            .action_model
+                            .as_ref(ctx)
+                            .has_unfinished_actions_for_conversation(*id)
+                            || me
+                                .controller
+                                .as_ref(ctx)
+                                .has_active_stream_for_conversation(*id, ctx))
+                });
                 if removed_subagent_state
                     .as_ref()
                     .is_some_and(|state| state.last_snapshot_at.is_some())
@@ -228,17 +250,6 @@ impl CLISubagentController {
                             controller.read(ctx, |controller, _| controller.is_inline())
                         });
 
-                    // The agent may still be working on this command: a pending
-                    // `read_shell_command_output` that waits for it to finish
-                    // completes with the result now, and the agent then replies.
-                    // Cancelling here would drop that reply (#55), so only end a
-                    // conversation that has nothing in flight.
-                    let agent_still_working = conversation_id.as_ref().is_some_and(|id| {
-                        BlocklistAIHistoryModel::as_ref(ctx)
-                            .conversation(id)
-                            .is_some_and(|conversation| conversation.status().is_in_progress())
-                    });
-
                     if is_inline_agent_view && !agent_still_working {
                         // Mark conversation as successfully completed BEFORE exiting agent view.
                         // The command finished naturally, so this is a successful completion.
@@ -250,6 +261,26 @@ impl CLISubagentController {
                                     ctx,
                                 );
                             });
+                            // The cancel ends the conversation through what it
+                            // cancels. After a take-over there's nothing left to
+                            // cancel (the take-over cancelled the agent's wait but
+                            // kept the conversation in progress), so end it here.
+                            let history_model = BlocklistAIHistoryModel::handle(ctx);
+                            let still_in_progress = history_model
+                                .as_ref(ctx)
+                                .conversation(&conversation_id)
+                                .is_some_and(|conversation| conversation.status().is_in_progress());
+                            if still_in_progress {
+                                let terminal_view_id = me.terminal_view_id;
+                                history_model.update(ctx, |history_model, ctx| {
+                                    history_model.update_conversation_status(
+                                        terminal_view_id,
+                                        conversation_id,
+                                        ConversationStatus::Success,
+                                        ctx,
+                                    );
+                                });
+                            }
                         }
                     }
 
@@ -261,10 +292,19 @@ impl CLISubagentController {
                 }
 
                 // Exit inline agent view if agent was tagged in or had metadata (was in control).
+                // If the agent is still replying in the conversation the view
+                // shows, show that conversation instead, so the reply is drawn.
                 if let Some(agent_view_controller) = &me.agent_view_controller {
                     agent_view_controller.update(ctx, |controller, ctx| {
                         if controller.is_inline() && (was_agent_tagged_in || has_agent_metadata) {
-                            controller.exit_agent_view(ctx);
+                            if agent_still_working
+                                && controller.agent_view_state().active_conversation_id()
+                                    == conversation_id
+                            {
+                                controller.switch_inline_to_chronological(ctx);
+                            } else {
+                                controller.exit_agent_view(ctx);
+                            }
                         }
                     });
                 }
