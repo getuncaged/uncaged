@@ -31,6 +31,7 @@ mod code_search;
 mod config;
 mod connections;
 mod effort;
+mod effort_style;
 mod engine;
 mod fsutil;
 mod model;
@@ -73,6 +74,7 @@ pub use effort::{
     EffortInputs, EffortState, LevelSource, format_levels as format_effort_levels,
     label as effort_label, parse_levels as parse_effort_levels, resolve as resolve_effort,
 };
+pub use effort_style::EffortStyle;
 pub use engine::{EngineStream, run_turn};
 pub use models::discover as discover_models;
 

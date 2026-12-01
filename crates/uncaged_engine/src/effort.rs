@@ -12,13 +12,15 @@
 //!   2. levels discovered from the provider (added by #76, #78 and #79);
 //!   3. the built-in table for the preset ([`crate::catalog::builtin_effort_levels`]).
 //!
-//! Whether a level is actually sent is decided later, where the request is built,
-//! by the [replay gate](crate::replay_gate).
+//! How a level is sent is the connection's [send style](crate::effort_style).
+//! Whether it's actually sent is decided later, where the request is built, by
+//! that style and the [replay gate](crate::replay_gate).
 
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::catalog;
+use crate::effort_style::EffortStyle;
 use crate::replay_gate::{self, GateWire};
 
 /// The rank of a known level name, low to high. `none` and `off` both mean
@@ -150,6 +152,9 @@ pub struct EffortInputs<'a> {
     /// discovered (always, until discovery lands); `Some(&[])` when the provider
     /// said the model has none.
     pub discovered: Option<&'a [String]>,
+    /// The connection's own send style; `None` uses the preset's
+    /// ([`EffortStyle::preset_default`]).
+    pub style: Option<EffortStyle>,
 }
 
 /// A connection's effort, resolved for its current model.
@@ -168,6 +173,9 @@ pub struct EffortState {
     pub adjusted: bool,
     /// The replay gate keeps `effective` out of the request for this model.
     pub held_back: bool,
+    /// How the level is sent; `None` for CLI agents. With
+    /// [`EffortStyle::Never`], nothing is sent whatever the level.
+    pub style: Option<EffortStyle>,
 }
 
 /// The current model's levels and where they came from: the manual field, then
@@ -199,10 +207,13 @@ pub fn resolve(inputs: &EffortInputs) -> EffortState {
     let saved = inputs.saved.and_then(normalize);
     let effective = effective(saved.as_deref(), &levels);
     let adjusted = saved.is_some() && effective != saved;
+    let style = EffortStyle::resolve(inputs.style, inputs.preset, inputs.wire);
+    // "Never send" isn't the gate holding effort back: nothing is sent either way.
+    let shape = style.and_then(EffortStyle::shape);
     let held_back = effective.is_some()
-        && gate_wire(inputs.wire, inputs.base_url).is_some_and(|wire| {
-            !replay_gate::allows(wire, inputs.model, replay_gate::shape_for(wire))
-        });
+        && gate_wire(inputs.wire, inputs.base_url)
+            .zip(shape)
+            .is_some_and(|(wire, shape)| !replay_gate::allows(wire, inputs.model, shape));
     EffortState {
         levels,
         source,
@@ -210,6 +221,7 @@ pub fn resolve(inputs: &EffortInputs) -> EffortState {
         effective,
         adjusted,
         held_back,
+        style,
     }
 }
 

@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{Preset, Wire};
 use crate::config::{ProviderConfig, UncagedConfig};
 use crate::effort::{EffortInputs, EffortState};
-use crate::{catalog, config, effort};
+use crate::effort_style::EffortStyle;
+use crate::{catalog, config, effort, effort_style};
 
 const DEFAULT_MAX_TOKENS: u32 = 8192;
 
@@ -66,6 +67,15 @@ pub struct Connection {
         deserialize_with = "effort::deserialize_levels"
     )]
     pub effort_levels: Vec<String>,
+    /// How effort is sent, when it differs from the preset's
+    /// ([`EffortStyle::preset_default`]); `None` follows the preset. Lets a
+    /// custom endpoint that rejects the parameter never be sent it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "effort_style::deserialize_style"
+    )]
+    pub effort_style: Option<EffortStyle>,
     /// Whether this provider requires an API key (drives the "Needs key" badge).
     #[serde(default)]
     pub needs_key: bool,
@@ -101,9 +111,16 @@ impl Connection {
             max_tokens: DEFAULT_MAX_TOKENS,
             effort: None,
             effort_levels: Vec::new(),
+            effort_style: None,
             needs_key: preset.needs_key,
             local: preset.local,
         }
+    }
+
+    /// How this connection sends effort: its own style when it fits the wire,
+    /// else its preset's. `None` for CLI agents.
+    pub fn resolved_effort_style(&self) -> Option<EffortStyle> {
+        EffortStyle::resolve(self.effort_style, &self.preset, &self.wire)
     }
 
     /// Is this connection fully configured enough to run?
@@ -150,17 +167,19 @@ impl Connection {
             saved: self.effort.as_deref(),
             manual: &self.effort_levels,
             discovered,
+            style: self.effort_style,
         })
     }
 
     /// Project this connection onto the engine's single-provider config shape.
     ///
     /// The effort is the level resolved for the current model (nothing when the
-    /// model supports none); the replay gate is applied later, where each
-    /// request is built.
+    /// model supports none), with the style it's sent in; the replay gate is
+    /// applied later, where each request is built.
     pub fn to_provider(&self) -> ProviderConfig {
         // Discovered levels join here once discovery lands (#76, #78, #79).
         let effort = self.effort_state(None).effective;
+        let effort_style = self.resolved_effort_style();
         match self.wire.as_str() {
             "anthropic" => ProviderConfig::Anthropic {
                 api_key: self.api_key.clone().unwrap_or_default(),
@@ -172,6 +191,7 @@ impl Connection {
                 },
                 max_tokens: self.max_tokens,
                 effort: effort.clone(),
+                effort_style,
             },
             "cli" => ProviderConfig::Acp {
                 command: self.cli_command.clone(),
@@ -186,6 +206,7 @@ impl Connection {
                 max_tokens: self.max_tokens,
                 label: Some(self.label.clone()),
                 effort,
+                effort_style,
             },
         }
     }
@@ -298,12 +319,18 @@ fn read() -> anyhow::Result<Roster> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Roster::default()),
         Err(err) => anyhow::bail!("{} couldn't be read: {err}", path.display()),
     };
-    serde_json::from_str::<Roster>(&contents).map_err(|err| {
+    let mut roster = serde_json::from_str::<Roster>(&contents).map_err(|err| {
         anyhow::anyhow!(
             "{} couldn't be read ({err}). Fix or remove the file; Uncaged won't overwrite it.",
             path.display()
         )
-    })
+    })?;
+    // A hand-edited style the connection's wire can't send falls back to the
+    // preset's (product invariant 18).
+    for conn in &mut roster.connections {
+        conn.effort_style = effort_style::checked(conn.effort_style, &conn.wire, &conn.id);
+    }
+    Ok(roster)
 }
 
 /// Read the roster for display. A file that can't be read shows as empty (and
@@ -426,6 +453,9 @@ pub struct ConnectionFields {
     pub effort: Option<String>,
     /// The manual **Effort levels**; empty for none.
     pub effort_levels: Vec<String>,
+    /// How effort is sent; `None` follows the preset. A style the same as the
+    /// preset's is stored as `None`, so the connection keeps following it.
+    pub effort_style: Option<EffortStyle>,
 }
 
 /// What [`add_configured`] did.
@@ -505,6 +535,7 @@ fn apply_fields(conn: &mut Connection, fields: ConnectionFields) -> anyhow::Resu
     conn.model = fields.model.trim().to_string();
     conn.effort = fields.effort.as_deref().and_then(effort::normalize);
     conn.effort_levels = effort::ordered(&fields.effort_levels);
+    conn.effort_style = own_style(fields.effort_style, &conn.preset, &conn.wire);
     // A CLI agent is customized through its command line (its editable lever),
     // not a URL/key: store the edited argv and keep base_url empty. An HTTP
     // provider is the mirror image — the URL is its base_url and it has no
@@ -643,6 +674,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             base_url,
             max_tokens,
             effort,
+            effort_style,
         } => Connection {
             id: roster.unique_id("anthropic"),
             preset: "anthropic".to_string(),
@@ -655,6 +687,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             max_tokens: *max_tokens,
             effort: effort.clone(),
             effort_levels: Vec::new(),
+            effort_style: own_style(*effort_style, "anthropic", "anthropic"),
             needs_key: true,
             local: false,
         },
@@ -664,6 +697,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             model,
             max_tokens,
             effort,
+            effort_style,
             label,
         } => {
             let preset = match_openai_preset(base_url);
@@ -679,6 +713,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
                 max_tokens: *max_tokens,
                 effort: effort.clone(),
                 effort_levels: Vec::new(),
+                effort_style: own_style(*effort_style, preset.id, "openai_compatible"),
                 needs_key: preset.needs_key,
                 local: preset.local,
             }
@@ -702,10 +737,20 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             max_tokens: DEFAULT_MAX_TOKENS,
             effort: effort.clone(),
             effort_levels: Vec::new(),
+            effort_style: None,
             needs_key: false,
             local: true,
         },
     }
+}
+
+/// The style a connection keeps as its own, from the editor or a seeding
+/// `engine.json`: the given one, when the wire can send it and it isn't the
+/// preset's anyway.
+fn own_style(configured: Option<EffortStyle>, preset: &str, wire: &str) -> Option<EffortStyle> {
+    configured.filter(|style| {
+        style.fits(wire) && Some(*style) != EffortStyle::preset_default(preset, wire)
+    })
 }
 
 /// Guess which OpenAI-compatible preset a base URL corresponds to (for icon /

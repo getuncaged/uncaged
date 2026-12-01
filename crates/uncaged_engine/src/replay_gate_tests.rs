@@ -98,12 +98,47 @@ fn an_untested_pair_gets_nothing() {
 
 #[test]
 fn models_that_dont_need_replay_are_never_held_back() {
-    for (wire, model) in [
-        (GateWire::OpenAiCompatible, "gpt-5"),
-        (GateWire::OpenAiCompatible, "gpt-oss:20b"),
-        (GateWire::Anthropic, "MiniMax-M2"),
+    for (wire, model, shape) in [
+        (
+            GateWire::OpenAiCompatible,
+            "gpt-5",
+            EffortShape::ReasoningEffort,
+        ),
+        (
+            GateWire::OpenAiCompatible,
+            "gpt-oss:20b",
+            EffortShape::ReasoningEffort,
+        ),
+        (
+            GateWire::OpenAiCompatible,
+            "gpt-oss:20b",
+            EffortShape::ReasoningObject,
+        ),
+        (
+            GateWire::Anthropic,
+            "MiniMax-M2",
+            EffortShape::OutputConfigEffort,
+        ),
     ] {
-        assert!(allows(wire, model, shape_for(wire)), "{model}");
+        assert!(allows(wire, model, shape), "{model}");
+    }
+}
+
+#[test]
+fn the_reasoning_object_is_untested_on_openrouter_for_every_family() {
+    // No live check of `reasoning: {effort}` is recorded yet (#75), so every
+    // model sent effort on OpenRouter gets nothing in it.
+    for model in [
+        "deepseek/deepseek-r1",
+        "moonshotai/kimi-k2-thinking",
+        "anthropic/claude-sonnet-4.5",
+        "openai/gpt-5",
+        "qwen/qwen3-235b-a22b",
+    ] {
+        assert!(
+            !allows(GateWire::OpenRouter, model, EffortShape::ReasoningObject),
+            "{model}"
+        );
     }
 }
 

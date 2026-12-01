@@ -11546,6 +11546,7 @@ dependencies = [
  "futures",
  "prost-types",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",

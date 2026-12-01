@@ -20,6 +20,8 @@ use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 
+use crate::effort_style::EffortStyle;
+
 /// The default Anthropic API base. Uncaged only talks to the public
 /// Messages API; no Warp endpoint is involved.
 pub const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -73,6 +75,14 @@ pub enum ProviderConfig {
             deserialize_with = "crate::effort::deserialize_effort"
         )]
         effort: Option<String>,
+        /// How `effort` is sent ([`crate::effort_style`]). `None`, or a style
+        /// this wire can't send, uses the wire's usual one: `output_config.effort`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::effort_style::deserialize_style"
+        )]
+        effort_style: Option<EffortStyle>,
     },
     /// Any OpenAI Chat Completions-compatible endpoint.
     #[serde(rename = "openai_compatible")]
@@ -98,6 +108,14 @@ pub enum ProviderConfig {
             deserialize_with = "crate::effort::deserialize_effort"
         )]
         effort: Option<String>,
+        /// How `effort` is sent ([`crate::effort_style`]). `None`, or a style
+        /// this wire can't send, uses the wire's usual one: `reasoning_effort`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::effort_style::deserialize_style"
+        )]
+        effort_style: Option<EffortStyle>,
     },
     /// Delegate to a CLI agent over the Agent Client Protocol (stdio JSON-RPC).
     /// e.g. command = ["claude-code-acp"] or ["gemini", "--experimental-acp"].
@@ -257,6 +275,7 @@ fn read_env_config() -> Option<UncagedConfig> {
             base_url: base_url.unwrap_or_else(anthropic_base_url),
             max_tokens: DEFAULT_MAX_TOKENS,
             effort: None,
+            effort_style: None,
         },
         "openai" | "openrouter" | "ollama" | "lmstudio" | "openai_compatible" => {
             let default_base = match provider.as_str() {
@@ -273,6 +292,7 @@ fn read_env_config() -> Option<UncagedConfig> {
                 max_tokens: DEFAULT_MAX_TOKENS,
                 label: Some(provider.clone()),
                 effort: None,
+                effort_style: None,
             }
         }
         "acp" => {

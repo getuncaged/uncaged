@@ -29,6 +29,7 @@ fn lmstudio_config() -> UncagedConfig {
             model: MODEL.to_string(),
             max_tokens: 512,
             effort: None,
+            effort_style: None,
             label: Some("lmstudio".to_string()),
         },
     }
