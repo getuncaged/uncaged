@@ -9,7 +9,7 @@ use serde_json::json;
 use crate::config::{ProviderConfig, UncagedConfig};
 use crate::model::NeutralMsg;
 use crate::proto::api;
-use crate::tools::{ToolRegistry, decode_history_result};
+use crate::tools::{McpToolNames, ToolRegistry, decode_history_result, decode_tool_call_named};
 use crate::{request_parse, wire};
 
 // ---- config round-trips (must match what script/uncaged-setup writes) ----
@@ -281,6 +281,131 @@ fn an_ordinary_turn_does_not_offer_suggest_prompt() {
         !names.contains(&"suggest_prompt"),
         "suggest_prompt offered on an ordinary turn: {names:?}"
     );
+}
+
+/// A request whose MCP servers are given as (id, name, tool names).
+fn request_with_mcp(servers: &[(&str, &str, &[&str])]) -> api::Request {
+    use api::request::mcp_context::{McpServer, McpTool};
+    api::Request {
+        mcp_context: Some(api::request::McpContext {
+            servers: servers
+                .iter()
+                .map(|(id, name, tools)| McpServer {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    tools: tools
+                        .iter()
+                        .map(|tool| McpTool {
+                            name: tool.to_string(),
+                            description: format!("{name}'s {tool}"),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }),
+        settings: Some(api::request::Settings {
+            supported_tools: vec![api::ToolType::Grep as i32],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn mcp_call_of(tool: Option<api::message::tool_call::Tool>) -> (String, String) {
+    match tool {
+        Some(api::message::tool_call::Tool::CallMcpTool(call)) => (call.server_id, call.name),
+        other => panic!("expected an MCP call, got {other:?}"),
+    }
+}
+
+/// An MCP tool named like a built-in is offered under its server's name, and
+/// its calls reach its server; the built-in keeps its name (#90).
+#[test]
+fn an_mcp_tool_named_like_a_built_in_reaches_its_server() {
+    let request = request_with_mcp(&[("srv-1", "Code Search", &["grep", "lookup"])]);
+    let registry = ToolRegistry::build(&request, false);
+    let names: Vec<&str> = registry.specs.iter().map(|s| s.name.as_str()).collect();
+
+    assert_eq!(names.iter().filter(|name| **name == "grep").count(), 1);
+    assert!(names.contains(&"Code_Search__grep"), "{names:?}");
+    assert!(
+        names.contains(&"lookup"),
+        "a unique name is kept: {names:?}"
+    );
+
+    let call = registry.encode("Code_Search__grep", &json!({ "pattern": "x" }));
+    assert_eq!(mcp_call_of(call), ("srv-1".into(), "grep".into()));
+    assert!(matches!(
+        registry.encode("grep", &json!({ "queries": ["x"], "path": "." })),
+        Some(api::message::tool_call::Tool::Grep(_))
+    ));
+}
+
+/// Two servers with a tool of the same name: both are offered, under
+/// different names, and each call reaches its own server (#90).
+#[test]
+fn mcp_tools_with_the_same_name_on_two_servers_stay_apart() {
+    let request = request_with_mcp(&[("a", "Linear", &["search"]), ("b", "GitHub", &["search"])]);
+    let registry = ToolRegistry::build(&request, false);
+    let names: Vec<&str> = registry.specs.iter().map(|s| s.name.as_str()).collect();
+    assert!(names.contains(&"Linear__search"), "{names:?}");
+    assert!(names.contains(&"GitHub__search"), "{names:?}");
+    assert!(!names.contains(&"search"), "{names:?}");
+
+    let linear = registry.encode("Linear__search", &json!({}));
+    let github = registry.encode("GitHub__search", &json!({}));
+    assert_eq!(mcp_call_of(linear), ("a".into(), "search".into()));
+    assert_eq!(mcp_call_of(github), ("b".into(), "search".into()));
+}
+
+/// A tool name model APIs reject is cleaned up, and the names stay unique
+/// even when the cleaned-up names would clash.
+#[test]
+fn invalid_and_clashing_mcp_tool_names_are_made_valid_and_unique() {
+    let request = request_with_mcp(&[("a", "jira", &["get.issue"]), ("b", "jira", &["get.issue"])]);
+    let registry = ToolRegistry::build(&request, false);
+    let names: Vec<&str> = registry
+        .specs
+        .iter()
+        .map(|s| s.name.as_str())
+        .filter(|name| *name != "grep")
+        .collect();
+    assert_eq!(names, vec!["jira__get_issue", "jira__get_issue_2"]);
+    let second = registry.encode("jira__get_issue_2", &json!({}));
+    assert_eq!(mcp_call_of(second), ("b".into(), "get.issue".into()));
+
+    let long = "x".repeat(80);
+    let request = request_with_mcp(&[("c", "server", &[long.as_str()])]);
+    let registry = ToolRegistry::build(&request, false);
+    assert!(registry.specs.iter().all(|s| s.name.len() <= 64));
+}
+
+/// A past call to a renamed MCP tool is replayed under the name the tool is
+/// offered under, so the history matches the tools the model sees.
+#[test]
+fn a_past_mcp_call_is_replayed_under_its_offered_name() {
+    let request = request_with_mcp(&[("srv-1", "Code Search", &["grep"])]);
+    let names = McpToolNames::from_request(&request);
+    let call = api::message::ToolCall {
+        tool_call_id: "call-1".into(),
+        tool: Some(api::message::tool_call::Tool::CallMcpTool(
+            api::message::tool_call::CallMcpTool {
+                name: "grep".into(),
+                server_id: "srv-1".into(),
+                args: None,
+            },
+        )),
+    };
+    assert_eq!(
+        decode_tool_call_named(&call, &names).name,
+        "Code_Search__grep"
+    );
+    // A server that's no longer connected: the call keeps its own name.
+    let gone = McpToolNames::default();
+    assert_eq!(decode_tool_call_named(&call, &gone).name, "grep");
 }
 
 #[test]
