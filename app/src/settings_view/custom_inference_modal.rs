@@ -69,6 +69,9 @@ pub struct EffortChoice {
 /// built-in tables are per preset and wire.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EffortContext {
+    /// The connection being edited, empty for a new one. A CLI agent's levels are the
+    /// ones it advertised on this connection.
+    pub connection_id: String,
     pub preset: String,
     /// "anthropic" | "openai_compatible" | "cli".
     pub wire: String,
@@ -477,6 +480,7 @@ impl CustomEndpointModal {
             &self.effort_levels_editor.as_ref(ctx).buffer_text(ctx),
         );
         let effort = crate::uncaged::effort_view(
+            &context.connection_id,
             &context.preset,
             &context.wire,
             &base_url,

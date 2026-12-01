@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::config::{ProviderConfig, UncagedConfig};
+use crate::config::{AcpEffort, ProviderConfig, UncagedConfig};
 use crate::{config, connections};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -138,6 +138,86 @@ fn to_provider_maps_each_wire() {
         }
         other => panic!("expected Acp, got {other:?}"),
     }
+}
+
+fn cli_connection(preset: &str, command: &str, effort: Option<&str>) -> connections::Connection {
+    connections::Connection {
+        id: format!("{preset}-conn"),
+        preset: preset.into(),
+        label: preset.into(),
+        wire: "cli".into(),
+        base_url: String::new(),
+        api_key: None,
+        model: "sonnet".into(),
+        cli_command: vec![command.into()],
+        max_tokens: 8192,
+        effort: effort.map(str::to_string),
+        effort_levels: vec![],
+        needs_key: false,
+        local: true,
+    }
+}
+
+#[test]
+fn claude_codes_projection_is_unchanged() {
+    let conn = cli_connection("claude-code", "claude-code-acp", Some("max"));
+    assert!(!conn.effort_via_config_option());
+    let provider = conn.to_provider();
+    // Exactly what `engine.json` held before #79: no new keys.
+    assert_eq!(
+        serde_json::to_value(&provider).unwrap(),
+        serde_json::json!({
+            "kind": "acp",
+            "command": ["claude-code-acp"],
+            "model": "sonnet",
+            "effort": "max",
+        })
+    );
+    // And an `engine.json` from before #79 reads as Claude Code's path.
+    let old: ProviderConfig =
+        serde_json::from_str(r#"{"kind":"acp","command":["claude-code-acp"],"effort":"high"}"#)
+            .unwrap();
+    match old {
+        ProviderConfig::Acp {
+            effort_via,
+            effort_levels,
+            connection_id,
+            ..
+        } => {
+            assert_eq!(effort_via, AcpEffort::ClaudeCodeOptions);
+            assert!(effort_levels.is_empty());
+            assert_eq!(connection_id, None);
+        }
+        other => panic!("expected Acp, got {other:?}"),
+    }
+}
+
+#[test]
+fn another_cli_agent_projects_its_choice_for_the_session_to_resolve() {
+    let mut conn = cli_connection("codex", "codex", Some("xhigh"));
+    conn.effort_levels = vec!["low".into(), "high".into()];
+    assert!(conn.effort_via_config_option());
+    match conn.to_provider() {
+        ProviderConfig::Acp {
+            effort,
+            effort_via,
+            effort_levels,
+            connection_id,
+            ..
+        } => {
+            // The choice itself, unresolved: only the session knows the agent's levels.
+            assert_eq!(effort.as_deref(), Some("xhigh"));
+            assert_eq!(effort_via, AcpEffort::ConfigOption);
+            assert_eq!(effort_levels, ["low", "high"]);
+            assert_eq!(connection_id.as_deref(), Some("codex-conn"));
+        }
+        other => panic!("expected Acp, got {other:?}"),
+    }
+    // A Default choice projects nothing.
+    let provider = cli_connection("gemini-cli", "gemini", None).to_provider();
+    let value = serde_json::to_value(&provider).unwrap();
+    assert_eq!(value.get("effort"), None);
+    assert_eq!(value["effort_via"], "config_option");
 }
 
 // ── full roster flow (disk, serialized) ─────────────────────────────────────

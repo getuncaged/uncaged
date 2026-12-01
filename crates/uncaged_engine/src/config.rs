@@ -106,15 +106,55 @@ pub enum ProviderConfig {
         command: Vec<String>,
         #[serde(default)]
         model: Option<String>,
-        /// The effort level to send, resolved for `model` from the connection's
-        /// choice ([`crate::effort`]); `None` sends nothing.
+        /// The effort; `None` sends nothing. With [`AcpEffort::ClaudeCodeOptions`]
+        /// it's the level to send, resolved for `model` from the connection's choice
+        /// ([`crate::effort`]). With [`AcpEffort::ConfigOption`] it's the choice
+        /// itself, resolved when a session starts against the levels the agent
+        /// advertises, which only the session knows.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::effort::deserialize_effort"
         )]
         effort: Option<String>,
+        /// How the effort reaches the agent.
+        #[serde(default, skip_serializing_if = "AcpEffort::is_claude_code_options")]
+        effort_via: AcpEffort,
+        /// The connection's manual **Effort levels**, which replace the levels the
+        /// agent advertises ([`AcpEffort::ConfigOption`] only).
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            deserialize_with = "crate::effort::deserialize_levels"
+        )]
+        effort_levels: Vec<String>,
+        /// The roster connection this was projected from, under which the options
+        /// the agent advertises are remembered for the picker
+        /// ([`AcpEffort::ConfigOption`] only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection_id: Option<String>,
     },
+}
+
+/// How a CLI agent is given its effort.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpEffort {
+    /// Claude Code: `effort` in the Agent SDK options at `session/new`
+    /// (`_meta.claudeCode.options`). Also what an `engine.json` written before
+    /// #79 means.
+    #[default]
+    ClaudeCodeOptions,
+    /// Every other agent: the session config option with category
+    /// `thought_level`, set with `session/set_config_option`
+    /// ([`crate::acp_config`]).
+    ConfigOption,
+}
+
+impl AcpEffort {
+    fn is_claude_code_options(&self) -> bool {
+        *self == AcpEffort::ClaudeCodeOptions
+    }
 }
 
 fn anthropic_base_url() -> String {
@@ -285,6 +325,9 @@ fn read_env_config() -> Option<UncagedConfig> {
                 command,
                 model,
                 effort: None,
+                effort_via: AcpEffort::default(),
+                effort_levels: Vec::new(),
+                connection_id: None,
             }
         }
         _ => return None,

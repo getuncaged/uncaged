@@ -309,7 +309,7 @@ mod imp {
             model: c.model.clone(),
             models,
             cli_command: c.cli_command.clone(),
-            effort: effort_view_of(c.effort_state(None)),
+            effort: effort_view_of(c.known_effort_state()),
             manual_effort_levels: c.effort_levels.clone(),
             needs_key: c.needs_key,
             local: c.local,
@@ -344,8 +344,10 @@ mod imp {
 
     /// The effort the editor shows while it's being filled in: what a connection from
     /// `preset` over `wire` to `base_url`, running `model` with `saved` and the manual
-    /// levels typed so far, would offer and send.
+    /// levels typed so far, would offer and send. `connection_id` is the connection being
+    /// edited (empty for a new one): a CLI agent's levels are the ones it advertised there.
     pub fn effort_view(
+        connection_id: &str,
         preset: &str,
         wire: &str,
         base_url: &str,
@@ -353,7 +355,7 @@ mod imp {
         saved: Option<&str>,
         manual_levels: &[String],
     ) -> EffortView {
-        effort_view_of(uncaged_engine::resolve_effort(
+        effort_view_of(uncaged_engine::resolve_known_effort(
             &uncaged_engine::EffortInputs {
                 wire,
                 preset,
@@ -363,6 +365,7 @@ mod imp {
                 manual: manual_levels,
                 discovered: None,
             },
+            connection_id,
         ))
     }
 
@@ -493,6 +496,7 @@ mod imp {
         false
     }
     pub fn effort_view(
+        _connection_id: &str,
         _preset: &str,
         _wire: &str,
         _base_url: &str,

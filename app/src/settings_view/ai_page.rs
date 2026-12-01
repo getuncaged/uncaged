@@ -1870,6 +1870,7 @@ impl AISettingsPageView {
             .prefill(Some(&synthetic), Some(0), ctx);
         self.custom_endpoint_modal_state.set_effort(
             EffortContext {
+                connection_id: conn.id.clone(),
                 preset: conn.preset.clone(),
                 wire: conn.wire.clone(),
             },
