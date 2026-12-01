@@ -385,6 +385,31 @@ done
     }
 
     #[tokio::test]
+    async fn a_model_the_option_does_not_offer_goes_through_set_model() {
+        let agent = FakeAgent::new(codex_like_options());
+        let turns = Turns::new("acp-tests-unlisted-model");
+        let provider = AcpProvider {
+            model: Some("o3".into()),
+            ..provider(&agent, AcpEffort::ConfigOption, None)
+        };
+        turns.run(&provider).await;
+
+        assert_eq!(
+            agent.methods(),
+            [
+                "initialize",
+                "session/new",
+                "session/set_model",
+                "session/prompt"
+            ]
+        );
+        assert_eq!(
+            agent.params_of("session/set_model")[0],
+            json!({ "sessionId": "sess_fake", "modelId": "o3" })
+        );
+    }
+
+    #[tokio::test]
     async fn a_manual_list_replaces_the_agents_values() {
         let agent = FakeAgent::new(codex_like_options());
         let turns = Turns::new("acp-tests-manual");

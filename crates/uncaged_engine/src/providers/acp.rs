@@ -338,8 +338,9 @@ impl AcpProvider {
     }
 
     /// Select `model` on a live session: through the agent's `model` config option when
-    /// it has one, else `session/set_model`. Claude Code keeps `session/set_model`.
-    /// Best-effort either way.
+    /// it has one that lists `model`, else `session/set_model` (a model the option
+    /// doesn't offer goes the way it did before config options). Claude Code keeps
+    /// `session/set_model`. Best-effort either way.
     async fn select_model(
         &self,
         session: &mut AcpSession,
@@ -351,6 +352,7 @@ impl AcpProvider {
             .model
             .as_ref()
             .filter(|_| self.effort_via == AcpEffort::ConfigOption)
+            .filter(|option| option.values.iter().any(|value| value == model))
             .map(|option| (option.id.clone(), option.current_value.clone()));
         match option {
             Some((_, current)) if current == model => {}
