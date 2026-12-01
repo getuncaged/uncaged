@@ -145,16 +145,16 @@ impl Reasoning {
 /// The reasoning formats this engine reads from the stream and sends back
 /// unchanged, to the model that produced them, on every later turn.
 ///
-/// This is the hook for the replay gate of #74 (#46, Plan). The gate holds
-/// back effort from models that need their reasoning replayed in tool loops
-/// until replay exists for them. With this module, replay exists for every
-/// format listed here; see [`is_replayed`].
+/// This is the replay gate's hook (#74, [`crate::replay_gate`]). The gate
+/// holds back effort from models that need their reasoning replayed in tool
+/// loops unless replay exists for the format their family sends on that wire
+/// ([`crate::replay_gate::replay_format`], checked with [`is_replayed`]) and a
+/// tool loop has passed live for that family, wire and effort shape.
 ///
 /// Which format a (model family, wire) pair uses: the Anthropic wire sends
 /// `thinking` / `redacted_thinking`; OpenRouter sends `reasoning_details`;
 /// DeepSeek and Kimi send `reasoning_content`; Ollama and LM Studio send
 /// `reasoning`.
-#[allow(dead_code, reason = "the replay gate (#74) reads it")]
 pub const REPLAYED_FORMATS: &[ReasoningFormat] = &[
     ReasoningFormat::AnthropicThinking,
     ReasoningFormat::AnthropicRedactedThinking,
@@ -165,7 +165,6 @@ pub const REPLAYED_FORMATS: &[ReasoningFormat] = &[
 
 /// A reasoning output format, as it arrives in a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code, reason = "the replay gate (#74) reads it")]
 pub enum ReasoningFormat {
     /// Anthropic `thinking` blocks, with their `signature`.
     AnthropicThinking,
@@ -182,7 +181,6 @@ pub enum ReasoningFormat {
 /// Whether reasoning in `format` is replayed on later turns. The replay gate
 /// asks this before it lets a model that needs replay be sent effort; it
 /// still requires that model family and wire to pass a tool loop first.
-#[allow(dead_code, reason = "the replay gate (#74) calls it")]
 pub fn is_replayed(format: ReasoningFormat) -> bool {
     REPLAYED_FORMATS.contains(&format)
 }

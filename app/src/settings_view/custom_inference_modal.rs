@@ -688,7 +688,8 @@ impl CustomEndpointModal {
         }
         if effort.held_back {
             return "Not sent to this model yet: it needs its reasoning sent back in tool loops, \
-                    which Uncaged doesn't do yet, so requests go out at the provider's default."
+                    and that hasn't been checked on this provider yet, so requests go out at \
+                    the provider's default."
                 .to_string();
         }
         let cache = "Changing effort can make the next request miss the provider's prompt cache.";

@@ -1,17 +1,21 @@
-//! The replay gate: which models may be sent an effort level before Uncaged
-//! replays their reasoning in tool loops (#74, from #49's answer 1).
+//! The replay gate: which models may be sent an effort level, given that they
+//! need their reasoning replayed in tool loops (#74, from #49's answer 1).
 //!
 //! Some models expect the reasoning they produced to be sent back on the next
 //! turn of a tool loop: Anthropic models, DeepSeek, Kimi, and reasoning models
-//! on OpenRouter. The engine doesn't replay reasoning yet (#80), and raising
-//! effort makes reasoning more likely, so a tool loop can start failing (or
-//! lose its reasoning silently) once a level is set. Until #80 lands:
+//! on OpenRouter. Raising effort makes reasoning more likely, so a tool loop can
+//! start failing (or lose its reasoning silently) once a level is set unless
+//! that reasoning goes back correctly. The engine replays it (#80,
+//! [`crate::reasoning`]), but each family and wire still has to be checked live:
 //!
 //! - **Scope:** the HTTP wires only. CLI agents run their own loop.
 //! - **Models:** recognized by model ID on any connection, custom ones
 //!   included. OpenRouter counts as its own wire, and every model sent effort
 //!   there is a reasoning model. An alias that hides the model isn't
 //!   recognized.
+//! - **Replay first:** the reasoning format the family sends on that wire
+//!   ([`replay_format`]) must be one the engine replays
+//!   ([`reasoning::is_replayed`]).
 //! - **Passing:** such a model is sent effort only in a request shape that has
 //!   passed a multi-turn tool loop at a non-Default level for its family on that
 //!   wire ([`LIVE_CHECKS`]). A pass covers only the family and wire tested, and
@@ -24,9 +28,10 @@
 //!
 //! Which shape a request uses is the connection's send style
 //! ([`crate::effort_style`], #75); "never send" sends nothing whatever the gate
-//! says. Later parts plug in here: #77 adds its shape to [`EffortShape`], each
-//! shape's checks are recorded below as they're run, and #80 lifts the gate for
-//! what replay covers.
+//! says. Later parts plug in here: #77 adds its shape to [`EffortShape`], and
+//! each shape's checks are recorded below as they're run.
+
+use crate::reasoning::{self, ReasoningFormat};
 
 /// The wire a request goes out on, as the gate sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +101,25 @@ pub fn replay_family(wire: GateWire, model: &str) -> Option<ReplayFamily> {
     }
 }
 
+/// The reasoning format `family` sends back on `wire`: Anthropic's `thinking`
+/// blocks on the Anthropic wire, `reasoning_details` on OpenRouter, and
+/// `reasoning_content` elsewhere (DeepSeek's and Kimi's own APIs, and the
+/// OpenAI-compatible proxies that serve them or Claude).
+pub fn replay_format(family: ReplayFamily, wire: GateWire) -> ReasoningFormat {
+    match (wire, family) {
+        (GateWire::Anthropic, _) => ReasoningFormat::AnthropicThinking,
+        (GateWire::OpenRouter, _) => ReasoningFormat::ReasoningDetails,
+        (
+            GateWire::OpenAiCompatible,
+            ReplayFamily::Claude | ReplayFamily::DeepSeek | ReplayFamily::Kimi,
+        ) => ReasoningFormat::ReasoningContent,
+        // Only recognized on OpenRouter; listed for completeness.
+        (GateWire::OpenAiCompatible, ReplayFamily::OpenRouterReasoning) => {
+            ReasoningFormat::ReasoningDetails
+        }
+    }
+}
+
 /// The outcome of a live check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -134,11 +158,13 @@ pub const LIVE_CHECKS: &[LiveCheck] = &[
     // - Anthropic's documented rules for preserved thinking say that dropping
     //   *all* thinking blocks from the history is always valid. Only removing
     //   some of them from the middle, or editing the prefix, invalidates blocks.
-    // - The engine sends back no thinking blocks (reasoning isn't replayed yet).
+    // - Until #80, the engine sent back no thinking blocks.
     // - This exact shape has shipped in tool loops since 0.3.5 (dd835f06), with
     //   no reported failures.
-    // Re-verify it when #80 starts replaying thinking: replay is what adds the
-    // byte-identical-prefix requirement.
+    // Still to re-verify now that #80 replays thinking: replay is what adds the
+    // byte-identical-prefix requirement. If a replayed block is refused, the
+    // replay fallback (`providers::replay_fallback`) strips every block and
+    // retries, which the rules above say is always valid.
     LiveCheck {
         family: ReplayFamily::Claude,
         wire: GateWire::Anthropic,
@@ -163,6 +189,9 @@ pub(crate) fn allows_with(
     let Some(family) = replay_family(wire, model) else {
         return true;
     };
+    if !reasoning::is_replayed(replay_format(family, wire)) {
+        return false;
+    }
     let verdicts: Vec<Verdict> = checks
         .iter()
         .filter(|check| check.family == family && check.wire == wire && check.shape == shape)

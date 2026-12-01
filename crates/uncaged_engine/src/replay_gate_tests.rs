@@ -207,3 +207,75 @@ fn every_recorded_check_names_its_host() {
         assert!(!check.host.trim().is_empty(), "{check:?}");
     }
 }
+
+#[test]
+fn every_family_the_gate_holds_has_its_reasoning_replayed() {
+    // The hook from #80: a pass can only count where replay covers the format
+    // the family sends on that wire. Today every such format is replayed, so the
+    // recorded pass (Claude on the Anthropic wire) stands and nothing new opens.
+    let pairs = [
+        (
+            GateWire::Anthropic,
+            ReplayFamily::Claude,
+            ReasoningFormat::AnthropicThinking,
+        ),
+        (
+            GateWire::Anthropic,
+            ReplayFamily::DeepSeek,
+            ReasoningFormat::AnthropicThinking,
+        ),
+        (
+            GateWire::OpenRouter,
+            ReplayFamily::Kimi,
+            ReasoningFormat::ReasoningDetails,
+        ),
+        (
+            GateWire::OpenRouter,
+            ReplayFamily::OpenRouterReasoning,
+            ReasoningFormat::ReasoningDetails,
+        ),
+        (
+            GateWire::OpenAiCompatible,
+            ReplayFamily::DeepSeek,
+            ReasoningFormat::ReasoningContent,
+        ),
+        (
+            GateWire::OpenAiCompatible,
+            ReplayFamily::Kimi,
+            ReasoningFormat::ReasoningContent,
+        ),
+    ];
+    for (wire, family, format) in pairs {
+        assert_eq!(replay_format(family, wire), format, "{family:?} on {wire:?}");
+        assert!(reasoning::is_replayed(format), "{format:?}");
+    }
+    assert!(allows(
+        GateWire::Anthropic,
+        "claude-opus-4-8",
+        EffortShape::OutputConfigEffort
+    ));
+    for (wire, model, shape) in [
+        (
+            GateWire::OpenAiCompatible,
+            "deepseek-reasoner",
+            EffortShape::ReasoningEffort,
+        ),
+        (
+            GateWire::OpenAiCompatible,
+            "kimi-k2-thinking",
+            EffortShape::ReasoningEffort,
+        ),
+        (
+            GateWire::OpenRouter,
+            "anthropic/claude-opus-4.8",
+            EffortShape::ReasoningObject,
+        ),
+        (
+            GateWire::Anthropic,
+            "deepseek-chat",
+            EffortShape::OutputConfigEffort,
+        ),
+    ] {
+        assert!(!allows(wire, model, shape), "{model} on {wire:?}");
+    }
+}
