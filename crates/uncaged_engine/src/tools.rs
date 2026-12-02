@@ -67,70 +67,155 @@ struct McpToolRef {
 }
 
 /// The names MCP tools are offered to the model under, keyed by (server id,
-/// tool name). A tool keeps its own name unless that name is a built-in
-/// tool's, is used by a tool on another server, or isn't a valid tool name
-/// (letters, digits, `_` and `-`, at most 64 characters). Then it's offered as
-/// `<server>__<tool>`, cleaned up the same way (#90).
+/// tool name) (#90, #93, #94).
+///
+/// - A tool keeps its own name when it's a valid tool name (letters, digits,
+///   `_` and `-`, at most 64 characters), no other server has a tool by that
+///   name, and it isn't a built-in tool's. These names are reserved first, so
+///   an alias can never take one.
+/// - Every other tool gets the alias `<server>__<tool>`, cleaned up the same
+///   way. When two installations would get the same alias, or the alias is
+///   already taken, each gets a suffix derived from its server id instead
+///   (`jira__get_issue_3f9a1c`). None of them takes the bare alias, so an alias
+///   never moves from one installation to another between turns, whatever
+///   order the servers arrive in.
+/// - A past call to a tool that's no longer offered (its server disconnected)
+///   is replayed under a valid name that can't match a tool on offer.
 ///
 /// Built from the request alone, so the registry and the history replay agree
 /// on every name.
 #[derive(Default)]
-pub(crate) struct McpToolNames(HashMap<(String, String), String>);
+pub(crate) struct McpToolNames {
+    names: HashMap<(String, String), String>,
+    /// Every name in use this turn: the built-ins and the offered MCP tools.
+    taken: HashSet<String>,
+}
 
 impl McpToolNames {
     pub(crate) fn from_request(request: &api::Request) -> Self {
-        let Some(ctx) = request.mcp_context.as_ref() else {
-            return Self::default();
-        };
-        let mut uses: HashMap<&str, usize> = HashMap::new();
-        for server in &ctx.servers {
-            for tool in &server.tools {
-                *uses.entry(tool.name.as_str()).or_default() += 1;
-            }
-        }
         let mut taken: HashSet<String> =
             BUILTIN_NAMES.iter().map(|name| name.to_string()).collect();
-        let mut names = HashMap::new();
+        let Some(ctx) = request.mcp_context.as_ref() else {
+            return Self {
+                names: HashMap::new(),
+                taken,
+            };
+        };
+
+        // Every (server id, tool) once, with the server's label for aliases.
+        let mut tools: Vec<(String, String, String)> = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
         for server in &ctx.servers {
-            let server_label = if server.name.trim().is_empty() {
-                server.id.as_str()
+            let label = if server.name.trim().is_empty() {
+                server.id.clone()
             } else {
-                server.name.as_str()
+                server.name.clone()
             };
             for tool in &server.tools {
-                let key = (server.id.clone(), tool.name.clone());
-                if names.contains_key(&key) {
-                    continue;
+                if seen.insert((server.id.clone(), tool.name.clone())) {
+                    tools.push((server.id.clone(), label.clone(), tool.name.clone()));
                 }
-                let keeps_own_name = is_valid_tool_name(&tool.name)
-                    && uses.get(tool.name.as_str()) == Some(&1)
-                    && !taken.contains(&tool.name);
-                let base = if keeps_own_name {
-                    tool.name.clone()
-                } else {
-                    clean_tool_name(&format!("{server_label}__{}", tool.name))
-                };
-                let mut name = base.clone();
-                let mut n = 2;
-                while taken.contains(&name) {
-                    let suffix = format!("_{n}");
-                    let keep = MAX_TOOL_NAME_LEN.saturating_sub(suffix.len());
-                    name = format!("{}{suffix}", truncate_chars(&base, keep));
-                    n += 1;
-                }
-                taken.insert(name.clone());
-                names.insert(key, name);
             }
         }
-        Self(names)
+        // A stable order, whatever order the client lists servers in.
+        tools.sort_by(|a, b| (&a.0, &a.2).cmp(&(&b.0, &b.2)));
+
+        let mut uses: HashMap<&str, usize> = HashMap::new();
+        for (_, _, tool) in &tools {
+            *uses.entry(tool.as_str()).or_default() += 1;
+        }
+
+        // 1. Tools that keep their own names reserve them.
+        let mut names = HashMap::new();
+        let mut needs_alias = Vec::new();
+        for (server_id, label, tool) in &tools {
+            let keeps_own_name = is_valid_tool_name(tool)
+                && uses.get(tool.as_str()) == Some(&1)
+                && !taken.contains(tool);
+            if keeps_own_name {
+                taken.insert(tool.clone());
+                names.insert((server_id.clone(), tool.clone()), tool.clone());
+            } else {
+                let alias = clean_tool_name(&format!("{label}__{tool}"));
+                needs_alias.push((server_id, tool, alias));
+            }
+        }
+
+        // 2. Aliases. One shared by several installations, or already taken,
+        //    gets a per-server suffix for every installation using it.
+        let mut alias_uses: HashMap<&str, usize> = HashMap::new();
+        for (_, _, alias) in &needs_alias {
+            *alias_uses.entry(alias.as_str()).or_default() += 1;
+        }
+        let mut assigned = Vec::new();
+        for (server_id, tool, alias) in &needs_alias {
+            let shared = alias_uses.get(alias.as_str()) != Some(&1);
+            let name = if !shared && !taken.contains(alias) {
+                alias.clone()
+            } else {
+                with_suffix(alias, &short_hash(&format!("{server_id}\0{tool}")))
+            };
+            assigned.push((server_id, tool, name));
+        }
+        for (server_id, tool, name) in assigned {
+            // A clash left after the suffix (practically never) gets a counter.
+            let mut unique = name.clone();
+            let mut n = 2;
+            while taken.contains(&unique) {
+                unique = with_suffix(&name, &n.to_string());
+                n += 1;
+            }
+            taken.insert(unique.clone());
+            names.insert(((*server_id).clone(), (*tool).clone()), unique);
+        }
+
+        Self { names, taken }
     }
 
     /// The name the tool `tool` on server `server_id` is offered under.
     fn offered_name(&self, server_id: &str, tool: &str) -> Option<&str> {
-        self.0
+        self.names
             .get(&(server_id.to_string(), tool.to_string()))
             .map(String::as_str)
     }
+
+    /// The name a past call to `tool` on `server_id` is replayed under: its
+    /// offered name, or, for a tool no longer offered, a valid name that no
+    /// offered tool has (#94).
+    fn replay_name(&self, server_id: &str, tool: &str) -> String {
+        if let Some(name) = self.offered_name(server_id, tool) {
+            return name.to_string();
+        }
+        if is_valid_tool_name(tool) && !self.taken.contains(tool) {
+            return tool.to_string();
+        }
+        let base = clean_tool_name(&format!("unavailable_{}__{tool}", short_hash(server_id)));
+        let mut name = base.clone();
+        let mut n = 2;
+        while self.taken.contains(&name) {
+            name = with_suffix(&base, &n.to_string());
+            n += 1;
+        }
+        name
+    }
+}
+
+/// `name` + `_<suffix>`, cut so the whole stays within the length limit.
+fn with_suffix(name: &str, suffix: &str) -> String {
+    let suffix = format!("_{suffix}");
+    let keep = MAX_TOOL_NAME_LEN.saturating_sub(suffix.len());
+    format!("{}{suffix}", truncate_chars(name, keep))
+}
+
+/// Six hex digits of a stable hash (FNV-1a) of `value`: the same on every
+/// turn, run and platform.
+fn short_hash(value: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in value.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{:06x}", hash & 0xff_ffff)
 }
 
 fn is_valid_tool_name(name: &str) -> bool {
@@ -516,12 +601,13 @@ pub(crate) fn decode_tool_call_named(
         Some(Tool::TransferShellCommandControlToUser(t)) => {
             (BUILTIN_TRANSFER_TO_USER, json!({ "reason": t.reason }))
         }
-        Some(Tool::CallMcpTool(m)) => (
-            mcp_names
-                .offered_name(&m.server_id, &m.name)
-                .unwrap_or(m.name.as_str()),
-            m.args.as_ref().map(struct_to_json).unwrap_or(json!({})),
-        ),
+        Some(Tool::CallMcpTool(m)) => {
+            return ToolUse {
+                id: call.tool_call_id.clone(),
+                name: mcp_names.replay_name(&m.server_id, &m.name),
+                input: m.args.as_ref().map(struct_to_json).unwrap_or(json!({})),
+            };
+        }
         _ => ("unknown_tool", json!({})),
     };
     ToolUse {

@@ -361,26 +361,84 @@ fn mcp_tools_with_the_same_name_on_two_servers_stay_apart() {
     assert_eq!(mcp_call_of(github), ("b".into(), "search".into()));
 }
 
-/// A tool name model APIs reject is cleaned up, and the names stay unique
-/// even when the cleaned-up names would clash.
+/// The MCP tool names a request offers, without the built-ins.
+fn mcp_names_offered(request: &api::Request) -> Vec<String> {
+    ToolRegistry::build(request, false)
+        .specs
+        .iter()
+        .map(|s| s.name.clone())
+        .filter(|name| name != "grep")
+        .collect()
+}
+
+/// A tool name model APIs reject is cleaned up. Two installations that would
+/// get the same alias each get one with a suffix from their server id, and
+/// neither takes the bare alias (#93).
 #[test]
 fn invalid_and_clashing_mcp_tool_names_are_made_valid_and_unique() {
     let request = request_with_mcp(&[("a", "jira", &["get.issue"]), ("b", "jira", &["get.issue"])]);
+    let names = mcp_names_offered(&request);
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_ne!(names[0], names[1]);
+    for name in &names {
+        assert!(name.starts_with("jira__get_issue_"), "{names:?}");
+        assert_eq!(name.len(), "jira__get_issue_".len() + 6, "{names:?}");
+    }
     let registry = ToolRegistry::build(&request, false);
-    let names: Vec<&str> = registry
-        .specs
+    let routed: Vec<(String, String)> = names
         .iter()
-        .map(|s| s.name.as_str())
-        .filter(|name| *name != "grep")
+        .map(|name| mcp_call_of(registry.encode(name, &json!({}))))
         .collect();
-    assert_eq!(names, vec!["jira__get_issue", "jira__get_issue_2"]);
-    let second = registry.encode("jira__get_issue_2", &json!({}));
-    assert_eq!(mcp_call_of(second), ("b".into(), "get.issue".into()));
+    assert!(routed.contains(&("a".into(), "get.issue".into())));
+    assert!(routed.contains(&("b".into(), "get.issue".into())));
 
     let long = "x".repeat(80);
     let request = request_with_mcp(&[("c", "server", &[long.as_str()])]);
     let registry = ToolRegistry::build(&request, false);
     assert!(registry.specs.iter().all(|s| s.name.len() <= 64));
+}
+
+/// An alias never takes a name another server's tool already has: that tool
+/// keeps its name, and the alias gets a suffix (#93).
+#[test]
+fn an_mcp_alias_never_takes_an_existing_tools_name() {
+    let request = request_with_mcp(&[
+        ("a", "jira", &["get.issue"]),
+        ("b", "tracker", &["jira__get_issue"]),
+    ]);
+    let registry = ToolRegistry::build(&request, false);
+    let call = registry.encode("jira__get_issue", &json!({}));
+    assert_eq!(mcp_call_of(call), ("b".into(), "jira__get_issue".into()));
+
+    let names = mcp_names_offered(&request);
+    let alias = names
+        .iter()
+        .find(|name| name.starts_with("jira__get_issue_"))
+        .unwrap_or_else(|| panic!("no alias for jira's get.issue: {names:?}"));
+    let call = registry.encode(alias, &json!({}));
+    assert_eq!(mcp_call_of(call), ("a".into(), "get.issue".into()));
+}
+
+/// The names don't depend on the order the client lists servers in, which
+/// can change between turns (#93).
+#[test]
+fn mcp_aliases_dont_depend_on_server_order() {
+    let forward = request_with_mcp(&[("a", "jira", &["get.issue"]), ("b", "jira", &["get.issue"])]);
+    let reversed =
+        request_with_mcp(&[("b", "jira", &["get.issue"]), ("a", "jira", &["get.issue"])]);
+    let route = |request: &api::Request| -> Vec<(String, (String, String))> {
+        let registry = ToolRegistry::build(request, false);
+        let mut routes: Vec<_> = mcp_names_offered(request)
+            .into_iter()
+            .map(|name| {
+                let target = mcp_call_of(registry.encode(&name, &json!({})));
+                (name, target)
+            })
+            .collect();
+        routes.sort();
+        routes
+    };
+    assert_eq!(route(&forward), route(&reversed));
 }
 
 /// A past call to a renamed MCP tool is replayed under the name the tool is
@@ -403,9 +461,52 @@ fn a_past_mcp_call_is_replayed_under_its_offered_name() {
         decode_tool_call_named(&call, &names).name,
         "Code_Search__grep"
     );
-    // A server that's no longer connected: the call keeps its own name.
-    let gone = McpToolNames::default();
-    assert_eq!(decode_tool_call_named(&call, &gone).name, "grep");
+    // A server that's no longer connected: a valid name no offered tool
+    // has, never the built-in's (#94).
+    let gone = McpToolNames::from_request(&api::Request::default());
+    let replayed = decode_tool_call_named(&call, &gone).name;
+    assert_ne!(replayed, "grep");
+    assert!(replayed.starts_with("unavailable_"), "{replayed}");
+}
+
+/// A past call to a disconnected server's tool is replayed under a valid
+/// name, even when the tool's own name isn't one, and never under the name
+/// of a tool on offer (#94).
+#[test]
+fn a_disconnected_mcp_tool_is_replayed_under_a_valid_unused_name() {
+    let call = |server_id: &str, name: &str| api::message::ToolCall {
+        tool_call_id: "call-1".into(),
+        tool: Some(api::message::tool_call::Tool::CallMcpTool(
+            api::message::tool_call::CallMcpTool {
+                name: name.into(),
+                server_id: server_id.into(),
+                args: None,
+            },
+        )),
+    };
+    // The server "gone" was removed; "here" still offers a tool `get_issue`.
+    let request = request_with_mcp(&[("here", "tracker", &["get_issue"])]);
+    let names = McpToolNames::from_request(&request);
+    let is_valid = |name: &str| {
+        !name.is_empty()
+            && name.len() <= 64
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    };
+
+    let invalid = decode_tool_call_named(&call("gone", "get.issue"), &names).name;
+    assert!(is_valid(&invalid), "{invalid}");
+
+    let clashing = decode_tool_call_named(&call("gone", "get_issue"), &names).name;
+    assert!(is_valid(&clashing), "{clashing}");
+    assert_ne!(
+        clashing, "get_issue",
+        "replayed under an offered tool's name"
+    );
+
+    let free = decode_tool_call_named(&call("gone", "list_projects"), &names).name;
+    assert_eq!(free, "list_projects", "a valid, unused name is kept");
 }
 
 #[test]
