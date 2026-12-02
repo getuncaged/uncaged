@@ -543,15 +543,25 @@ impl CustomEndpointModal {
         });
     }
 
+    /// A pick in **Send effort as**. That dropdown is still handling the click and
+    /// already shows the pick, so it isn't rebuilt here: updating it from inside its
+    /// own click panics with "Circular view update" (#98). The Effort dropdown is a
+    /// separate view, and the style can change which levels it lists.
     fn select_effort_style(&mut self, key: String, ctx: &mut ViewContext<Self>) {
         self.effort_style_choice = Some(key);
-        self.refresh_effort_style(ctx);
         self.refresh_effort(ctx);
     }
 
     /// Re-resolve the effort section from the fields as they stand (model, URL, manual
     /// levels and choice), and rebuild the effort control's items.
     fn refresh_effort(&mut self, ctx: &mut ViewContext<Self>) {
+        self.resolve_effort(true, ctx);
+    }
+
+    /// [`Self::refresh_effort`], rebuilding the Effort dropdown only when
+    /// `rebuild_dropdown` is set. A pick in that dropdown leaves it alone: it's still
+    /// handling the click and already shows the pick (#98).
+    fn resolve_effort(&mut self, rebuild_dropdown: bool, ctx: &mut ViewContext<Self>) {
         let Some(context) = &self.effort_context else {
             return;
         };
@@ -601,17 +611,22 @@ impl CustomEndpointModal {
                     .position(|(value, _)| value == effective)
             })
             .map_or(0, |index| index + 1);
-        self.effort_dropdown.update(ctx, |dropdown, ctx| {
-            dropdown.set_items(items, ctx);
-            dropdown.set_selected_by_index(selected, ctx);
-        });
+        if rebuild_dropdown {
+            self.effort_dropdown.update(ctx, |dropdown, ctx| {
+                dropdown.set_items(items, ctx);
+                dropdown.set_selected_by_index(selected, ctx);
+            });
+        }
         self.effort = effort;
         ctx.notify();
     }
 
+    /// A pick in the Effort dropdown. The items don't depend on the choice, and a level
+    /// picked from the list is always one the model supports, so the dropdown already
+    /// shows the right selection; only the state and the note under it change (#98).
     fn select_effort(&mut self, effort: Option<String>, ctx: &mut ViewContext<Self>) {
         self.effort_choice = effort;
-        self.refresh_effort(ctx);
+        self.resolve_effort(false, ctx);
     }
 
     /// The saved connection whose models **Refresh models** asks for, if the editor is

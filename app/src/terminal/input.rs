@@ -12985,4 +12985,4 @@ impl Input {
 
 #[cfg(test)]
 #[path = "input_tests.rs"]
-mod tests;
+pub(crate) mod tests;
