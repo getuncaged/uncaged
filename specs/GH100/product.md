@@ -108,9 +108,9 @@ These are on `main` today, independent of the gate:
 ## Goals
 
 1. Uncaged sends the resolved level in the outgoing request unless the user turned effort off for that model, the connection never sends effort, or the server confirmed it rejects it. Whether a router (OpenRouter's default routing, for example) honors the parameter is outside Uncaged's control.
-2. A retry never removes more of a request than the error points to. A tool history that works is never stripped to work around an effort problem.
+2. A retry for an error that names what it rejects never removes more of the request than that. A tool history that works is never stripped to work around an effort problem: when the error names nothing, reasoning is left out only after leaving out effort alone has failed.
 3. Everything Uncaged stops sending is visible in the editor, is limited to one model and one rejected item, and can be undone.
-4. A confirmed rejection is paid for once: it's remembered across restarts, and routine use doesn't clear it.
+4. A confirmed rejection is paid for once: it's remembered across restarts, and routine use doesn't clear it. Behind a router, where the next request may reach a different upstream, it's remembered for the app session (invariant 12a).
 5. With the level at Default, and given the same history and no applicable switch or rejection, requests are byte-for-byte what they are today.
 
 ## Non-goals
@@ -189,8 +189,22 @@ The rule throughout: **when two model IDs have the same endpoint and the same ca
    - **Invalid value.** The error names the field that carries the effort level (`reasoning_effort`, `reasoning.effort` or `output_config.effort`) *and* the value Uncaged sent, or gives a validation reason meaning "not one of the allowed values" for that field. The value is what was rejected (e.g. `reasoning_effort` = `xhigh`). A refused value in `thinking.type` isn't a level: it rejects the shape that sent it (invariant 9).
    - **Unsupported field.** The error names a field Uncaged sent, with a reason such as unknown, unrecognized, extra or not permitted. That exact field is what was rejected. Fields are recorded by path, e.g. `reasoning_effort`, `reasoning.effort`, `messages[].reasoning_content`, `messages[].reasoning` or `messages[].reasoning_details`.
    - **Missing required field.** The error says something Uncaged *didn't* send is required. Nothing Uncaged sent is blamed, and nothing is recorded.
+     - **Missing reasoning in the history** (e.g. "reasoning_content is missing in assistant tool call message"). This happens when the history holds tool calls without reasoning: from before a model switch, from an older conversation, or because reasoning isn't being sent back. If effort was sent, the request is retried once without effort, since effort can be what turns the server's thinking mode on. Nothing is recorded. Otherwise the error is shown.
    - **Signature or binding** (Anthropic). A thinking block's signature or conversation binding was refused. The replayed blocks of that request are what was rejected (invariant 10).
+   - **About the whole request.** The context is too long, or a content policy refused it. It's shown, with no retry.
    - **Unnamed.** Nothing above matches.
+
+   **The order classes are checked in.** The first match wins:
+   1. signature or binding;
+   2. about the whole request;
+   3. missing required field;
+   4. a constraint between values (invariant 9), which counts as unnamed;
+   5. invalid value, or a rejected Anthropic shape;
+   6. unsupported field;
+   7. names something not sent;
+   8. unnamed.
+
+   The first two are checked before any field details the error carries. So "Invalid \`signature\` in \`thinking\` block" is a signature error, never a rejected `thinking` field, even though `thinking` is also part of the effort shape, and even if a proxy adds `thinking` as the error's field. An unsupported field also needs a reason next to the name (unknown, unrecognized, unsupported, extra, not permitted); "invalid" alone isn't one.
 
    **Matching names in the message text.** Rejections are stored under the field's full path, e.g. `messages[].reasoning_content`. When an error gives only a field name in its message text (e.g. "Unrecognized request argument supplied: reasoning_content"), the name is matched against the *aliases* of every field the request actually carried.
    - Each sent field's aliases are its full path and its last segment (except a generic segment such as `type`).
@@ -209,7 +223,7 @@ The rule throughout: **when two model IDs have the same endpoint and the same ca
 6a. **Retries.**
    - At most two retries run per request.
    - Each change justified by a *classified* error is carried into every later retry of that request. For example, if effort is rejected and then the reasoning field is rejected on the retry, the third request removes both.
-   - An **unnamed** error leads to trial retries, each built from the original request plus the changes justified so far. The first trial removes effort and keeps the reasoning; the next removes the reasoning and keeps effort.
+   - An **unnamed** error leads to trial retries, each built from the original request plus the changes justified so far. The first trial removes effort and keeps the reasoning; the next removes both. That keeps today's recovery for a server that rejects effort and reasoning with the same generic error.
    - A retry whose body would be identical to one already sent is skipped.
 6b. **What gets recorded.** Only classified rejections are recorded, each one once the request carrying its change has succeeded (invariant 6c). An unnamed error is never recorded as something the model can't take. A trial that works only helps the current request.
 6c. **What "succeeds" means.** A request succeeds only when its response stream completes normally on that wire:
@@ -259,6 +273,10 @@ The rule throughout: **when two model IDs have the same endpoint and the same ca
     - what was rejected: an effort field by path, one value of an effort field, one Anthropic shape, or one reasoning field by path.
 
     Recording, looking up and clearing all use that same identity. A rejection never affects another model, another endpoint, another send style, or a different rejected item.
+12a. **Behind a router, a rejection lasts for the app session.** A router such as OpenRouter or LiteLLM can send the next request for the same model to a different upstream provider, one that accepts what the last one rejected. So a rejection is kept only until the app quits when any of these hold:
+    - the connection is the OpenRouter preset or points at an OpenRouter host;
+    - discovery recognized the server as LiteLLM;
+    - the error says which upstream produced it. It has the same identity, note and **Try again**, and its note says it's for this session.
 13. **Only two actions clear a saved rejection:**
     - the user pressing **Refresh models**;
     - **Try again** on that rejection.
@@ -277,6 +295,7 @@ The rule throughout: **when two model IDs have the same endpoint and the same ca
     - The same applies to reasoning, offering **Don't send reasoning back**. The send style isn't part of the match for reasoning.
     - The note always appears in the editor's effort section. It also appears in the picker's effort menu whenever that menu is shown. When it isn't, e.g. with **Never send**, the note is in the editor only.
     - The count is kept for this app session only. Two retries within one turn count once.
+    - A turn counts only when its trial itself left out that one item. A trial that left out both effort and reasoning counts toward neither note, and so does the retry for missing reasoning in the history (invariant 6). Something already left out because of a named rejection doesn't count either way, since it's recorded and stays out. So if reasoning was rejected by name, and the turn then succeeded only once a trial left out effort, it counts toward the effort note.
     - Nothing is saved to the rejection records. The user decides.
 
 ### User control
@@ -303,12 +322,13 @@ The rule throughout: **when two model IDs have the same endpoint and the same ca
 19. Saved connections load unchanged. A missing control counts as **Auto**.
 20. **The visible change on upgrade.** A model that was held back with a saved level other than Default starts receiving that level.
     - There's no notice when it's first sent. The user already chose the level, and the picker's label shows the level in effect.
-    - The release notes say explicitly that an existing non-Default choice may now take effect, and point to **Don't send an effort parameter**.
+    - **Claude on the Anthropic wire changes the most.** Today a Claude model with a non-Default level gets `output_config.effort` alone, and a budget-only model that doesn't take it, such as Haiku 4.5, gets nothing. After this change each gets its first shape (invariant 3): adaptive thinking, or a thinking budget. That means thinking tokens on the bill, and signed thinking blocks sent back in tool loops. The system prompt carries the working directory and git branch, so a refused block (invariant 10) may be more common than on other wires. A pre-merge check measures this (tech spec).
+    - The release notes say explicitly that an existing non-Default choice may now take effect, and that Claude models now think at that level, and point to **Don't send an effort parameter**.
 20a. **Levels that came from a name.** The `openai` and `xai` prefix entries go away (invariant 1b). No saved choice is lost:
     - every level an `openai` name used to add (`none`, `minimal`, `xhigh`) is in the preset's set, so a saved Off, Minimal or XHigh reaches the first request unchanged, even when discovery returns only IDs;
     - every `xai` name entry was a subset of Low, Medium, High.
     - What changes: models that used to offer fewer levels (e.g. `gpt-4o`, `grok-4`) now offer the preset's set. Default still sends nothing; a chosen level the model can't take is learned from the first rejection.
-21. **Old saved effort rejections are discarded once, on upgrade.** Today's list of model names per server isn't reliable: it was saved before the retry was known to work, copied to every connection on the same server, and doesn't record a send style. Cached discovery data (model lists and levels) is kept. Real rejections are learned again under the new rules on the next request.
+21. **Old saved effort rejections are discarded once, on upgrade.** Today's list of model names per server isn't reliable: it was saved before the retry was known to work, copied to every connection on the same server, and doesn't record a send style. Cached discovery data (model lists and levels) is kept. Real rejections are learned again under the new rules on the next request. Downgrading to an earlier version drops the new rejections the same way.
 22. Hand-edited invalid control values are ignored with a warning, and the connection keeps working.
 23. **An older or hand-edited `engine.json` keeps its level.** A config written by an earlier version, or by hand, may carry `"effort": "high"` without the new choice field. It sends that level from the first request after upgrading, before any discovery or a visit to Settings, until the app writes a new config.
     - This holds even when the file already lists the model's levels (written by the new version, then hand-edited). Those levels are used to resolve it; an explicitly empty list still means no levels.
@@ -372,6 +392,7 @@ The rule throughout: **when two model IDs have the same endpoint and the same ca
 5h. **Suggesting Don't send.**
    - Two completed turns, each succeeding only after the effort trial retry, show the suggestion.
    - Two trials within one turn don't.
+   - A turn where reasoning was rejected by name, and then only the effort trial succeeded, counts toward the effort note only.
    - The suggestion never appears in the saved rejections.
 5i. **An old or hand-edited `engine.json`.**
    - A config holding only `"effort": "high"` sends `high` on the first request after upgrading.
@@ -416,6 +437,22 @@ The rule throughout: **when two model IDs have the same endpoint and the same ca
    - Inspecting another model in the editor leaves the connection-wide Effort dropdown's items, selection and saved choice unchanged.
    - A model with only `xhigh` rejected shows no "doesn't support effort" badge in the picker.
 5t. **Saved OpenAI levels survive.** On the `openai` preset with ID-only discovery, a saved Off, Minimal and XHigh each reach the first request unchanged (`none`, `minimal`, `xhigh`).
+5u. **Signature errors aren't field rejections.**
+   - Adaptive thinking and replayed blocks are sent, and the server answers "Invalid \`signature\` in \`thinking\` block".
+   - The retry leaves out the replayed blocks and keeps adaptive thinking. Nothing about `thinking` is recorded, and the next turn still sends adaptive thinking.
+   - "\`max_tokens\` must be greater than \`thinking.budget_tokens\`" is never recorded as a rejected field either.
+5v. **Missing reasoning in the history isn't a dead end.**
+   - The history has a tool call without reasoning, effort is sent, and the server answers "reasoning_content is missing in assistant tool call message".
+   - The retry leaves effort out and keeps the history. Nothing is recorded, and no Don't send note is counted.
+   - With no effort sent, the error is shown.
+5w. **A generic error for both.**
+   - A server rejects any request carrying effort or reasoning with a 400 that names nothing.
+   - The third request carries neither and succeeds, as today. Nothing is recorded, and neither Don't send note is counted.
+   - A "context length exceeded" 400 is shown, with no retry.
+5x. **Behind a router.**
+   - On an OpenRouter connection (including the OpenRouter preset pointed at another host), a rejected effort field is left out of later requests in the same app session.
+   - It isn't in the saved cache, and after a restart effort is sent again.
+   - The same holds on a server discovery recognized as LiteLLM, even when its error doesn't name the upstream, and on any connection whose error names the upstream provider.
 6. **Persistence.** After a confirmed rejection, the saved model cache is reloaded in a fresh process, with no state left in memory, and the first request already leaves the rejected item out. **Try again** brings it back.
 7. **Survives discovery.**
    - Background discovery after a save keeps saved rejections.
@@ -432,7 +469,10 @@ None open. Settled during review:
 3. **Expiry.** None. Only Try again or an explicit Refresh models clears a rejection (invariant 13).
 4. **Telling the user on first send.** Release notes and the picker's level label only (invariant 20).
 5. **How broad a preset's fallback set is.** `openai` gets `none` to `xhigh` for every model; other presets and generic connections get Low/Medium/High; the Anthropic wire keeps `low` to `max` (invariant 1b). A narrower `openai` set would have turned a saved Off into Default, letting a model reason again after the user turned it off. Unsupported values cost one rejection per value per model (invariant 7).
+6. **Rejections behind a router.** Kept for the app session rather than needing two confirmations (invariant 12a). This is simpler, and a restart sends the item again.
+7. **Unnamed errors that hit both.** The last trial leaves out effort and reasoning together, keeping today's recovery (invariant 6a).
 
 ## Follow-ups
 
+- **Clamping a thinking budget up front.** This needs discovery to record a model's output limit, which it doesn't today. Until then, a budget the server's `max_tokens` cap can't fit is handled by the unnamed trial (invariant 9).
 - **A built-in exception list,** added only with a reproducible case and a demonstrated workaround. Omitting reasoning that a server drops anyway doesn't help the model, so a silent-drop report alone doesn't justify an entry.

@@ -1,16 +1,16 @@
 # Tech spec: send effort by default and learn from rejections
 
-> Spec for #100. The product behavior is in `product.md` next to this file. Line references are at `main` @ `93962fd8`.
+> Spec for #100. The product behavior is in `product.md` next to this file. Line references are at `main` @ `e4cff200`.
 
 ## Context
 
 ### The gate
 
 - **`crates/uncaged_engine/src/replay_gate.rs`** (225 lines)
-  - `replay_family` (`:98`) classifies a model by `claude` / `deepseek` / `kimi` in its ID, or by OpenRouter as the wire.
-  - `replay_format` (`:116`).
-  - `LIVE_CHECKS` (`:173`) holds a single entry, based on production use before thinking blocks were sent back (`:176-195`).
-  - `allows` / `allows_with` (`:197-221`) never look at `LiveCheck.host`.
+  - `replay_family` (`:97`) classifies a model by `claude` / `deepseek` / `kimi` in its ID, or by OpenRouter as the wire.
+  - `replay_format` (`:117`).
+  - `LIVE_CHECKS` (`:175`) holds a single entry, based on production use before thinking blocks were sent back (`:176-196`).
+  - `allows` / `allows_with` (`:198-221`) never look at `LiveCheck.host`.
   - Tests are in `replay_gate_tests.rs` (285 lines).
 - **`providers/mod.rs`**
   - `request_effort` (`:134-149`) asks the gate.
@@ -39,14 +39,14 @@
 - **`providers/replay_fallback.rs:25-46`**: `REPLAY_REJECTED` is an in-memory global keyed by `base_url\nmodel`.
 - **`model_cache.rs`**
   - `CachedDiscovery.effort_unsupported: Vec<String>` (`:50`).
-  - `record_rejection` (`:333-358`).
+  - `record_rejection` (`:332-358`).
   - `record_success` clears `effort_unsupported` for every connection with the same `server` (`:289-302`).
   - Discovery runs in the background on save and activate (`app/src/uncaged.rs:525`, `discover_in_background`).
 
 ### UI
 
 - **`app/src/uncaged.rs`**: `EffortView.held_back` (`:94`), and `offered` (`:106`).
-- **`app/src/settings_view/custom_inference_modal.rs:689-693`**: the held-back note.
+- **`app/src/settings_view/custom_inference_modal.rs:704-709`**: the held-back note.
 - **`app/src/uncaged_tests.rs:81-189`**: held-back tests.
 
 ## Proposed changes
@@ -54,7 +54,7 @@
 ### 1. Remove the gate
 
 - Delete `replay_gate.rs` and its tests. Keep any `replay_format` mapping that reasoning code still needs.
-- **Keep the OpenRouter host check.** `GateWire::openai_compatible` (`replay_gate.rs:52-62`) is also how model discovery recognizes a custom connection pointed at an OpenRouter host (`models.rs:304`). Its other callers (`effort.rs:257`, `providers/openai.rs:98`) use it only for the gate, and go away with it.
+- **Keep the OpenRouter host check.** `GateWire::openai_compatible` (`replay_gate.rs:53-63`) is also how model discovery recognizes a custom connection pointed at an OpenRouter host (`models.rs:304`). Its other callers (`effort.rs:257`, `providers/openai.rs:98`) use it only for the gate, and go away with it.
   - Move it to a non-gate helper, e.g. `wire::is_openrouter(base_url)`, for discovery.
   - A test covers a custom (non-preset) connection whose base URL is `https://openrouter.ai/api/v1`: it still uses OpenRouter discovery.
   - **Send style (low impact, optional).** The default send style is chosen by preset, not host (`EffortStyle::preset_default`, `effort_style.rs:110-117`), so that custom connection defaults to top-level `reasoning_effort`. OpenRouter's API reference documents that as equivalent to `reasoning.effort`, so requests aren't broken. If it's aligned anyway, `preset_default` also returns `ReasoningObject` when `wire::is_openrouter(base_url)`, and an explicit style choice still wins.
@@ -70,9 +70,9 @@
   - A unit test asserts that every table has exactly one entry, so the fallback can't depend on the model ID again.
 - **`effort::levels` (`effort.rs:194-213`)** keeps treating `discovered: Some(&[])` as final, but discovery may produce `Some(&[])` only from an explicit report.
   - Audit each parser against its own reasoning field (product invariant 1c). Absent means `None` (unknown, so the preset's set applies); present but saying "no reasoning" means `Some(empty)`:
-    - OpenRouter (`openrouter_effort`, `models.rs:675-690`): no `reasoning` object and no `supported_parameters` → `None`; `supported_parameters` without any reasoning parameter → `Some(empty)`. Already so.
+    - OpenRouter (`openrouter_effort`, `models.rs:676-690`): no `reasoning` object and no `supported_parameters` → `None`; `supported_parameters` without any reasoning parameter → `Some(empty)`. Already so.
     - Ollama (`:390-392`, `:786-789`): no `capabilities` array → `None`; an array without `thinking` → `Some(empty)`. Already so.
-    - LM Studio (`lmstudio_effort`, `:829-843`): the field is `capabilities.reasoning.allowed_options`, not `capabilities`. Missing → `None`, even when `capabilities` lists vision or tools (LM Studio < 0.4.8); `[]` → `Some(empty)`; populated → those levels. Already so, and pinned by `models_tests.rs:804`. Nothing is inferred from sibling models.
+    - LM Studio (`lmstudio_effort`, `:822-843`): the field is `capabilities.reasoning.allowed_options`, not `capabilities`. Missing → `None`, even when `capabilities` lists vision or tools (LM Studio < 0.4.8); `[]` → `Some(empty)`; populated → those levels. Already so, and pinned by `models_tests.rs:804`. Nothing is inferred from sibling models.
   - So no parser changes are expected. The audit adds a test per parser for "field absent" versus "field present, no reasoning", where one is missing.
 - **`effort::effective` (`effort.rs:115-127`) gets three changes:**
   - **No step down into Off.** A choice ranked 1 or higher never resolves to a rank-0 level (`none`/`off`). If no positive level at or below it is offered, it resolves to `None`.
@@ -109,7 +109,8 @@ Today the active connection's level is resolved in the app and written into `eng
 - **`ProviderConfig` (HTTP variants) gains:**
   - `effort_choice` (the saved choice, not the resolved level);
   - `effort_levels` (the current model's levels in order, from `effort::levels`);
-  - `model_controls` (section 6).
+  - `model_controls` (section 6);
+  - `router`: the `openrouter` preset or an OpenRouter host (section 5).
 - **No separate server field.** The rejection identity's endpoint is always normalized from the config's actual `base_url`, so editing the URL by hand can't leave a stale identity behind.
 - **The `effort` field stays for compatibility.**
   - Writing: it's derived from the fields above.
@@ -136,8 +137,8 @@ enum Classified {
     UnsupportedField { path: String },
     ShapeRejected(EffortShape),
     Binding { blocks: Vec<BlockId> },
-    MissingRequired,                    // never blamed on what was sent
-    Unrelated,                          // names something not sent: surface, no change
+    MissingRequired { reasoning: bool }, // never blamed on what was sent
+    Unrelated,                          // names something not sent, or is about the whole request: surface, no change
     Unnamed,
 }
 
@@ -145,6 +146,15 @@ fn classify(wire: Wire, status: StatusCode, body: &str, sent: &SentRequest) -> C
 ```
 
 - **Eligibility comes first.** `classify` is only called for an HTTP 400 or 422, or for an in-stream error whose `code` is 400 or 422 or whose type is `invalid_request_error`. Every other error, such as a 429, a 5xx or `overloaded_error`, whether as HTTP or inside the stream, returns straight to the caller as today.
+- **Order.** `classify` tries these rules in a fixed order, and the first that matches wins. Rules 1 and 2 look at the error's type, code and message whatever structured field details it also carries. Structured details (below) only decide among rules 3–8, so a proxy that adds `error.param: "thinking"` to a signature error still gets `Binding`. Today's Anthropic path checks the replay error before the effort error for the same reason (`anthropic.rs:108-109`): a signature error mentions `thinking`, which is also an effort alias.
+  1. **`Binding`**: an Anthropic `invalid_request_error` that names a thinking block together with its signature, or says it's bound to a different conversation (today's `anthropic_rejects_replay` wording, `replay_fallback.rs:51-59`), on a request that replayed blocks. "Invalid \`signature\` in \`thinking\` block" therefore never reaches the field rules.
+  2. **The whole request (`Unrelated`)**: the context is too long (`context_length_exceeded`, Anthropic's "prompt is too long") or a content policy refused it (`content_filter`, `content_policy_violation`). It's shown with no retry, so a shorter request "succeeding" can't feed a 14b suggestion.
+  3. **`MissingRequired`**: pydantic `missing`, or text saying a field is missing or required. `reasoning` is set when the missing field is a reasoning field, e.g. DeepSeek's and Kimi's "reasoning_content is missing in assistant tool call message".
+  4. **A constraint between values (`Unnamed`)**, such as "\`max_tokens\` must be greater than \`thinking.budget_tokens\`", even though it names sent paths (below).
+  5. **`InvalidValue` / `ShapeRejected`**.
+  6. **`UnsupportedField`**. From message text, this needs a reason next to the field name (unknown, unrecognized, unsupported, not supported, extra, not permitted, not allowed) or a structured reason (`extra_forbidden`, an `unsupported_parameter`/`unknown_parameter` code with `error.param`). "Invalid" alone isn't one.
+  7. **`Unrelated`**: names a field that wasn't sent, or a validation problem outside effort and reasoning.
+  8. **`Unnamed`**.
 - **Classifying.**
   - Structured details come first:
     - OpenAI-style `error.param` / `error.code`;
@@ -166,6 +176,7 @@ fn classify(wire: Wire, status: StatusCode, body: &str, sent: &SentRequest) -> C
   - **`ShapeRejected` has its own rule,** because Anthropic's thinking errors can leave out the field path.
     - It needs an Anthropic `invalid_request_error`, or a 422 on `thinking.type`, that explicitly refuses the sent thinking type (`adaptive`, `enabled`, `disabled`) for the model: wording such as "not supported", "does not support" or "unsupported" next to that type, or a validation reason meaning "not one of the allowed values" for `thinking.type`.
     - A constraint between values, such as "`max_tokens` must be greater than `thinking.budget_tokens`" (fixture `anthropic_tests.rs:839`), is `Unnamed`. Its trial retry removes the thinking and puts the configured `max_tokens` back, and nothing is recorded.
+    - The budget is already sized against `max_tokens` before sending: `insert` raises `max_tokens` to `budget_tokens + BUDGET_HEADROOM` (`claude_thinking.rs:191-196`). So this error means the server caps `max_tokens` below that, a limit Uncaged doesn't know: Anthropic discovery keeps only capabilities and levels. Clamping the budget up front is deferred until discovery records an output limit (Follow-ups). Until then the trial stays, and repeated trials raise the 14b suggestion.
     - Shapes are recorded one by one. `candidates(level, mode)` minus the recorded shapes decides whether a level can still be sent, so nothing becomes a model-wide `EffortField` from shapes running out.
   - **An Anthropic `UnsupportedField` on an effort field** (e.g. `output_config.effort`, fixture `effort_fallback_tests.rs:10`) is recorded as `EffortField { path }`. Its retry uses the next candidate that doesn't set that field (section 1b, `ClaudeEffort::fields()`): after Adaptive, that's Budget, not OutputConfig.
   - **`Binding` carries the blocks to stage.** When the error identifies the first invalid block (by message index or content index), that block's ID and the IDs of the replayed blocks after it in this request. Otherwise all replayed block IDs.
@@ -181,6 +192,10 @@ fn classify(wire: Wire, status: StatusCode, body: &str, sent: &SentRequest) -> C
   - A candidate body equal to one already sent is skipped.
   - At most two retries.
   - **The final retry after a value rejection leaves effort out** (`Change::OmitEffort`), keeping the reasoning, rather than stepping down again (product invariant 7). A step-down is only tried when another retry would still remain after it.
+  - **`Unnamed` trials, in order:** `OmitEffort`, then `OmitEffort + OmitReplay`. When the first would equal a body already sent (no effort was sent, or effort is already out), the trial is `OmitReplay`. The last trial removing both keeps today's recovery for a server that rejects effort and reasoning with the same generic 400 (`openai.rs:116-140` strips both, cumulatively).
+  - **`MissingRequired { reasoning: true }` with effort sent** gets one trial, `OmitEffort`: on some servers effort switches thinking mode on, and thinking mode is what requires reasoning in the history. It isn't recorded and doesn't count toward 14b, because the history caused it, not the effort. Any other `MissingRequired` gets no retry and is shown.
+  - **14b credit** comes from the trial's own change, the difference between the successful body and `original + justified`. A turn counts toward a suggestion only when that difference is exactly one item, effort or reasoning. A trial that left out both counts toward neither. Justified changes don't count: they're recorded rejections, and later requests leave them out anyway. So after a named reasoning rejection, a turn rescued by the effort-only trial counts toward the effort note.
+- **Deleted.** `effort_fallback.rs` (`known_unsupported`, `rejects_effort`, `strip_effort`, `remember_unsupported`) and the replay checks in `replay_fallback.rs` (`known_rejected`, `remember_rejected`, `anthropic_rejects_replay`, `chat_may_reject_replay`) go, along with their up-front calls (`providers/mod.rs:180`, `anthropic.rs:103`, `openai.rs:105`) and both providers' fallback loops. `anthropic_rejects_replay`'s wording becomes the `Binding` rule above. The saved rejections (section 5) and conversation drops (section 4) replace the rest.
 - **Recording.** Changes in `justified` are recorded in the model cache only after the request completes successfully. `Binding` is recorded in conversation state (section 4).
 
 #### What "succeeds" means (`providers/openai.rs`, `providers/anthropic.rs`)
@@ -230,17 +245,23 @@ struct Rejection {
 ```
 
 - **Storage:** `rejections: Vec<Rejection>` at the cache's top level, not under a connection, so connections that share an endpoint share the record.
+- **Behind a router, for the app session only** (product invariant 12a). A rejection is kept in a process-wide in-memory list instead, and never written to the cache, when:
+  - the connection is a router: the `openrouter` preset or an OpenRouter host (the test `models.rs:302-305` already uses for discovery), or a server whose discovery found LiteLLM's `/model_group/info` (`models.rs:443-456`). Discovery saves that as `router: true` on the cached entry, and the request path reads it with the rest of the model cache (section 2). `to_provider()` sets `ProviderConfig.router` from the first test (section 2);
+  - or the error says which upstream produced it (OpenRouter's `error.metadata.provider_name`).
+
+  Each justified change carries whether its error was routed, from the error that justified it, so on success it's committed to the right list, whatever later retries returned. Lookup and **Try again** use both lists, with the same `Rejection::matches`.
 - **One identity function** (`Rejection::matches(endpoint, wire, style, model, item)`) is used for recording, lookup and clearing.
 - **Clearing:**
   - `record_success` no longer touches rejections.
   - `uncaged::discover_models` (`app/src/uncaged.rs:630`) stays non-destructive. The picker also calls it on first open (`profile_model_selector.rs:406`), and so does `discover_in_background`.
-  - A new `uncaged::refresh_models(id)` is called only from `CustomEndpointModalAction::RefreshModels` (`custom_inference_modal.rs:1592`). It runs discovery and, on success, clears that endpoint's rejections.
+  - A new `uncaged::refresh_models(id)` is called only from `CustomEndpointModalAction::RefreshModels` (`custom_inference_modal.rs:1607`). It runs discovery and, on success, clears that endpoint's rejections.
   - **Try again** removes exactly one record.
 - **Migration:** the `effort_unsupported` field is removed from `CachedDiscovery`. Serde ignores it when reading an old cache (no `deny_unknown_fields`), and since the struct no longer has it, it isn't written back. Model lists, levels and thinking capabilities are kept (product invariant 21).
+- **Downgrade:** an earlier version reading the new cache ignores `rejections` and writes the cache back without it, so downgrading drops saved rejections. They're learned again after upgrading.
 - **The Don't send suggestion** (product invariant 14b) isn't a rejection.
   - It's a process-wide, in-memory `HashMap<SuggestionKey, HashSet<TurnId>>`.
   - The key is `(endpoint, wire, model, Omission::Effort { style })` or `(endpoint, wire, model, Omission::Replay)`.
-  - A turn is added only when it completes after a successful trial retry.
+  - A turn is added only when it completes after a successful trial retry that left out exactly that one item (section 3).
   - Once the set holds two turns, the suggestion shows in the editor always, and in the picker only when `offered()` is true.
 
 ### 6. Per-model controls
@@ -255,13 +276,13 @@ struct Rejection {
 - **Editor effort section.**
   - The connection-wide effort choice and send style come first.
   - Below them, visually separate, is a model selector: the configured rows plus discovered IDs, defaulting to the connection's active model.
-  - `refresh_effort` (`custom_inference_modal.rs:554-610`) splits in two:
-    - the connection-wide part keeps populating `effort_dropdown` from the **active** model (today `self.model_rows.first()`, `:558-562`);
+  - `resolve_effort` (`custom_inference_modal.rs:564-619`, called by `refresh_effort`) splits in two:
+    - the connection-wide part keeps populating `effort_dropdown` from the **active** model (today `self.model_rows.first()`, `:568-572`);
     - a new inspection part resolves the **selected** model for the section below.
 
     Selecting a model never touches `effort_dropdown`, `effort_choice` or `Connection.model`.
   - Then that model's levels, its two Auto / Don't send controls, its `Withheld` notes (each rejection with **Try again**), and any 14b suggestion.
-  - Build it with #98's fix in mind: no updating a dropdown while it is handling its own click.
+  - The new controls follow #99's `rebuild_dropdown` rule: a dropdown is never rebuilt while it's handling its own click (#98).
 - **The picker.** `EffortView::offered` becomes `!levels.is_empty() && !never_sent`, so the menu stays reachable whatever the user chose.
   - The menu gains **Don't send an effort parameter**, checked while it's set.
   - **Send effort (Auto)** restores the saved level.
@@ -276,6 +297,12 @@ struct Rejection {
 | 3, 9, success 4 | `anthropic_tests.rs`: the adaptive shape gets a 400 naming `thinking.type`, the retry uses `output_config.effort`, and only the shape is recorded. |
 | 6, 8, success 2 | `openai_tests.rs`: the fake server rejects `reasoning_effort` with a 400 naming it, and 400s any tool history without `reasoning_content`. Two requests; the second keeps `reasoning_content`; only `EffortField` is recorded. |
 | 6a, 6b (Unnamed) | A 400 naming nothing: the trial removes effort and keeps the reasoning; nothing is saved even if the trial works. A trial whose body equals one already sent is skipped. |
+| 6a, success 5w | A server that 400s, naming nothing, any request carrying effort or reasoning: the third request carries neither and succeeds, nothing is saved, and neither 14b count moves. A 400 with `context_length_exceeded`: shown, one request only. |
+| 6, success 5u | `retry::classify` with adaptive thinking and replayed blocks sent: "Invalid \`signature\` in \`thinking\` block" gives `Binding`, never `UnsupportedField { thinking }`. With a budget sent, "\`max_tokens\` must be greater than \`thinking.budget_tokens\`" gives `Unnamed`. `anthropic_tests.rs`: after the signature retry succeeds, adaptive thinking is still sent on the next turn and no field is saved. |
+| 6, success 5v | `openai_tests.rs`: history with an assistant tool call carrying no reasoning, effort sent, and a 400 "reasoning_content is missing in assistant tool call message": the retry leaves effort out and keeps the history; nothing is saved and no 14b count moves. With no effort sent: one request, error shown. |
+| 12a, success 5x | A classified effort rejection on each of: the `openrouter` preset with a custom host; a custom connection to an OpenRouter host; a server whose cached discovery has `router: true` (LiteLLM), with an error lacking `provider_name`; and a plain custom connection whose error carries `metadata.provider_name`. In each, the next request in the same process leaves it out, and the cache written to disk has no `rejections` entry. A simulated restart (session list cleared, cache reloaded from disk) sends effort again. **Try again** clears the in-memory record. A retry sequence whose first rejection was routed and second wasn't commits each to its own list. |
+| 6, success 5u | `retry::classify`: a response with `error.param: "thinking"` and the message "Invalid \`signature\` in \`thinking\` block" gives `Binding`. A `context_length_exceeded` code with `error.param: "messages"` gives `Unrelated`. |
+| 14b, success 5h | Mixed retry: the server names `messages[].reasoning_content` as unknown, then answers the retry with a 400 naming nothing, then accepts the effort-only trial. The `ReplayField` is recorded, and the turn counts toward the effort note only. |
 | 6a, success 5a | The server rejects `reasoning_effort` by name, then `messages[].reasoning_content` by name. The third request removes both and succeeds, and both are saved. |
 | 6, success 5c | `retry::classify` table: a 400 and a 422 (`detail[].loc` + `literal_error`) naming `reasoning_effort` = `xhigh` give an invalid value; `extra_forbidden` on a field that was sent gives an unsupported field; `missing` gives a missing required field; an error on an unrelated field (e.g. `temperature`) is unrelated; the cache is untouched for the last three. A 422 `literal_error` on `thinking.type` after adaptive was sent gives `ShapeRejected(AdaptiveThinking)`, not `InvalidValue`. |
 | 6c, success 5b | A 400, then a retry that gets HTTP 200 followed by an SSE `error` / `finish_reason: "error"`: `ProviderEvent::Error`, the cache is unchanged. A failure after the first text or tool-call event isn't retried. |
@@ -310,4 +337,6 @@ struct Rejection {
 | 13, success 5r | App test: save a rejection, then call `discover_models` (the picker's first-open path), and the rejection remains. `refresh_models` clears it. |
 | 15, 18a, success 5s | `custom_inference_modal_tests.rs`: inspecting a discovered model leaves `effort_dropdown`'s items, its selection and `effort_choice` unchanged. `uncaged_tests.rs`: an `EffortValue("xhigh")` rejection doesn't add the model to `effort_unsupported_models`. |
 
-**Manual check before merging:** a multi-turn tool loop at High through an OpenAI-compatible server for one DeepSeek model and one Kimi model, and one OpenRouter reasoning model. Request bodies are checked.
+**Manual checks before merging:**
+- A multi-turn tool loop at High through an OpenAI-compatible server for one DeepSeek model and one Kimi model, and one OpenRouter reasoning model. Request bodies are checked.
+- **Claude on the Anthropic API** (product invariant 20). A tool loop at High on an adaptive model, and one on a budget-only model such as Haiku 4.5. Midway through each, a `cd` into another repository and a branch switch, so the system prompt's working directory and branch change between requests (`render_environment`, `system_prompt.rs:113-151`). The tool list in the prompt can also change per request (`:98-103`). Report how many requests needed a signature or binding retry. If retries are frequent, this is revisited before the gate comes off for the Anthropic wire.
