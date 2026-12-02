@@ -695,6 +695,140 @@ fn parse_builds_coalesced_deduped_conversation() {
     }
 }
 
+// ---- Luke's reproductions from the review of #92 (#93, #94) ----
+
+/// Whether `name` is a tool name every provider accepts.
+fn is_provider_valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// #93, case 1, as reported: server A (`jira`) lists `get.issue` first, then
+/// server B has a tool literally named `jira__get_issue`. A call to
+/// `jira__get_issue` must reach B, as it did before #92.
+#[test]
+fn review_92_alias_does_not_claim_another_tools_unique_name() {
+    let request = request_with_mcp(&[
+        ("A", "jira", &["get.issue"]),
+        ("B", "tracker", &["jira__get_issue"]),
+    ]);
+    let registry = ToolRegistry::build(&request, false);
+    let call = registry.encode("jira__get_issue", &json!({}));
+    assert_eq!(mcp_call_of(call), ("B".into(), "jira__get_issue".into()));
+}
+
+/// #93, case 2, as reported: installations A and B, both named `jira`, each
+/// with `get.issue`. Reversing only the server order must leave every
+/// offered name mapped to the same installation and tool, including
+/// `jira__get_issue` itself.
+#[test]
+fn review_92_reversing_server_order_keeps_every_name_on_its_installation() {
+    let a_first = request_with_mcp(&[("A", "jira", &["get.issue"]), ("B", "jira", &["get.issue"])]);
+    let b_first = request_with_mcp(&[("B", "jira", &["get.issue"]), ("A", "jira", &["get.issue"])]);
+    let mapping = |request: &api::Request| -> Vec<(String, (String, String))> {
+        let registry = ToolRegistry::build(request, false);
+        let mut pairs: Vec<_> = registry
+            .specs
+            .iter()
+            .filter(|spec| spec.name != "grep")
+            .map(|spec| {
+                let target = mcp_call_of(registry.encode(&spec.name, &json!({})));
+                (spec.name.clone(), target)
+            })
+            .collect();
+        pairs.sort();
+        pairs
+    };
+    let forward = mapping(&a_first);
+    assert_eq!(forward, mapping(&b_first));
+    assert_eq!(forward.len(), 2);
+
+    // The bare alias from the report goes to the same place (nowhere) in
+    // both orders, rather than to A in one and B in the other.
+    let bare = |request: &api::Request| {
+        ToolRegistry::build(request, false)
+            .encode("jira__get_issue", &json!({}))
+            .map(|tool| mcp_call_of(Some(tool)))
+    };
+    assert_eq!(bare(&a_first), bare(&b_first));
+}
+
+/// #94, as reported: `jira`'s `get.issue` is called through its alias, the
+/// server disconnects, and the next request replays the stored call. The
+/// provider-facing history (what both adapters send) must carry a valid
+/// name, distinct from every tool on offer, here including another server's
+/// `get_issue`.
+#[test]
+fn review_92_disconnected_tool_replays_under_a_valid_distinct_name() {
+    // Turn 1: the model calls the alias; keep the encoded call.
+    let turn_1 = request_with_mcp(&[("jira-id", "jira", &["get.issue"])]);
+    let registry = ToolRegistry::build(&turn_1, false);
+    let alias = registry
+        .specs
+        .iter()
+        .map(|spec| spec.name.clone())
+        .find(|name| name.starts_with("jira__get_issue"))
+        .expect("get.issue is offered under an alias");
+    let stored = registry
+        .encode(&alias, &json!({ "key": "UNC-1" }))
+        .expect("the alias encodes to an MCP call");
+    assert_eq!(
+        mcp_call_of(Some(stored.clone())),
+        ("jira-id".into(), "get.issue".into())
+    );
+
+    // Turn 2: the server is gone; another server offers `get_issue`.
+    let mut turn_2 = request_with_mcp(&[("other-id", "tracker", &["get_issue"])]);
+    turn_2.task_context = Some(api::request::TaskContext {
+        tasks: vec![api::Task {
+            id: "task-1".into(),
+            messages: vec![
+                message_with(api::message::Message::UserQuery(api::message::UserQuery {
+                    query: "look up UNC-1".into(),
+                    ..Default::default()
+                })),
+                message_with(api::message::Message::ToolCall(api::message::ToolCall {
+                    tool_call_id: "tc-1".into(),
+                    tool: Some(stored),
+                })),
+            ],
+            ..Default::default()
+        }],
+    });
+
+    let parsed = request_parse::parse(&turn_2);
+    let replayed: Vec<String> = parsed
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            NeutralMsg::Assistant { tool_uses, .. } => Some(tool_uses),
+            _ => None,
+        })
+        .flatten()
+        .filter(|tool_use| tool_use.id == "tc-1")
+        .map(|tool_use| tool_use.name.clone())
+        .collect();
+    assert_eq!(replayed.len(), 1, "the stored call is replayed once");
+    let name = &replayed[0];
+    assert!(
+        is_provider_valid_tool_name(name),
+        "invalid replay name {name:?}"
+    );
+    assert_ne!(name, "get.issue");
+    let offered: Vec<String> = ToolRegistry::build(&turn_2, false)
+        .specs
+        .iter()
+        .map(|spec| spec.name.clone())
+        .collect();
+    assert!(
+        !offered.contains(name),
+        "{name:?} collides with an offered tool: {offered:?}"
+    );
+}
+
 // ---- wire builders ----
 
 #[test]
