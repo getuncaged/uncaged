@@ -1,5 +1,5 @@
-//! What discovery learned about each connection's models, and which models
-//! rejected the effort parameter. Spec: specs/GH46 (part 3, #76).
+//! What discovery learned about each connection's models, and what servers
+//! rejected ([`crate::rejections`], GH100). Spec: specs/GH46 (part 3, #76).
 //!
 //! It lives in its own file (`~/.uncaged/model_cache.json`, next to the roster),
 //! so background discovery never rewrites `connections.json`. The file is
@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use crate::claude_thinking::ThinkingCaps;
 use crate::connections::Connection;
 use crate::effort::EffortState;
-use crate::rejections::Rejection;
+use crate::effort_style::EffortStyle;
+use crate::rejections::{self, RejectedItem, Rejection, Target};
 use crate::{config, connections, fsutil};
 
 /// The whole cache: one entry per connection id, and what servers rejected.
@@ -48,11 +49,6 @@ pub struct CachedDiscovery {
     /// The models the last successful discovery reported, in the provider's order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ModelInfo>,
-    /// Models that answered the effort parameter with a 400 since the last
-    /// successful discovery (product invariant 10). Requests to them leave effort
-    /// out; the next successful refresh clears the list.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub effort_unsupported: Vec<String>,
     /// The server is a router: the last successful discovery found LiteLLM's
     /// `/model_group/info`. Its rejections are kept for this run of the app only
     /// (GH100 product invariant 12a).
@@ -202,22 +198,20 @@ impl ModelCache {
         self.entry(&conn.id, &server_key(&conn.wire, &conn.base_url))
     }
 
-    /// Whether `model` on `server` rejected the effort parameter since the last
-    /// successful refresh.
-    pub fn rejected(&self, server: &str, model: &str) -> bool {
-        self.connections.values().any(|entry| {
-            entry.server == server && entry.effort_unsupported.iter().any(|m| m == model)
-        })
-    }
-
     /// What discovery says about `model`'s effort for connection `id` (or a draft
     /// with no id yet) over `wire` to `base_url`.
+    ///
+    /// `rejected` is whether a request to the model in `style` has an effort
+    /// field rejected (saved, or from this run), so requests go without effort.
+    /// A rejected value, shape or reasoning field doesn't count: other levels
+    /// and shapes can still go (GH100 part 4; part 5 replaces this).
     pub fn effort_for(
         &self,
         id: &str,
         wire: &str,
         base_url: &str,
         model: &str,
+        style: Option<EffortStyle>,
     ) -> DiscoveredEffort {
         let server = server_key(wire, base_url);
         let model = model.trim();
@@ -228,7 +222,7 @@ impl ModelCache {
         DiscoveredEffort {
             levels: spec.map(|spec| spec.levels.clone()),
             thinking: spec.and_then(|spec| spec.thinking.clone()),
-            rejected: self.rejected(&server, model),
+            rejected: self.effort_field_rejected(wire, base_url, style, model),
         }
     }
 
@@ -256,18 +250,38 @@ impl ModelCache {
         merged_models(preset.models, &discovered, &conn.model)
     }
 
-    /// The models of `conn` that rejected effort since its last refresh.
+    /// Whether a request to `model` over `wire` to `base_url`, in `style`, has
+    /// an effort field rejected, saved or from this run.
+    fn effort_field_rejected(
+        &self,
+        wire: &str,
+        base_url: &str,
+        style: Option<EffortStyle>,
+        model: &str,
+    ) -> bool {
+        let Some(style) = style else {
+            return false;
+        };
+        let endpoint = rejections::endpoint_key(wire, base_url);
+        let target = Target {
+            endpoint: &endpoint,
+            wire,
+            style: Some(style.key()),
+            model: model.trim(),
+        };
+        rejections::lookup_in(self, target)
+            .iter()
+            .any(|rejection| matches!(rejection.item, RejectedItem::EffortField { .. }))
+    }
+
+    /// The models of `conn` that requests send without effort: an effort field
+    /// was rejected in its send style.
     pub fn effort_unsupported_for(&self, conn: &Connection) -> Vec<String> {
-        let server = server_key(&conn.wire, &conn.base_url);
-        let mut models: Vec<String> = Vec::new();
-        for entry in self.connections.values().filter(|e| e.server == server) {
-            for model in &entry.effort_unsupported {
-                if !models.contains(model) {
-                    models.push(model.clone());
-                }
-            }
-        }
-        models
+        let style = conn.resolved_effort_style();
+        self.models_for(conn)
+            .into_iter()
+            .filter(|model| self.effort_field_rejected(&conn.wire, &conn.base_url, style, model))
+            .collect()
     }
 
     /// Discovery's state for `conn`, for the editor.
@@ -287,15 +301,19 @@ impl ModelCache {
     /// `conn`'s effort resolved for its current model, with what discovery
     /// learned.
     pub fn effort_state(&self, conn: &Connection) -> EffortState {
-        conn.effort_state(&self.effort_for(&conn.id, &conn.wire, &conn.base_url, &conn.model))
+        conn.effort_state(&self.effort_for(
+            &conn.id,
+            &conn.wire,
+            &conn.base_url,
+            &conn.model,
+            conn.resolved_effort_style(),
+        ))
     }
 
     /// Record a successful discovery for connection `id` on `server`: its models
-    /// replace the old ones, and the error and the effort rejections are cleared.
-    /// A rejection is recorded on every entry for its server (see
-    /// [`Self::record_rejection`]), so it's cleared from all of them, the entry
-    /// kept under the server itself included; otherwise [`Self::rejected`] would
-    /// still find it.
+    /// replace the old ones, and the error is cleared. Rejections are kept
+    /// (GH100 product invariant 13): only **Refresh models** clears them
+    /// ([`crate::rejections::clear_endpoint`]).
     pub(crate) fn record_success(
         &mut self,
         id: &str,
@@ -303,13 +321,6 @@ impl ModelCache {
         models: Vec<ModelInfo>,
         at: u64,
     ) {
-        for entry in self
-            .connections
-            .values_mut()
-            .filter(|entry| entry.server == server)
-        {
-            entry.effort_unsupported.clear();
-        }
         self.connections.insert(
             id.to_string(),
             CachedDiscovery {
@@ -317,7 +328,6 @@ impl ModelCache {
                 fetched_at: Some(at),
                 error: None,
                 models,
-                effort_unsupported: Vec::new(),
                 router: false,
             },
         );
@@ -351,38 +361,6 @@ impl ModelCache {
         }
         entry.error = Some(DiscoveryError { at, message });
     }
-
-    /// Record that `model` on `server` rejected effort, on every connection in
-    /// `ids` (the connections to that server), or on the server itself when no
-    /// connection is known.
-    pub(crate) fn record_rejection(&mut self, ids: &[String], server: &str, model: &str) {
-        let mut keys: Vec<String> = self
-            .connections
-            .iter()
-            .filter(|(_, entry)| entry.server == server)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            if !keys.contains(id) {
-                keys.push(id.clone());
-            }
-        }
-        if keys.is_empty() {
-            keys.push(server.to_string());
-        }
-        for key in keys {
-            let entry = self.connections.entry(key).or_default();
-            if entry.server != server {
-                *entry = CachedDiscovery {
-                    server: server.to_string(),
-                    ..Default::default()
-                };
-            }
-            if !entry.effort_unsupported.iter().any(|m| m == model) {
-                entry.effort_unsupported.push(model.to_string());
-            }
-        }
-    }
 }
 
 /// The picker's model list: `preset` models, then `discovered` ones not already
@@ -402,34 +380,10 @@ pub fn merged_models(preset: &[&str], discovered: &[&str], current: &str) -> Vec
     models
 }
 
-/// Whether `model` on the server at `base_url` rejected effort since the last
-/// refresh. Read on every HTTP request, so a rejection recorded by an earlier
-/// run of the app still applies.
-pub(crate) fn effort_rejected(base_url: &str, model: &str) -> bool {
-    load().rejected(&server_key("", base_url), model)
-}
-
 /// How `model` on the Anthropic server at `base_url` thinks, from its last
 /// known capabilities. Read on every Anthropic request.
 pub(crate) fn claude_thinking(base_url: &str, model: &str) -> Option<ThinkingCaps> {
     load().thinking_on(&server_key("anthropic", base_url), model)
-}
-
-/// Record that `model` on the server at `base_url` rejected effort, on every
-/// saved connection to that server.
-pub(crate) fn record_effort_rejection(base_url: &str, model: &str) {
-    let server = server_key("", base_url);
-    let ids: Vec<String> = connections::load()
-        .connections
-        .iter()
-        .filter(|conn| server_key(&conn.wire, &conn.base_url) == server)
-        .map(|conn| conn.id.clone())
-        .collect();
-    if let Err(err) = modify_at(&cache_path(), |cache| {
-        cache.record_rejection(&ids, &server, model)
-    }) {
-        tracing::warn!("uncaged: couldn't record that {model} doesn't take effort: {err}");
-    }
 }
 
 #[cfg(test)]

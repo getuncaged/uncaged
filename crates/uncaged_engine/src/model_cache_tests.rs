@@ -111,7 +111,7 @@ fn a_failed_refresh_keeps_the_last_good_result() {
     );
     assert_eq!(
         cache
-            .effort_for("anthropic", "anthropic", "", "claude-x")
+            .effort_for("anthropic", "anthropic", "", "claude-x", None)
             .levels,
         Some(vec!["low".to_string(), "high".to_string()])
     );
@@ -145,7 +145,8 @@ fn results_from_another_server_are_ignored_and_dropped_on_failure() {
                 "custom",
                 "openai_compatible",
                 "http://localhost:8080/v1",
-                "old-model"
+                "old-model",
+                None
             )
             .levels,
         None
@@ -158,108 +159,96 @@ fn results_from_another_server_are_ignored_and_dropped_on_failure() {
 }
 
 #[test]
-fn a_rejection_is_recorded_and_cleared_by_the_next_successful_refresh() {
+fn an_old_cache_keeps_its_models_and_drops_the_old_rejection_list() {
+    // GH100 product invariant 21: old entries are dropped, not converted.
     let path = temp_cache();
     let server = "http://localhost:1234/v1";
-    modify_at(&path, |cache| {
-        cache.record_success("lmstudio", server, vec![model("qwen", None)], 1)
-    })
-    .unwrap();
-    // Recorded on the connection's entry, and on another connection to the same
-    // server that has no entry yet; a slash at the end is the same server.
-    modify_at(&path, |cache| {
-        cache.record_rejection(
-            &["custom-2".to_string()],
-            &server_key("", "http://localhost:1234/v1/"),
-            "qwen",
-        )
-    })
+    std::fs::write(
+        &path,
+        r#"{"connections": {"lmstudio": {
+            "server": "http://localhost:1234/v1",
+            "fetched_at": 1,
+            "models": [{"id": "qwen", "effort": {"levels": ["low", "high"]}}],
+            "effort_unsupported": ["qwen"]
+        }}}"#,
+    )
     .unwrap();
     let cache = load_from(&path);
-    assert!(cache.rejected(server, "qwen"));
-    assert!(!cache.rejected(server, "llama"));
-    assert!(!cache.rejected("http://other:1234/v1", "qwen"));
     assert_eq!(
-        cache.entry("lmstudio", server).unwrap().effort_unsupported,
-        ["qwen"]
-    );
-    assert_eq!(
-        cache.entry("custom-2", server).unwrap().effort_unsupported,
-        ["qwen"]
+        cache.entry("lmstudio", server).unwrap().models,
+        vec![model("qwen", Some(&["low", "high"]))]
     );
     let conn = connection("lmstudio", "lmstudio", server, "qwen");
-    assert_eq!(cache.effort_unsupported_for(&conn), ["qwen"]);
-    let state = cache.effort_state(&conn);
-    assert!(state.rejected);
-    assert!(
-        cache
-            .effort_for("lmstudio", "openai_compatible", server, "qwen")
-            .rejected
-    );
-
-    // Recording it twice keeps one entry.
-    modify_at(&path, |cache| cache.record_rejection(&[], server, "qwen")).unwrap();
-    assert_eq!(
-        load_from(&path)
-            .entry("lmstudio", server)
-            .unwrap()
-            .effort_unsupported,
-        ["qwen"]
-    );
-
-    // A failed refresh keeps the record; a successful one clears it.
-    modify_at(&path, |cache| {
-        cache.record_failure("lmstudio", server, "offline".into(), 2)
-    })
-    .unwrap();
-    assert_eq!(
-        load_from(&path)
-            .entry("lmstudio", server)
-            .unwrap()
-            .effort_unsupported,
-        ["qwen"]
-    );
-    // A rejection kept under the server itself, with no connection known then.
-    modify_at(&path, |cache| {
-        cache.connections.insert(
-            server.to_string(),
-            CachedDiscovery {
-                server: server.to_string(),
-                effort_unsupported: vec!["qwen".to_string()],
-                ..Default::default()
-            },
-        );
-    })
-    .unwrap();
-    modify_at(&path, |cache| {
-        cache.record_success("lmstudio", server, vec![model("qwen", None)], 3)
-    })
-    .unwrap();
-    let cache = load_from(&path);
-    assert!(
-        cache
-            .entry("lmstudio", server)
-            .unwrap()
-            .effort_unsupported
-            .is_empty()
-    );
-    // Every entry for the server forgets it, so the model takes effort again.
-    assert!(
-        cache
-            .entry("custom-2", server)
-            .unwrap()
-            .effort_unsupported
-            .is_empty()
-    );
-    assert!(!cache.rejected(server, "qwen"));
+    assert!(cache.effort_unsupported_for(&conn).is_empty());
     assert!(!cache.effort_state(&conn).rejected);
+
+    modify_at(&path, |_| {}).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(!written.contains("effort_unsupported"), "{written}");
+    assert!(written.contains("qwen"));
 }
 
 #[test]
-fn a_rejection_with_no_known_connection_is_kept_under_the_server() {
+fn only_a_rejected_effort_field_sends_a_model_without_effort() {
+    // The interim `rejected` (GH100 part 4) until part 5's controls.
+    let server = "http://localhost:1234/v1";
+    let conn = connection("lmstudio", "lmstudio", server, "qwen");
+    let style = conn
+        .resolved_effort_style()
+        .expect("LM Studio sends effort");
+    let endpoint = rejections::endpoint_key("openai_compatible", server);
+    let target = Target {
+        endpoint: &endpoint,
+        wire: "openai_compatible",
+        style: Some(style.key()),
+        model: "qwen",
+    };
+    let (level_path, _) = style.paths();
+    let level_path = level_path.unwrap().to_string();
     let mut cache = ModelCache::default();
-    cache.record_rejection(&[], "http://gpu-box:8000/v1", "m");
-    assert!(cache.rejected("http://gpu-box:8000/v1", "m"));
+    cache.record_success(
+        "lmstudio",
+        server,
+        vec![model("qwen", Some(&["low", "high"]))],
+        1,
+    );
+    cache.record(Rejection::new(
+        target,
+        RejectedItem::EffortValue {
+            path: level_path.clone(),
+            value: "xhigh".into(),
+        },
+    ));
+    cache.record(Rejection::new(
+        target,
+        RejectedItem::ReplayField {
+            path: "messages[].reasoning".into(),
+        },
+    ));
+    assert!(
+        !cache.effort_state(&conn).rejected,
+        "a value or a reasoning field: other levels still go"
+    );
+    assert!(cache.effort_unsupported_for(&conn).is_empty());
+
+    cache.record(Rejection::new(
+        target,
+        RejectedItem::EffortField { path: level_path },
+    ));
+    assert!(cache.effort_state(&conn).rejected);
+    assert_eq!(cache.effort_unsupported_for(&conn), ["qwen"]);
+    assert!(
+        !cache
+            .effort_for(
+                "lmstudio",
+                "openai_compatible",
+                server,
+                "qwen",
+                Some(EffortStyle::ReasoningObject)
+            )
+            .rejected,
+        "another send style on the same URL is separate"
+    );
 }
 
 #[test]

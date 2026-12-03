@@ -12,15 +12,18 @@ use futures::channel::mpsc;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
 
+use super::retry::{self, Next, Omissions, Retrier, SentEffort, SentRequest, Wire};
 use super::sse::SseDecoder;
-use super::{Provider, ProviderEvent, effort_fallback, replay_fallback, request_effort};
+use super::{Provider, ProviderEvent, StreamEnd, error_kind, next_turn, request_effort, with_note};
 use crate::effort::RequestEffort;
 use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg};
+use crate::model_cache;
 use crate::reasoning::{
     ChatTextField, Reasoning, ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire,
     details_text, merge_reasoning_detail,
 };
+use crate::rejections::{self, Target};
 use crate::replay_gate::GateWire;
 
 #[derive(Clone)]
@@ -34,6 +37,9 @@ pub struct OpenAiProvider {
     /// How the effort is sent: `reasoning_effort`, OpenRouter's `reasoning`
     /// object, or never.
     pub effort_style: EffortStyle,
+    /// The endpoint routes requests to upstreams it picks (OpenRouter), so
+    /// what it rejects is kept for this run of the app only.
+    pub router: bool,
 }
 
 impl Provider for OpenAiProvider {
@@ -52,10 +58,21 @@ impl Provider for OpenAiProvider {
 impl OpenAiProvider {
     /// The Chat Completions request body. `effort` is the level to send, already
     /// past the replay gate; `None` leaves the body as it was before effort.
+    #[cfg(test)]
     fn request_body(&self, conversation: &Conversation, effort: Option<&str>) -> Value {
+        self.request_body_without(conversation, effort, &Omissions::default())
+    }
+
+    /// [`Self::request_body`], with the reasoning fields `omissions` leaves out.
+    fn request_body_without(
+        &self,
+        conversation: &Conversation,
+        effort: Option<&str>,
+        omissions: &Omissions,
+    ) -> Value {
         let mut body = json!({
             "model": self.model,
-            "messages": build_messages(conversation, &self.origin()),
+            "messages": build_messages(conversation, &self.origin(), omissions),
             "stream": true,
             "max_tokens": self.max_tokens,
         });
@@ -68,6 +85,30 @@ impl OpenAiProvider {
             body["tool_choice"] = json!("auto");
         }
         body
+    }
+
+    /// The request for `omissions`, and what it carries.
+    fn build(&self, conversation: &Conversation, omissions: &Omissions) -> (Value, SentRequest) {
+        let effort = request_effort(
+            &self.effort,
+            omissions,
+            GateWire::openai_compatible(&self.base_url),
+            self.effort_style,
+            &self.model,
+        );
+        let body = self.request_body_without(conversation, effort.as_deref(), omissions);
+        let (level_path, paths) = self.effort_style.paths();
+        let sent = SentRequest {
+            effort: effort.map(|level| SentEffort {
+                level: level_path.map(|path| (path, level)),
+                shape: None,
+                thinking_type: None,
+                paths: paths.to_vec(),
+            }),
+            replay_fields: replay_fields_in(&body),
+            replayed_blocks: Vec::new(),
+        };
+        (body, sent)
     }
 
     /// Who produces this provider's reasoning, and so whose reasoning it
@@ -95,78 +136,147 @@ impl OpenAiProvider {
         conversation: Conversation,
         tx: &mpsc::UnboundedSender<ProviderEvent>,
     ) -> anyhow::Result<()> {
-        let effort = request_effort(
-            self.effort.level().as_deref(),
-            GateWire::openai_compatible(&self.base_url),
-            self.effort_style,
-            &self.base_url,
-            &self.model,
-        );
-        let mut body = self.request_body(&conversation, effort.as_deref());
-
-        if replay_fallback::known_rejected(&self.base_url, &self.model) {
-            strip_replay(&mut body);
-        }
-        let replayed = carries_replay(&body);
-
-        // At most one retry for each fallback, the replay one first: an error
-        // about a `reasoning…` field would also match the effort check.
-        let mut replay_retried = false;
-        let mut effort_retried = false;
-        // Whether the last retry was the one without reasoning: if that one
-        // succeeds, the reasoning was the problem.
-        let mut retried_without_replay = false;
-        let mut response = self.send(&body).await?;
-        while !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            if replayed && !replay_retried && replay_fallback::chat_may_reject_replay(status) {
-                // The server may not take reasoning on messages: try without.
-                strip_replay(&mut body);
-                replay_retried = true;
-                retried_without_replay = true;
-            } else if effort.is_some()
-                && !effort_retried
-                && effort_fallback::rejects_effort(status, &text)
-            {
-                // The model doesn't take an effort setting: send it without.
-                effort_fallback::remember_unsupported(&self.base_url, &self.model);
-                effort_fallback::strip_effort(&mut body);
-                effort_retried = true;
-                retried_without_replay = false;
-            } else {
-                anyhow::bail!("OpenAI-compatible API error {status}: {text}");
+        let wire = Wire::ChatCompletions;
+        let endpoint = rejections::endpoint_key(wire.key(), &self.base_url);
+        let style = self.effort_style.key();
+        let target = Target {
+            endpoint: &endpoint,
+            wire: wire.key(),
+            style: Some(style),
+            model: &self.model,
+        };
+        let discovered_router =
+            model_cache::load().is_router(&model_cache::server_key(wire.key(), &self.base_url));
+        let mut retrier = Retrier::new(Omissions::saved(
+            &rejections::lookup(target),
+            Default::default(),
+        ));
+        let turn = next_turn();
+        let (mut body, mut sent) = self.build(&conversation, &retrier.omissions());
+        loop {
+            retrier.sending(body.clone());
+            let (status, kind, error_body, message) = match self.attempt(&body, tx).await? {
+                StreamEnd::Completed { confirmed } => {
+                    if confirmed {
+                        retrier.succeeded(target, "", turn, Some(style));
+                    }
+                    return Ok(());
+                }
+                StreamEnd::Rejected {
+                    status,
+                    kind,
+                    body,
+                    message,
+                } => (status, kind, body, message),
+            };
+            if !retry::eligible(status, kind.as_deref()) {
+                anyhow::bail!("{message}");
             }
-            response = self.send(&body).await?;
+            let classified = retry::classify(wire, &error_body, &sent, &self.model);
+            let routed = rejections::routed(
+                self.router,
+                discovered_router,
+                retry::names_upstream(&error_body),
+            );
+            let trials = match retrier.on_failure(classified, routed, &sent) {
+                Next::Retry(trials) => trials,
+                Next::Stop { note } => return Err(with_note(message, note)),
+            };
+            let next = trials.into_iter().find_map(|trial| {
+                retrier.set_trial(trial);
+                let (body, sent) = self.build(&conversation, &retrier.omissions());
+                (!retrier.was_sent(&body)).then_some((body, sent))
+            });
+            match next {
+                Some(next) => (body, sent) = next,
+                None => anyhow::bail!("{message}"),
+            }
         }
-        if retried_without_replay {
-            replay_fallback::remember_rejected(&self.base_url, &self.model);
-        }
+    }
 
+    /// Send one request and pass its stream on.
+    async fn attempt(
+        &self,
+        body: &Value,
+        tx: &mpsc::UnboundedSender<ProviderEvent>,
+    ) -> anyhow::Result<StreamEnd> {
+        let response = self.send(body).await?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Ok(StreamEnd::Rejected {
+                status: Some(status.as_u16()),
+                kind: error_kind(&text),
+                message: format!("OpenAI-compatible API error {status}: {text}"),
+                body: text,
+            });
+        }
         let mut decoder = SseDecoder::new();
         let mut stream = StreamState::new(self.origin());
         let mut bytes = response.bytes_stream();
-
+        let mut emitted = false;
         while let Some(chunk) = bytes.next().await {
             let chunk = chunk?;
             for payload in decoder.push(&chunk) {
                 let mut events = Vec::new();
                 let done = stream.on_payload(&payload, &mut events);
+                emitted |= !events.is_empty();
                 for event in events {
                     let _ = tx.unbounded_send(event);
                 }
+                if let Some(error) = stream.error.take() {
+                    let message = format!("OpenAI-compatible API error: {}", error.message);
+                    // Once output has started, an error ends the turn.
+                    if emitted {
+                        anyhow::bail!("{message}");
+                    }
+                    return Ok(StreamEnd::Rejected {
+                        status: error.code,
+                        kind: error.kind,
+                        body: payload,
+                        message,
+                    });
+                }
                 if done {
-                    return Ok(());
+                    return Ok(StreamEnd::Completed {
+                        confirmed: stream.finished_normally,
+                    });
                 }
             }
         }
-
         let mut events = Vec::new();
         stream.finish(&mut events);
         for event in events {
             let _ = tx.unbounded_send(event);
         }
-        Ok(())
+        Ok(StreamEnd::Completed {
+            confirmed: stream.finished_normally,
+        })
+    }
+}
+
+/// An error reported inside the stream.
+struct StreamError {
+    code: Option<u16>,
+    kind: Option<String>,
+    message: String,
+}
+
+impl StreamError {
+    fn from_value(error: &Value) -> Self {
+        let code = match &error["code"] {
+            Value::Number(code) => code.as_u64().and_then(|code| u16::try_from(code).ok()),
+            Value::String(code) => code.parse().ok(),
+            Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
+        };
+        StreamError {
+            code,
+            kind: error["type"].as_str().map(str::to_string),
+            message: error["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| error.to_string()),
+        }
     }
 }
 
@@ -178,12 +288,23 @@ struct StreamState {
     /// The reasoning block in progress: reasoning streams before the reply,
     /// and the block ends when the reply's text or tool calls start.
     reasoning: Option<ReasoningAccum>,
+    /// A `finish_reason` other than `"error"` arrived: the stream can end
+    /// normally (product invariant 6c).
+    finished_normally: bool,
+    /// An error arrived inside the stream: an `error` payload, or a
+    /// `finish_reason` of `"error"`.
+    error: Option<StreamError>,
 }
 
 #[derive(Default)]
 struct ReasoningAccum {
     text_field: Option<ChatTextField>,
+    /// What the text field carried, as received.
+    field_text: String,
     details: Vec<Value>,
+    /// Text derived from `details` was shown as part of the block, so its text
+    /// isn't only what the text field carried.
+    derived_shown: bool,
 }
 
 impl StreamState {
@@ -193,6 +314,8 @@ impl StreamState {
             tools: BTreeMap::new(),
             flushed: false,
             reasoning: None,
+            finished_normally: false,
+            error: None,
         }
     }
 
@@ -206,6 +329,10 @@ impl StreamState {
         let Ok(event) = serde_json::from_str::<Value>(payload) else {
             return false;
         };
+        if let Some(error) = event.get("error").filter(|error| error.is_object()) {
+            self.error = Some(StreamError::from_value(error));
+            return true;
+        }
         let Some(choice) = event.get("choices").and_then(|c| c.get(0)) else {
             return false;
         };
@@ -226,12 +353,22 @@ impl StreamState {
                 }
             }
         }
-        if choice
+        let finish_reason = choice
             .get("finish_reason")
-            .map(|r| !r.is_null())
-            .unwrap_or(false)
-            && !self.flushed
-        {
+            .filter(|reason| !reason.is_null());
+        if finish_reason.is_some_and(|reason| reason == "error") {
+            let error = choice
+                .get("error")
+                .or_else(|| event.get("error"))
+                .cloned()
+                .unwrap_or_else(|| json!({ "message": "the stream ended with an error" }));
+            self.error = Some(StreamError::from_value(&error));
+            return true;
+        }
+        if finish_reason.is_some() {
+            self.finished_normally = true;
+        }
+        if finish_reason.is_some() && !self.flushed {
             self.end_reasoning(out);
             flush_tool_calls(&mut self.tools, out);
             self.flushed = true;
@@ -276,12 +413,14 @@ impl StreamState {
         match text {
             Some((field, text)) => {
                 block.text_field.get_or_insert(field);
+                block.field_text.push_str(text);
                 out.push(ProviderEvent::ReasoningDelta(text.to_string()));
             }
             None => {
                 // Only the structured form: show its readable parts.
                 let shown = details.map(|d| details_text(d)).unwrap_or_default();
                 if !shown.is_empty() {
+                    block.derived_shown = true;
                     out.push(ProviderEvent::ReasoningDelta(shown));
                 }
             }
@@ -297,6 +436,11 @@ impl StreamState {
                 origin: self.origin.clone(),
                 payload: ReasoningPayload::ChatCompletions {
                     text_field: block.text_field,
+                    // The text goes back in its field only as that field's
+                    // text exactly as received (GH100 invariant 11): when
+                    // some shown text came from details, it's kept apart.
+                    field_text: (block.text_field.is_some() && block.derived_shown)
+                        .then_some(block.field_text),
                     details: block.details,
                 },
             })));
@@ -374,20 +518,37 @@ fn build_tools(conversation: &Conversation) -> Vec<Value> {
 /// Adds the reasoning `origin` (this connection's model) produced for this
 /// turn to its assistant message, in the field it arrived in: OpenRouter's
 /// `reasoning_details` as they came, otherwise the text as `reasoning_content`
-/// or `reasoning`. Reasoning from another model is dropped.
-fn add_reasoning(message: &mut Value, reasoning: &[Reasoning], origin: &ReasoningOrigin) {
+/// or `reasoning`. Reasoning from another model is dropped, and so is a field
+/// `omissions` leaves out. When `reasoning_details` is left out, a block that
+/// also arrived with a text field goes back in that field, with the text as
+/// received (GH100 product invariant 11).
+fn add_reasoning(
+    message: &mut Value,
+    reasoning: &[Reasoning],
+    origin: &ReasoningOrigin,
+    omissions: &Omissions,
+) {
+    let details_out = omissions.replay_field_out(REPLAY_DETAILS);
     let mut texts: BTreeMap<&'static str, String> = BTreeMap::new();
     let mut details = Vec::new();
     for block in reasoning {
         match block.payload_for(origin) {
             Some(ReasoningPayload::ChatCompletions {
                 text_field,
+                field_text,
                 details: block_details,
             }) => {
-                if !block_details.is_empty() {
+                if !block_details.is_empty() && !details_out {
                     details.extend(block_details.iter().cloned());
-                } else if let Some(field) = text_field {
-                    texts.entry(field.key()).or_default().push_str(&block.text);
+                } else if let Some(field) = text_field
+                    && !omissions.replay_field_out(&replay_path(field.key()))
+                {
+                    // The field's text exactly as received: the block's
+                    // text, unless some of that was read out of details.
+                    texts
+                        .entry(field.key())
+                        .or_default()
+                        .push_str(field_text.as_deref().unwrap_or(&block.text));
                 }
             }
             Some(
@@ -408,32 +569,34 @@ fn add_reasoning(message: &mut Value, reasoning: &[Reasoning], origin: &Reasonin
 /// The message fields replayed reasoning travels in.
 const REPLAY_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_details"];
 
-/// Whether the request body sends reasoning back.
-fn carries_replay(body: &Value) -> bool {
-    body["messages"].as_array().is_some_and(|messages| {
-        messages.iter().any(|message| {
-            REPLAY_FIELDS
-                .iter()
-                .any(|field| message.get(field).is_some())
+/// `reasoning_details`' path, as rejections name it.
+const REPLAY_DETAILS: &str = "messages[].reasoning_details";
+
+/// A message field's path, as rejections name it.
+fn replay_path(key: &str) -> String {
+    format!("messages[].{key}")
+}
+
+/// The reasoning fields the request body sends back, by path.
+fn replay_fields_in(body: &Value) -> Vec<String> {
+    REPLAY_FIELDS
+        .iter()
+        .filter(|field| {
+            body["messages"].as_array().is_some_and(|messages| {
+                messages
+                    .iter()
+                    .any(|message| message.get(**field).is_some())
+            })
         })
-    })
+        .map(|field| replay_path(field))
+        .collect()
 }
 
-/// Removes replayed reasoning from every message of the request body.
-fn strip_replay(body: &mut Value) {
-    let Some(messages) = body["messages"].as_array_mut() else {
-        return;
-    };
-    for message in messages {
-        if let Some(message) = message.as_object_mut() {
-            for field in REPLAY_FIELDS {
-                message.remove(field);
-            }
-        }
-    }
-}
-
-fn build_messages(conversation: &Conversation, origin: &ReasoningOrigin) -> Vec<Value> {
+fn build_messages(
+    conversation: &Conversation,
+    origin: &ReasoningOrigin,
+    omissions: &Omissions,
+) -> Vec<Value> {
     let mut out = Vec::new();
     out.push(json!({ "role": "system", "content": conversation.system_prompt }));
 
@@ -469,7 +632,7 @@ fn build_messages(conversation: &Conversation, origin: &ReasoningOrigin) -> Vec<
                             .collect(),
                     );
                 }
-                add_reasoning(&mut msg, reasoning, origin);
+                add_reasoning(&mut msg, reasoning, origin, omissions);
                 out.push(msg);
             }
             NeutralMsg::ToolResults(results) => {

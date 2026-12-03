@@ -453,7 +453,7 @@ fn anthropic_discovery_follows_every_page_with_the_key_on_its_own_server() {
     );
     assert_eq!(
         cache
-            .effort_for("anthropic", "anthropic", &conn.base_url, "claude-a")
+            .effort_for("anthropic", "anthropic", &conn.base_url, "claude-a", None)
             .levels,
         Some(vec!["low".to_string()])
     );
@@ -488,13 +488,25 @@ fn openrouter_discovery_reads_reasoning_and_follows_next_on_the_same_server() {
     let cache = load_from(&path);
     assert_eq!(
         cache
-            .effort_for("openrouter", "openai_compatible", &base_url, "a/model")
+            .effort_for(
+                "openrouter",
+                "openai_compatible",
+                &base_url,
+                "a/model",
+                None
+            )
             .levels,
         Some(vec![])
     );
     assert_eq!(
         cache
-            .effort_for("openrouter", "openai_compatible", &base_url, "b/model")
+            .effort_for(
+                "openrouter",
+                "openai_compatible",
+                &base_url,
+                "b/model",
+                None
+            )
             .levels,
         Some(vec!["low".to_string()])
     );

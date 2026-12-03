@@ -30,7 +30,28 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::replay_gate::EffortShape;
+/// How a request carries the effort level. Serialized in rejection records
+/// ([`crate::rejections`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffortShape {
+    /// Anthropic's `output_config: {effort}`.
+    OutputConfigEffort,
+    /// A top-level `reasoning_effort` (OpenAI Chat Completions).
+    ReasoningEffort,
+    /// OpenRouter's `reasoning: {effort}` object (#75).
+    ReasoningObject,
+    /// Anthropic's `thinking: {type: "adaptive", display: "summarized"}` with
+    /// `output_config: {effort}`, for adaptive Claude models (#77).
+    AdaptiveThinking,
+    /// Anthropic's `thinking: {type: "enabled", budget_tokens}`, for
+    /// budget-only Claude models (#77).
+    BudgetThinking,
+    /// Anthropic's `thinking: {type: "disabled"}`, for Off. Only ever recorded,
+    /// when a model refuses it: it turns reasoning off, so the replay gate
+    /// never judges it.
+    DisabledThinking,
+}
 
 /// How far `max_tokens` must stay above a thinking budget, so the reply still
 /// has room after the thinking.
@@ -166,15 +187,70 @@ pub enum ClaudeEffort {
 }
 
 impl ClaudeEffort {
+    /// This request shape, as rejections record it.
+    pub fn shape(&self) -> EffortShape {
+        match self {
+            ClaudeEffort::OutputConfig(_) => EffortShape::OutputConfigEffort,
+            ClaudeEffort::Adaptive(_) => EffortShape::AdaptiveThinking,
+            ClaudeEffort::Budget(_) => EffortShape::BudgetThinking,
+            ClaudeEffort::Disabled => EffortShape::DisabledThinking,
+        }
+    }
+
     /// The shape the replay gate judges; `None` for [`ClaudeEffort::Disabled`],
     /// which turns reasoning off and so has nothing to replay.
-    pub fn shape(&self) -> Option<EffortShape> {
+    pub fn gated_shape(&self) -> Option<EffortShape> {
         match self {
-            ClaudeEffort::OutputConfig(_) => Some(EffortShape::OutputConfigEffort),
-            ClaudeEffort::Adaptive(_) => Some(EffortShape::AdaptiveThinking),
-            ClaudeEffort::Budget(_) => Some(EffortShape::BudgetThinking),
             ClaudeEffort::Disabled => None,
+            ClaudeEffort::OutputConfig(_) | ClaudeEffort::Adaptive(_) | ClaudeEffort::Budget(_) => {
+                Some(self.shape())
+            }
         }
+    }
+
+    /// Every path in the request body this shape sets, objects included.
+    pub fn fields(&self) -> &'static [&'static str] {
+        match self {
+            ClaudeEffort::OutputConfig(_) => &["output_config", "output_config.effort"],
+            ClaudeEffort::Adaptive(_) => &[
+                "thinking",
+                "thinking.type",
+                "thinking.display",
+                "output_config",
+                "output_config.effort",
+            ],
+            ClaudeEffort::Budget(_) => &["thinking", "thinking.type", "thinking.budget_tokens"],
+            ClaudeEffort::Disabled => &["thinking", "thinking.type"],
+        }
+    }
+
+    /// The path that carries the level, and the level, when the shape sends
+    /// one by name: `output_config.effort`. A budget sends tokens instead.
+    pub fn level(&self) -> Option<(&'static str, &str)> {
+        match self {
+            ClaudeEffort::OutputConfig(level) | ClaudeEffort::Adaptive(level) => {
+                Some(("output_config.effort", level))
+            }
+            ClaudeEffort::Budget(_) | ClaudeEffort::Disabled => None,
+        }
+    }
+
+    /// The thinking type this shape sends, if any.
+    pub fn thinking_type(&self) -> Option<&'static str> {
+        match self {
+            ClaudeEffort::Adaptive(_) => Some("adaptive"),
+            ClaudeEffort::Budget(_) => Some("enabled"),
+            ClaudeEffort::Disabled => Some("disabled"),
+            ClaudeEffort::OutputConfig(_) => None,
+        }
+    }
+
+    /// Whether this shape sends a field a rejection named: the field itself, or
+    /// one under it (`thinking` covers `thinking.type`).
+    pub fn sends_any(&self, rejected_fields: &[String]) -> bool {
+        self.fields()
+            .iter()
+            .any(|path| rejected_fields.iter().any(|field| covers(field, path)))
     }
 
     /// Put this on a request body.
@@ -226,6 +302,14 @@ pub fn candidates(level: &str, mode: ThinkingMode) -> Vec<ClaudeEffort> {
     }
 }
 
+/// Whether a rejected `field` covers `path`: it is `path`, or an object above it.
+pub fn covers(field: &str, path: &str) -> bool {
+    path == field
+        || path
+            .strip_prefix(field)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
 /// What a request carries for `level` on a model in `mode`: the first of its
 /// [`candidates`] whose shape `allows` (the replay gate) lets through.
 pub fn choose(
@@ -233,9 +317,23 @@ pub fn choose(
     mode: ThinkingMode,
     allows: impl Fn(EffortShape) -> bool,
 ) -> Option<ClaudeEffort> {
-    candidates(level, mode)
-        .into_iter()
-        .find(|effort| effort.shape().is_none_or(&allows))
+    choose_excluding(level, mode, allows, &[], &[])
+}
+
+/// [`choose`], skipping the shapes a server refused and the shapes that send
+/// a field it rejected (GH100 product invariants 3 and 8).
+pub fn choose_excluding(
+    level: &str,
+    mode: ThinkingMode,
+    allows: impl Fn(EffortShape) -> bool,
+    rejected_shapes: &[EffortShape],
+    rejected_fields: &[String],
+) -> Option<ClaudeEffort> {
+    candidates(level, mode).into_iter().find(|effort| {
+        effort.gated_shape().is_none_or(&allows)
+            && !rejected_shapes.contains(&effort.shape())
+            && !effort.sends_any(rejected_fields)
+    })
 }
 
 /// Whether the replay gate keeps `level` off the request for a model in

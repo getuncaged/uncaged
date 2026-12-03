@@ -7,13 +7,13 @@ use crate::effort::RequestEffort;
 use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg, ToolResult, ToolSpec, ToolUse};
 use crate::providers::fake_server::FakeServer;
+use crate::providers::retry::{MISSING_REASONING_NOTE, Omissions};
 use crate::providers::sse::SseDecoder;
-use crate::providers::{
-    self, Provider as _, ProviderEvent, effort_fallback, replay_fallback, request_effort,
-};
+use crate::providers::{self, Provider as _, ProviderEvent, request_effort};
 use crate::reasoning::{
     ChatTextField, Reasoning, ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire,
 };
+use crate::rejections::{self, Omission, RejectedItem, Rejection, Target};
 use crate::replay_gate::GateWire;
 
 fn provider(base_url: &str, model: &str, effort: Option<&str>) -> OpenAiProvider {
@@ -24,6 +24,7 @@ fn provider(base_url: &str, model: &str, effort: Option<&str>) -> OpenAiProvider
         max_tokens: 4096,
         effort: RequestEffort::exactly(effort),
         effort_style: EffortStyle::ReasoningEffort,
+        router: false,
     }
 }
 
@@ -47,10 +48,10 @@ fn simple_conversation() -> Conversation {
 /// The effort `run` would put on the request.
 fn effort_for(provider: &OpenAiProvider) -> Option<String> {
     request_effort(
-        provider.effort.level().as_deref(),
+        &provider.effort,
+        &Omissions::default(),
         GateWire::openai_compatible(&provider.base_url),
         provider.effort_style,
-        &provider.base_url,
         &provider.model,
     )
 }
@@ -161,7 +162,7 @@ async fn a_rejected_reasoning_object_is_retried_without_it() {
             400,
             r#"{"error":{"message":"Unrecognized request argument supplied: reasoning","code":400}}"#,
         ),
-        (200, "data: [DONE]\n\n"),
+        (200, STOPS),
     ])
     .await;
     let provider = with_style(
@@ -180,6 +181,13 @@ async fn a_rejected_reasoning_object_is_retried_without_it() {
     assert!(bodies[1].get("reasoning").is_none());
     assert!(bodies[1].get("reasoning_effort").is_none());
     assert_eq!(bodies[1]["model"], "gh75-retry-model");
+    assert_eq!(
+        records(&server, "reasoning", "gh75-retry-model"),
+        [RejectedItem::EffortField {
+            path: "reasoning".into()
+        }],
+        "the object's name rejects the whole object"
+    );
 }
 
 // ---- reasoning (#80) ----
@@ -221,6 +229,7 @@ fn chat_replay(
         origin,
         payload: ReasoningPayload::ChatCompletions {
             text_field,
+            field_text: None,
             details,
         },
     })
@@ -325,6 +334,50 @@ fn reasoning_details_are_kept_whole_and_the_reasoning_text_is_shown() {
 }
 
 #[test]
+fn a_block_whose_text_did_not_all_come_from_its_field_keeps_that_fields_text_apart() {
+    // Text, then a details-only chunk whose readable text is shown too: the
+    // block's text isn't the field's alone, so the field's goes back on its
+    // own.
+    let mixed = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"From the field. \",",
+        "\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"From the field. \",\"index\":0}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":",
+        "[{\"type\":\"reasoning.text\",\"text\":\"Derived.\",\"index\":0}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (shown, end) = reasoning_block(&parse(openrouter(), mixed, mixed.len()));
+    assert_eq!(shown, "From the field. Derived.");
+    assert!(
+        matches!(end, ReasoningPayload::ChatCompletions {
+            text_field: Some(ChatTextField::Reasoning),
+            field_text: Some(ref text),
+            ref details,
+        } if text == "From the field. " && !details.is_empty()),
+        "{end:?}"
+    );
+}
+
+/// A parsed stream's reasoning block: the text shown, and how it goes back.
+fn reasoning_block(events: &[ProviderEvent]) -> (String, ReasoningPayload) {
+    let shown = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::ReasoningDelta(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let end = events
+        .iter()
+        .find_map(|event| match event {
+            ProviderEvent::ReasoningEnd(Some(replay)) => Some(replay.payload.clone()),
+            _ => None,
+        })
+        .expect("a reasoning block");
+    (shown, end)
+}
+
+#[test]
 fn details_alone_show_their_readable_text() {
     let sse = r#"data: {"choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.summary","summary":"Plan it.","index":0}]},"finish_reason":null}]}
 data: {"choices":[{"index":0,"delta":{"content":"Done."},"finish_reason":"stop"}]}
@@ -412,7 +465,7 @@ fn reasoning_content_goes_back_on_the_tool_turn() {
         )],
     );
 
-    let built = build_messages(&conversation, &deepseek());
+    let built = build_messages(&conversation, &deepseek(), &Omissions::default());
 
     assert_eq!(
         built[2],
@@ -444,7 +497,7 @@ fn reasoning_details_go_back_as_they_came() {
         )],
     );
 
-    let built = build_messages(&conversation, &openrouter());
+    let built = build_messages(&conversation, &openrouter(), &Omissions::default());
 
     assert_eq!(
         built[2]["reasoning_details"],
@@ -465,7 +518,7 @@ fn a_reasoning_field_goes_back_under_its_own_name() {
         )],
     );
 
-    let built = build_messages(&conversation, &ollama);
+    let built = build_messages(&conversation, &ollama, &Omissions::default());
 
     assert_eq!(built[2]["reasoning"], "Thinking...");
     assert!(built[2].get("reasoning_content").is_none());
@@ -489,7 +542,7 @@ fn reasoning_from_another_model_or_server_is_dropped() {
         origin("https://api.deepseek.com", "deepseek-chat"),
         origin("https://openrouter.ai/api/v1", "deepseek-reasoner"),
     ] {
-        let built = build_messages(&conversation, &other);
+        let built = build_messages(&conversation, &other, &Omissions::default());
         assert!(built[2].get("reasoning_content").is_none(), "{other:?}");
         assert_eq!(built[2]["content"], "Listing.");
     }
@@ -517,6 +570,7 @@ fn fake_provider(server: &FakeServer, model: &str) -> OpenAiProvider {
         max_tokens: 1024,
         effort: RequestEffort::exactly(Some("high")),
         effort_style: EffortStyle::ReasoningEffort,
+        router: false,
     }
 }
 
@@ -542,8 +596,58 @@ async fn run(provider: &OpenAiProvider) -> Vec<ProviderEvent> {
         .await
 }
 
+/// What `server` recorded for `model` in `style`, saved or from this run.
+fn records(server: &FakeServer, style: &str, model: &str) -> Vec<RejectedItem> {
+    let endpoint = rejections::endpoint_key("openai_compatible", &server.base_url);
+    rejections::lookup(Target {
+        endpoint: &endpoint,
+        wire: "openai_compatible",
+        style: Some(style),
+        model,
+    })
+    .into_iter()
+    .map(|rejection| rejection.item)
+    .collect()
+}
+
+/// How many turns at `server` leaving out `omission` rescued.
+fn rescued(server: &FakeServer, model: &str, omission: Omission) -> usize {
+    let endpoint = rejections::endpoint_key("openai_compatible", &server.base_url);
+    rejections::rescued_turns(
+        Target {
+            endpoint: &endpoint,
+            wire: "openai_compatible",
+            style: Some("reasoning_effort"),
+            model,
+        },
+        omission,
+    )
+}
+
+fn effort_omission() -> Omission {
+    Omission::Effort {
+        style: "reasoning_effort".into(),
+    }
+}
+
+fn reasoning_content(request: &Value) -> Option<&str> {
+    request["messages"][2]["reasoning_content"].as_str()
+}
+
+fn error_body(message: &str) -> String {
+    json!({"error": {"message": message, "type": "invalid_request_error"}}).to_string()
+}
+
+const BAD_REQUEST: &str = r#"{"error":{"message":"Bad request","type":"invalid_request_error"}}"#;
+
+const MISSING_REASONING: &str = r#"{"error":{"message":"thinking is enabled but reasoning_content is missing in assistant tool call message at index 2","type":"invalid_request_error"}}"#;
+
+/// A finish reason, then `[DONE]`: a normal end.
+const STOPS: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
 #[tokio::test]
-async fn a_rejected_reasoning_field_is_dropped_before_effort_is_blamed() {
+async fn a_rejected_reasoning_field_is_left_out_and_effort_stays() {
+    // GH100 success 2.
     let server = FakeServer::start(vec![
         (400, UNKNOWN_FIELD),
         (200, SAYS_DONE),
@@ -551,9 +655,7 @@ async fn a_rejected_reasoning_field_is_dropped_before_effort_is_blamed() {
     ])
     .await;
     let provider = fake_provider(&server, "qwq-32b");
-
     let events = run(&provider).await;
-
     assert_eq!(
         events,
         vec![
@@ -564,69 +666,163 @@ async fn a_rejected_reasoning_field_is_dropped_before_effort_is_blamed() {
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(
-        requests[0]["messages"][2]["reasoning_content"],
-        "The user wants a listing."
+        reasoning_content(&requests[0]),
+        Some("The user wants a listing.")
     );
-    assert!(
-        requests[1]["messages"][2]
-            .get("reasoning_content")
-            .is_none()
-    );
+    assert_eq!(reasoning_content(&requests[1]), None);
     assert_eq!(requests[1]["messages"][2]["content"], "Listing.");
     assert_eq!(requests[1]["reasoning_effort"], "high");
-    assert!(replay_fallback::known_rejected(&server.base_url, "qwq-32b"));
-    assert!(!effort_fallback::known_unsupported(
-        &server.base_url,
-        "qwq-32b"
-    ));
-
-    // The next request to this model doesn't replay.
+    assert_eq!(
+        records(&server, "reasoning_effort", "qwq-32b"),
+        [RejectedItem::ReplayField {
+            path: "messages[].reasoning_content".into()
+        }]
+    );
+    // The next request leaves only that field out.
     run(&provider).await;
     let requests = server.requests();
     assert_eq!(requests.len(), 3);
-    assert!(
-        requests[2]["messages"][2]
-            .get("reasoning_content")
-            .is_none()
-    );
+    assert_eq!(reasoning_content(&requests[2]), None);
+    assert_eq!(requests[2]["reasoning_effort"], "high");
 }
 
 #[tokio::test]
-async fn when_effort_was_the_problem_the_effort_fallback_still_runs_and_replay_stays() {
+async fn when_effort_was_the_problem_only_effort_is_left_out() {
+    // GH100 success 3: two requests where main sent three, the reasoning kept.
     let server =
-        FakeServer::start(vec![(400, NO_EFFORT), (400, NO_EFFORT), (200, SAYS_DONE)]).await;
+        FakeServer::start(vec![(400, NO_EFFORT), (200, SAYS_DONE), (200, SAYS_DONE)]).await;
     let provider = fake_provider(&server, "qwen3-thinking");
 
     let events = run(&provider).await;
 
     assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
     let requests = server.requests();
-    assert_eq!(requests.len(), 3);
-    assert!(
-        requests[1]["messages"][2]
-            .get("reasoning_content")
-            .is_none()
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].get("reasoning_effort").is_none());
+    assert_eq!(
+        reasoning_content(&requests[1]),
+        Some("The user wants a listing.")
     );
-    assert_eq!(requests[1]["reasoning_effort"], "high");
+    assert_eq!(
+        records(&server, "reasoning_effort", "qwen3-thinking"),
+        [RejectedItem::EffortField {
+            path: "reasoning_effort".into()
+        }]
+    );
+    run(&provider).await;
+    let requests = server.requests();
     assert!(requests[2].get("reasoning_effort").is_none());
-    // Only the retry without effort succeeded: the reasoning wasn't the
-    // problem, so it is still sent next time.
-    assert!(effort_fallback::known_unsupported(
-        &server.base_url,
-        "qwen3-thinking"
-    ));
-    assert!(!replay_fallback::known_rejected(
-        &server.base_url,
-        "qwen3-thinking"
-    ));
+    assert!(reasoning_content(&requests[2]).is_some());
+}
+
+/// `fake_provider`, choosing `choice` from `levels`.
+fn choosing(server: &FakeServer, model: &str, choice: &str, levels: &[&str]) -> OpenAiProvider {
+    let levels: Vec<String> = levels.iter().map(|level| level.to_string()).collect();
+    OpenAiProvider {
+        effort: RequestEffort::from_config(Some(choice), None, Some(&levels)),
+        ..fake_provider(server, model)
+    }
+}
+
+fn value_error(value: &str) -> String {
+    error_body(&format!(
+        "Unsupported value: 'reasoning_effort' does not support '{value}' with this model."
+    ))
 }
 
 #[tokio::test]
-async fn the_fallbacks_retry_at_most_twice() {
+async fn a_rejected_value_steps_down_and_only_that_value_is_recorded() {
+    // GH100 success 5a; a rejected `xhigh` is never recorded as a field.
+    let xhigh = value_error("xhigh");
     let server = FakeServer::start(vec![
-        (400, NO_EFFORT),
-        (400, NO_EFFORT),
-        (400, NO_EFFORT),
+        (400, xhigh.as_str()),
+        (200, SAYS_DONE),
+        (200, SAYS_DONE),
+    ])
+    .await;
+    let provider = choosing(
+        &server,
+        "gh106-steps",
+        "xhigh",
+        &["low", "medium", "high", "xhigh"],
+    );
+
+    let events = run(&provider).await;
+
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    let requests = server.requests();
+    assert_eq!(requests[0]["reasoning_effort"], "xhigh");
+    assert_eq!(requests[1]["reasoning_effort"], "high");
+    assert!(reasoning_content(&requests[1]).is_some());
+    assert_eq!(
+        records(&server, "reasoning_effort", "gh106-steps"),
+        [RejectedItem::EffortValue {
+            path: "reasoning_effort".into(),
+            value: "xhigh".into()
+        }]
+    );
+    // Later turns start from the highest level not yet rejected.
+    run(&provider).await;
+    assert_eq!(server.requests()[2]["reasoning_effort"], "high");
+}
+
+#[tokio::test]
+async fn the_last_retry_after_a_rejected_value_leaves_effort_out() {
+    // GH100 success 5b.
+    let (xhigh, high) = (value_error("xhigh"), value_error("high"));
+    let server = FakeServer::start(vec![
+        (400, xhigh.as_str()),
+        (400, high.as_str()),
+        (200, SAYS_DONE),
+    ])
+    .await;
+    let provider = choosing(&server, "gh106-last", "xhigh", &["low", "high", "xhigh"]);
+
+    let events = run(&provider).await;
+
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1]["reasoning_effort"], "high");
+    assert!(requests[2].get("reasoning_effort").is_none());
+    assert!(reasoning_content(&requests[2]).is_some(), "reasoning stays");
+    assert_eq!(records(&server, "reasoning_effort", "gh106-last").len(), 2);
+}
+
+#[tokio::test]
+async fn an_unnamed_error_tries_without_effort_then_without_both_and_records_nothing() {
+    // GH100 success 5c.
+    let server = FakeServer::start(vec![
+        (400, BAD_REQUEST),
+        (400, BAD_REQUEST),
+        (200, SAYS_DONE),
+    ])
+    .await;
+    let provider = fake_provider(&server, "gh106-unnamed");
+
+    let events = run(&provider).await;
+
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].get("reasoning_effort").is_none());
+    assert!(reasoning_content(&requests[1]).is_some());
+    assert!(requests[2].get("reasoning_effort").is_none());
+    assert_eq!(reasoning_content(&requests[2]), None);
+    assert!(records(&server, "reasoning_effort", "gh106-unnamed").is_empty());
+    assert_eq!(
+        rescued(&server, "gh106-unnamed", effort_omission()),
+        0,
+        "a trial that left out both counts toward neither"
+    );
+}
+
+#[tokio::test]
+async fn retries_stop_at_two() {
+    let server = FakeServer::start(vec![
+        (400, BAD_REQUEST),
+        (400, BAD_REQUEST),
+        (400, BAD_REQUEST),
         (200, SAYS_DONE),
     ])
     .await;
@@ -642,7 +838,159 @@ async fn the_fallbacks_retry_at_most_twice() {
 }
 
 #[tokio::test]
-async fn an_error_other_than_a_400_does_not_drop_the_reasoning() {
+async fn a_trial_identical_to_a_sent_body_is_skipped() {
+    // No effort and no reasoning: leaving either out changes nothing.
+    let server = FakeServer::start(vec![(400, BAD_REQUEST), (200, SAYS_DONE)]).await;
+    let provider = OpenAiProvider {
+        effort: RequestEffort::exactly(None),
+        ..fake_provider(&server, "gh106-skip")
+    };
+    let events: Vec<_> = provider.stream(simple_conversation()).collect().await;
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(_)]),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn without_effort_the_first_trial_leaves_out_the_reasoning_and_counts() {
+    // GH100 success 5h, counting side.
+    let server = FakeServer::start(vec![
+        (400, BAD_REQUEST),
+        (200, SAYS_DONE),
+        (400, BAD_REQUEST),
+        (200, SAYS_DONE),
+    ])
+    .await;
+    let provider = OpenAiProvider {
+        effort: RequestEffort::exactly(None),
+        ..fake_provider(&server, "gh106-replay-trial")
+    };
+    run(&provider).await;
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(reasoning_content(&requests[1]), None);
+    let replay = rescued(&server, "gh106-replay-trial", Omission::Replay);
+    assert_eq!(replay, 1);
+    run(&provider).await;
+    assert_eq!(rescued(&server, "gh106-replay-trial", Omission::Replay), 2);
+    assert!(records(&server, "reasoning_effort", "gh106-replay-trial").is_empty());
+}
+
+#[tokio::test]
+async fn a_named_reasoning_rejection_then_an_effort_trial_counts_toward_effort_only() {
+    let server = FakeServer::start(vec![
+        (400, UNKNOWN_FIELD),
+        (400, BAD_REQUEST),
+        (200, SAYS_DONE),
+    ])
+    .await;
+    let provider = fake_provider(&server, "gh106-mixed");
+
+    let events = run(&provider).await;
+
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].get("reasoning_effort").is_none());
+    assert_eq!(reasoning_content(&requests[2]), None);
+    assert_eq!(rescued(&server, "gh106-mixed", effort_omission()), 1);
+    assert_eq!(rescued(&server, "gh106-mixed", Omission::Replay), 0);
+    assert_eq!(
+        records(&server, "reasoning_effort", "gh106-mixed"),
+        [RejectedItem::ReplayField {
+            path: "messages[].reasoning_content".into()
+        }]
+    );
+}
+
+#[tokio::test]
+async fn missing_reasoning_is_tried_once_without_effort_and_never_counts() {
+    // GH100 success 5d.
+    let server = FakeServer::start(vec![
+        (400, MISSING_REASONING),
+        (200, SAYS_DONE),
+        (400, MISSING_REASONING),
+        (200, SAYS_DONE),
+    ])
+    .await;
+    let provider = fake_provider(&server, "gh106-missing");
+    for _ in 0..2 {
+        let events = run(&provider).await;
+        assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1].get("reasoning_effort").is_none());
+    assert!(reasoning_content(&requests[1]).is_some());
+    assert!(records(&server, "reasoning_effort", "gh106-missing").is_empty());
+    assert_eq!(rescued(&server, "gh106-missing", effort_omission()), 0);
+}
+
+#[tokio::test]
+async fn missing_reasoning_that_leaving_out_effort_does_not_fix_is_shown_with_a_note() {
+    let server = FakeServer::start(vec![(400, MISSING_REASONING), (400, MISSING_REASONING)]).await;
+    let provider = fake_provider(&server, "gh106-missing-note");
+
+    let events = run(&provider).await;
+
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(message)]
+            if message.contains("reasoning_content is missing")
+                && message.contains(MISSING_REASONING_NOTE)),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_missing_reasoning_trial_is_shown_and_not_tried_again() {
+    // The trial without effort gets an unnamed 400: no third request
+    // restores effort and strips the reasoning.
+    let server = FakeServer::start(vec![
+        (400, MISSING_REASONING),
+        (400, BAD_REQUEST),
+        (200, SAYS_DONE),
+    ])
+    .await;
+    let provider = fake_provider(&server, "gh106-missing-then-unnamed");
+
+    let events = run(&provider).await;
+
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(message)]
+            if message.contains(MISSING_REASONING_NOTE)),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 2);
+    assert!(records(&server, "reasoning_effort", "gh106-missing-then-unnamed").is_empty());
+}
+
+#[tokio::test]
+async fn a_value_refused_on_another_field_is_shown_and_nothing_is_recorded() {
+    let temperature = json!({"detail": [{
+        "loc": ["body", "temperature"],
+        "msg": "invalid value 'high'",
+        "type": "value_error",
+        "input": "high",
+    }]})
+    .to_string();
+    let server = FakeServer::start(vec![(422, temperature.as_str()), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "gh106-temperature");
+
+    let events = run(&provider).await;
+
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(_)]),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert!(records(&server, "reasoning_effort", "gh106-temperature").is_empty());
+}
+
+#[tokio::test]
+async fn an_error_other_than_a_400_changes_nothing() {
     let server = FakeServer::start(vec![(401, r#"{"error":"bad key"}"#)]).await;
     let provider = fake_provider(&server, "deepseek-reasoner-401");
 
@@ -653,10 +1001,296 @@ async fn an_error_other_than_a_400_does_not_drop_the_reasoning() {
         "{events:?}"
     );
     assert_eq!(server.requests().len(), 1);
-    assert!(!replay_fallback::known_rejected(
-        &server.base_url,
-        "deepseek-reasoner-401"
-    ));
+    assert!(records(&server, "reasoning_effort", "deepseek-reasoner-401").is_empty());
+}
+
+#[tokio::test]
+async fn a_429_that_calls_itself_an_invalid_request_is_not_retried() {
+    // The status wins over the type, from HTTP or inside the stream.
+    let limited = r#"{"error":{"message":"Rate limit reached for reasoning_effort","type":"invalid_request_error"}}"#;
+    let server = FakeServer::start(vec![(429, limited), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "gh106-429");
+    let events = run(&provider).await;
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(_)]),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert!(records(&server, "reasoning_effort", "gh106-429").is_empty());
+
+    let in_stream = format!(
+        "data: {}\n\n",
+        json!({"error": {
+            "code": 429,
+            "type": "invalid_request_error",
+            "message": "Rate limit reached for reasoning_effort"
+        }})
+    );
+    let server = FakeServer::start(vec![(200, in_stream.as_str()), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "gh106-429-in-stream");
+    let events = run(&provider).await;
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(_)]),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert!(records(&server, "reasoning_effort", "gh106-429-in-stream").is_empty());
+}
+
+fn in_stream_error(code: u16, message: &str) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({"error": {"code": code, "message": message}})
+    )
+}
+
+#[tokio::test]
+async fn an_in_stream_validation_error_before_output_is_retried() {
+    // GH100 success 5e.
+    let error = in_stream_error(
+        400,
+        "Unrecognized request argument supplied: reasoning_content",
+    );
+    let server = FakeServer::start(vec![(200, error.as_str()), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "gh106-in-stream");
+
+    let events = run(&provider).await;
+
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::TextDelta("Done.".into()),
+            ProviderEvent::Done
+        ]
+    );
+    assert_eq!(server.requests().len(), 2);
+    assert_eq!(
+        records(&server, "reasoning_effort", "gh106-in-stream"),
+        [RejectedItem::ReplayField {
+            path: "messages[].reasoning_content".into()
+        }]
+    );
+}
+
+#[tokio::test]
+async fn an_in_stream_server_error_or_one_after_output_is_shown() {
+    let overloaded = in_stream_error(502, "Upstream error");
+    let server = FakeServer::start(vec![(200, overloaded.as_str()), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "gh106-502");
+    let events = run(&provider).await;
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(message)] if message.contains("Upstream")),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 1);
+
+    let after_output = format!(
+        "data: {}\n\n{}",
+        json!({"choices": [{"index": 0, "delta": {"content": "Hel"}}]}),
+        in_stream_error(
+            400,
+            "Unrecognized request argument supplied: reasoning_content"
+        ),
+    );
+    let server = FakeServer::start(vec![(200, after_output.as_str()), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "gh106-after-output");
+    let events = run(&provider).await;
+    assert!(
+        matches!(
+            &events[..],
+            [ProviderEvent::TextDelta(_), ProviderEvent::Error(_)]
+        ),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 1, "no retry once output started");
+    assert!(records(&server, "reasoning_effort", "gh106-after-output").is_empty());
+}
+
+#[tokio::test]
+async fn a_finish_reason_of_error_is_an_error() {
+    let finish_error = format!(
+        "data: {}\n\n",
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "error",
+            "error": {"code": 400, "message": "Unrecognized request argument supplied: reasoning_content"}}]})
+    );
+    let server = FakeServer::start(vec![(200, finish_error.as_str()), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "gh106-finish-error");
+    let events = run(&provider).await;
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_stream_without_a_finish_reason_ends_the_turn_but_records_nothing() {
+    // GH100 success 5g.
+    let server = FakeServer::start(vec![(400, UNKNOWN_FIELD), (200, "data: [DONE]\n\n")]).await;
+    let provider = fake_provider(&server, "gh106-unconfirmed");
+    let events = run(&provider).await;
+    assert_eq!(events, vec![ProviderEvent::Done]);
+    assert_eq!(server.requests().len(), 2);
+    assert!(records(&server, "reasoning_effort", "gh106-unconfirmed").is_empty());
+}
+
+#[tokio::test]
+async fn each_rejection_goes_to_its_own_list_by_whether_it_was_routed() {
+    // The first error names its upstream; the second doesn't.
+    let routed = json!({"error": {
+        "message": "Unrecognized request argument supplied: reasoning_content",
+        "metadata": {"provider_name": "SomeUpstream"},
+    }})
+    .to_string();
+    let server = FakeServer::start(vec![
+        (400, routed.as_str()),
+        (400, NO_EFFORT),
+        (200, SAYS_DONE),
+    ])
+    .await;
+    let provider = fake_provider(&server, "gh106-routed");
+
+    let events = run(&provider).await;
+
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    let endpoint = rejections::endpoint_key("openai_compatible", &server.base_url);
+    let target = Target {
+        endpoint: &endpoint,
+        wire: "openai_compatible",
+        style: Some("reasoning_effort"),
+        model: "gh106-routed",
+    };
+    let saved: Vec<RejectedItem> = crate::model_cache::load()
+        .rejections_for(target)
+        .map(|rejection| rejection.item.clone())
+        .collect();
+    assert_eq!(
+        saved,
+        [RejectedItem::EffortField {
+            path: "reasoning_effort".into()
+        }]
+    );
+    assert_eq!(
+        records(&server, "reasoning_effort", "gh106-routed").len(),
+        2
+    );
+
+    // A restart forgets the routed one: the reasoning goes back again.
+    rejections::forget_session_for(&endpoint);
+    assert_eq!(
+        records(&server, "reasoning_effort", "gh106-routed").len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_router_connection_keeps_what_it_rejected_for_this_run() {
+    // GH100 success 5x, request side.
+    let server = FakeServer::start(vec![
+        (400, NO_EFFORT),
+        (200, SAYS_DONE),
+        (200, SAYS_DONE),
+        (200, SAYS_DONE),
+    ])
+    .await;
+    let provider = OpenAiProvider {
+        router: true,
+        ..fake_provider(&server, "gh106-router")
+    };
+    run(&provider).await;
+    let endpoint = rejections::endpoint_key("openai_compatible", &server.base_url);
+    let target = Target {
+        endpoint: &endpoint,
+        wire: "openai_compatible",
+        style: Some("reasoning_effort"),
+        model: "gh106-router",
+    };
+    assert_eq!(crate::model_cache::load().rejections_for(target).count(), 0);
+    // Left out for the rest of the session…
+    run(&provider).await;
+    assert!(server.requests()[2].get("reasoning_effort").is_none());
+    // …and sent again after a restart.
+    rejections::forget_session_for(&endpoint);
+    run(&provider).await;
+    assert_eq!(server.requests()[3]["reasoning_effort"], "high");
+}
+
+#[tokio::test]
+async fn a_rejected_reasoning_details_goes_back_as_the_text_received() {
+    // GH100 product invariant 11.
+    let error = error_body("Unrecognized request argument supplied: reasoning_details");
+    let server = FakeServer::start(vec![(400, error.as_str()), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "gh106-details");
+    let details = vec![json!({"type": "reasoning.encrypted", "data": "xyz"})];
+    let conversation = conversation(
+        Some("Listing."),
+        vec![
+            reasoning(
+                "Text as received.",
+                chat_replay(
+                    provider.origin(),
+                    Some(ChatTextField::Reasoning),
+                    details.clone(),
+                ),
+            ),
+            reasoning(
+                "Shown from details only.",
+                chat_replay(provider.origin(), None, details),
+            ),
+        ],
+    );
+
+    let events: Vec<_> = provider.stream(conversation).collect().await;
+
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    let requests = server.requests();
+    assert!(
+        requests[0]["messages"][2]
+            .get("reasoning_details")
+            .is_some()
+    );
+    let retried = &requests[1]["messages"][2];
+    assert!(retried.get("reasoning_details").is_none());
+    assert_eq!(retried["reasoning"], "Text as received.");
+}
+
+#[tokio::test]
+async fn rejected_details_send_back_the_fields_own_text_after_a_details_only_chunk() {
+    // GH100 success 5q, with a details-only chunk before the genuine
+    // `reasoning_content` in the same block.
+    let error = error_body("Unrecognized request argument supplied: reasoning_details");
+    let server = FakeServer::start(vec![(400, error.as_str()), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "gh106-details-first");
+    let turn = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":",
+        "[{\"type\":\"reasoning.text\",\"text\":\"Derived. \",\"index\":0}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Genuine.\",",
+        "\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Genuine.\",\"index\":0}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (shown, payload) = reasoning_block(&parse(provider.origin(), turn, 7));
+    assert_eq!(shown, "Derived. Genuine.");
+    let conversation = conversation(
+        Some("Listing."),
+        vec![reasoning(
+            &shown,
+            Some(ReasoningReplay {
+                origin: provider.origin(),
+                payload,
+            }),
+        )],
+    );
+
+    let events: Vec<_> = provider.stream(conversation).collect().await;
+
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    let requests = server.requests();
+    assert!(
+        requests[0]["messages"][2]
+            .get("reasoning_details")
+            .is_some()
+    );
+    let retried = &requests[1]["messages"][2];
+    assert!(retried.get("reasoning_details").is_none());
+    assert_eq!(retried["reasoning_content"], "Genuine.");
 }
 
 /// The `reasoning_effort` an `engine.json` OpenAI-compatible provider sends,
@@ -731,12 +1365,23 @@ async fn an_engine_json_provider_resolves_its_effort_when_the_request_is_built()
 }
 
 #[tokio::test]
-async fn a_model_on_the_old_rejection_list_still_gets_no_effort_from_its_own_endpoint() {
+async fn a_saved_rejection_leaves_its_item_out_at_its_own_endpoint_until_forgotten() {
+    // GH100 success 6, request side; the endpoint is the config's own, normalized.
     let server =
         FakeServer::start(vec![(200, SAYS_DONE), (200, SAYS_DONE), (200, SAYS_DONE)]).await;
     let elsewhere = FakeServer::start(vec![(200, SAYS_DONE)]).await;
-    let model = "gh104-rejected";
-    crate::model_cache::record_effort_rejection(&server.base_url, model);
+    let model = "gh106-saved";
+    let endpoint = rejections::endpoint_key("openai_compatible", &server.base_url);
+    let target = Target {
+        endpoint: &endpoint,
+        wire: "openai_compatible",
+        style: Some("reasoning_effort"),
+        model,
+    };
+    let item = RejectedItem::EffortField {
+        path: "reasoning_effort".into(),
+    };
+    rejections::record(Rejection::new(target, item.clone()), false);
     let config = |base_url: &str| -> UncagedConfig {
         serde_json::from_value(json!({"enabled": true, "provider": {
             "kind": "openai_compatible",
@@ -748,22 +1393,24 @@ async fn a_model_on_the_old_rejection_list_still_gets_no_effort_from_its_own_end
         }}))
         .unwrap()
     };
-    // The rejection's endpoint is the config's own base URL, normalized.
-    for base_url in [server.base_url.clone(), format!("{}/", server.base_url)] {
+    let send = |base_url: String| async move {
         let events: Vec<_> = providers::build(&config(&base_url), "c", None)
             .stream(conversation(None, Vec::new()))
             .collect()
             .await;
         assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
-    }
+    };
+    send(server.base_url.clone()).await;
+    send(format!("{}/", server.base_url)).await;
     for request in server.requests() {
         assert!(request.get("reasoning_effort").is_none(), "{request}");
     }
     // The same model behind another endpoint is still sent its level.
-    let events: Vec<_> = providers::build(&config(&elsewhere.base_url), "c", None)
-        .stream(conversation(None, Vec::new()))
-        .collect()
-        .await;
-    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    send(elsewhere.base_url.clone()).await;
     assert_eq!(elsewhere.requests()[0]["reasoning_effort"], "high");
+
+    // **Try again** brings it back.
+    assert!(rejections::forget(target, &item).unwrap());
+    send(server.base_url.clone()).await;
+    assert_eq!(server.requests()[2]["reasoning_effort"], "high");
 }

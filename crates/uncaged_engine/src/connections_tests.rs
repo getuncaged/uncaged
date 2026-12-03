@@ -994,30 +994,33 @@ fn a_rejection_goes_to_the_model_cache_and_never_to_the_roster() {
     .unwrap();
     let roster_before = std::fs::read(dir.join("connections.json")).unwrap();
 
-    // As the provider records it after a 400 naming the parameter.
-    crate::model_cache::record_effort_rejection("https://api.openai.com/v1/", "gpt-4o");
+    // As the provider records it once a retry without the field succeeds.
+    let endpoint =
+        crate::rejections::endpoint_key("openai_compatible", "https://api.openai.com/v1/");
+    let target = |model| crate::rejections::Target {
+        endpoint: &endpoint,
+        wire: "openai_compatible",
+        style: Some("reasoning_effort"),
+        model,
+    };
+    crate::rejections::record(
+        crate::rejections::Rejection::new(
+            target("gpt-4o"),
+            crate::rejections::RejectedItem::EffortField {
+                path: "reasoning_effort".into(),
+            },
+        ),
+        false,
+    );
 
     assert_eq!(
         crate::model_cache::cache_path(),
         dir.join("model_cache.json"),
         "the cache sits next to the roster"
     );
-    assert!(crate::model_cache::effort_rejected(
-        "https://api.openai.com/v1",
-        "gpt-4o"
-    ));
-    assert!(!crate::model_cache::effort_rejected(
-        "https://api.openai.com/v1",
-        "gpt-5"
-    ));
     let cache = crate::model_cache::load();
-    assert_eq!(
-        cache
-            .entry(&added.id, "https://api.openai.com/v1")
-            .unwrap()
-            .effort_unsupported,
-        ["gpt-4o"]
-    );
+    assert_eq!(cache.rejections_for(target("gpt-4o")).count(), 1);
+    assert_eq!(cache.rejections_for(target("gpt-5")).count(), 0);
     let conn = connections::load().get(&added.id).unwrap().clone();
     assert!(cache.effort_state(&conn).rejected);
     assert_eq!(
