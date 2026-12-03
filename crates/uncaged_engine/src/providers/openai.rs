@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::sse::SseDecoder;
 use super::{Provider, ProviderEvent, effort_fallback, replay_fallback, request_effort};
+use crate::effort::RequestEffort;
 use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg};
 use crate::reasoning::{
@@ -28,8 +29,9 @@ pub struct OpenAiProvider {
     pub api_key: Option<String>,
     pub model: String,
     pub max_tokens: u32,
-    pub effort: Option<String>,
-    /// How `effort` is sent: `reasoning_effort`, OpenRouter's `reasoning`
+    /// The saved choice and the model's levels; the level is resolved per request.
+    pub effort: RequestEffort,
+    /// How the effort is sent: `reasoning_effort`, OpenRouter's `reasoning`
     /// object, or never.
     pub effort_style: EffortStyle,
 }
@@ -94,7 +96,7 @@ impl OpenAiProvider {
         tx: &mpsc::UnboundedSender<ProviderEvent>,
     ) -> anyhow::Result<()> {
         let effort = request_effort(
-            self.effort.as_deref(),
+            self.effort.level().as_deref(),
             GateWire::openai_compatible(&self.base_url),
             self.effort_style,
             &self.base_url,

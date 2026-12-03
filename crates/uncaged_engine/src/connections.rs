@@ -191,12 +191,17 @@ impl Connection {
 
     /// Project this connection onto the engine's single-provider config shape.
     ///
-    /// The effort is the level resolved for the current model, with the levels
-    /// discovery reported (nothing when the model supports none), and the style
-    /// it's sent in; the replay gate and recorded rejections are applied later,
-    /// where each request is built.
+    /// An HTTP connection carries its saved effort choice and the current
+    /// model's levels, which each request resolves (GH100 product invariant
+    /// 14a), plus the level they resolve to now, for earlier versions. A CLI
+    /// agent gets the resolved level. The style it's sent in goes along; the
+    /// replay gate and recorded rejections are applied where each request is
+    /// built.
     pub fn to_provider(&self) -> ProviderConfig {
-        let effort = model_cache::load().effort_state(self).effective;
+        let state = model_cache::load().effort_state(self);
+        let effort_choice = state.saved.clone();
+        let effort_levels = Some(state.levels.clone());
+        let effort = state.effective;
         let effort_style = self.resolved_effort_style();
         match self.wire.as_str() {
             "anthropic" => ProviderConfig::Anthropic {
@@ -208,6 +213,8 @@ impl Connection {
                     self.base_url.clone()
                 },
                 max_tokens: self.max_tokens,
+                effort_choice: effort_choice.clone(),
+                effort_levels: effort_levels.clone(),
                 effort: effort.clone(),
                 effort_style,
             },
@@ -236,6 +243,8 @@ impl Connection {
                 model: self.model.clone(),
                 max_tokens: self.max_tokens,
                 label: Some(self.label.clone()),
+                effort_choice,
+                effort_levels,
                 effort,
                 effort_style,
             },
@@ -716,8 +725,10 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             model,
             base_url,
             max_tokens,
+            effort_choice,
             effort,
             effort_style,
+            ..
         } => Connection {
             id: roster.unique_id("anthropic"),
             preset: "anthropic".to_string(),
@@ -728,7 +739,8 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             model: model.clone(),
             cli_command: Vec::new(),
             max_tokens: *max_tokens,
-            effort: effort.clone(),
+            // The saved choice, as an earlier version wrote it when there's none.
+            effort: effort_choice.clone().or_else(|| effort.clone()),
             effort_levels: Vec::new(),
             effort_style: own_style(*effort_style, "anthropic", "anthropic"),
             needs_key: true,
@@ -739,9 +751,11 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             api_key,
             model,
             max_tokens,
+            effort_choice,
             effort,
             effort_style,
             label,
+            ..
         } => {
             let preset = match_openai_preset(base_url);
             Connection {
@@ -754,7 +768,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
                 model: model.clone(),
                 cli_command: Vec::new(),
                 max_tokens: *max_tokens,
-                effort: effort.clone(),
+                effort: effort_choice.clone().or_else(|| effort.clone()),
                 effort_levels: Vec::new(),
                 effort_style: own_style(*effort_style, preset.id, "openai_compatible"),
                 needs_key: preset.needs_key,

@@ -28,6 +28,8 @@ fn lmstudio_config() -> UncagedConfig {
             api_key: None,
             model: MODEL.to_string(),
             max_tokens: 512,
+            effort_choice: None,
+            effort_levels: None,
             effort: None,
             effort_style: None,
             label: Some("lmstudio".to_string()),

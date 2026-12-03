@@ -2,12 +2,14 @@ use futures::StreamExt as _;
 use serde_json::{Value, json};
 
 use super::{OpenAiProvider, StreamState, build_messages};
+use crate::config::UncagedConfig;
+use crate::effort::RequestEffort;
 use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg, ToolResult, ToolSpec, ToolUse};
 use crate::providers::fake_server::FakeServer;
 use crate::providers::sse::SseDecoder;
 use crate::providers::{
-    Provider as _, ProviderEvent, effort_fallback, replay_fallback, request_effort,
+    self, Provider as _, ProviderEvent, effort_fallback, replay_fallback, request_effort,
 };
 use crate::reasoning::{
     ChatTextField, Reasoning, ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire,
@@ -20,7 +22,7 @@ fn provider(base_url: &str, model: &str, effort: Option<&str>) -> OpenAiProvider
         api_key: None,
         model: model.into(),
         max_tokens: 4096,
-        effort: effort.map(str::to_string),
+        effort: RequestEffort::exactly(effort),
         effort_style: EffortStyle::ReasoningEffort,
     }
 }
@@ -45,7 +47,7 @@ fn simple_conversation() -> Conversation {
 /// The effort `run` would put on the request.
 fn effort_for(provider: &OpenAiProvider) -> Option<String> {
     request_effort(
-        provider.effort.as_deref(),
+        provider.effort.level().as_deref(),
         GateWire::openai_compatible(&provider.base_url),
         provider.effort_style,
         &provider.base_url,
@@ -513,7 +515,7 @@ fn fake_provider(server: &FakeServer, model: &str) -> OpenAiProvider {
         api_key: None,
         model: model.into(),
         max_tokens: 1024,
-        effort: Some("high".into()),
+        effort: RequestEffort::exactly(Some("high")),
         effort_style: EffortStyle::ReasoningEffort,
     }
 }
@@ -655,4 +657,113 @@ async fn an_error_other_than_a_400_does_not_drop_the_reasoning() {
         &server.base_url,
         "deepseek-reasoner-401"
     ));
+}
+
+/// The `reasoning_effort` an `engine.json` OpenAI-compatible provider sends,
+/// with `fields` added to it, to a fresh fake server.
+async fn effort_sent_by(fields: Value) -> Option<String> {
+    let server = FakeServer::start(vec![(200, SAYS_DONE)]).await;
+    let mut provider = json!({
+        "kind": "openai_compatible",
+        "base_url": server.base_url,
+        "model": "gh104-qwq",
+    });
+    provider
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    let config: UncagedConfig =
+        serde_json::from_value(json!({"enabled": true, "provider": provider})).unwrap();
+    let events: Vec<_> = providers::build(&config, "c", None)
+        .stream(conversation(None, Vec::new()))
+        .collect()
+        .await;
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    server.requests()[0]["reasoning_effort"]
+        .as_str()
+        .map(str::to_string)
+}
+
+#[tokio::test]
+async fn an_engine_json_provider_resolves_its_effort_when_the_request_is_built() {
+    // GH100 success 5i, and product invariant 23.
+    let levels = json!(["low", "medium", "high"]);
+    let cases = [
+        (
+            json!({"effort": "high"}),
+            Some("high"),
+            "an earlier version's config",
+        ),
+        (
+            json!({"effort": "high", "effort_levels": levels}),
+            Some("high"),
+            "effort next to levels, with no effort_choice",
+        ),
+        (
+            json!({"effort_choice": "medium", "effort": "high", "effort_levels": levels}),
+            Some("medium"),
+            "effort_choice wins over effort",
+        ),
+        (
+            json!({"effort_choice": "xhigh", "effort": "high", "effort_levels": levels}),
+            Some("high"),
+            "the choice steps down against the levels",
+        ),
+        (
+            json!({"effort": "high", "effort_levels": []}),
+            None,
+            "empty levels are the model's own: nothing is sent",
+        ),
+        (
+            json!({"effort_choice": "low"}),
+            Some("low"),
+            "a hand-edited choice with no levels is sent as it is",
+        ),
+        (
+            json!({"effort": "high", "effort_levels": "high"}),
+            Some("high"),
+            "malformed levels load as absent",
+        ),
+    ];
+    for (fields, expected, why) in cases {
+        assert_eq!(effort_sent_by(fields).await.as_deref(), expected, "{why}");
+    }
+}
+
+#[tokio::test]
+async fn a_model_on_the_old_rejection_list_still_gets_no_effort_from_its_own_endpoint() {
+    let server =
+        FakeServer::start(vec![(200, SAYS_DONE), (200, SAYS_DONE), (200, SAYS_DONE)]).await;
+    let elsewhere = FakeServer::start(vec![(200, SAYS_DONE)]).await;
+    let model = "gh104-rejected";
+    crate::model_cache::record_effort_rejection(&server.base_url, model);
+    let config = |base_url: &str| -> UncagedConfig {
+        serde_json::from_value(json!({"enabled": true, "provider": {
+            "kind": "openai_compatible",
+            "base_url": base_url,
+            "model": model,
+            "effort_choice": "high",
+            "effort_levels": ["low", "high"],
+            "effort": "high",
+        }}))
+        .unwrap()
+    };
+    // The rejection's endpoint is the config's own base URL, normalized.
+    for base_url in [server.base_url.clone(), format!("{}/", server.base_url)] {
+        let events: Vec<_> = providers::build(&config(&base_url), "c", None)
+            .stream(conversation(None, Vec::new()))
+            .collect()
+            .await;
+        assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    }
+    for request in server.requests() {
+        assert!(request.get("reasoning_effort").is_none(), "{request}");
+    }
+    // The same model behind another endpoint is still sent its level.
+    let events: Vec<_> = providers::build(&config(&elsewhere.base_url), "c", None)
+        .stream(conversation(None, Vec::new()))
+        .collect()
+        .await;
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    assert_eq!(elsewhere.requests()[0]["reasoning_effort"], "high");
 }

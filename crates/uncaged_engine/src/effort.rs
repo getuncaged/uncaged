@@ -144,6 +144,50 @@ fn only_switch_on(levels: &[String]) -> Option<String> {
     }
 }
 
+/// What an HTTP request's effort is resolved from: the connection's saved
+/// choice and the current model's levels. The level is resolved each time a
+/// request is built ([`RequestEffort::level`]), so what the request path learns
+/// later (rejections, per-model controls) applies on the next request without
+/// the config being written again (GH100 product invariant 14a).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestEffort {
+    /// The saved choice; `None` is Default.
+    pub choice: Option<String>,
+    /// The current model's levels, in order.
+    pub levels: Vec<String>,
+}
+
+impl RequestEffort {
+    /// From an `engine.json` provider (GH100 product invariant 23):
+    /// - `effort_choice` is the choice when present, whatever `effort` says;
+    /// - otherwise `effort`, the level an earlier version wrote, is the choice;
+    /// - the choice resolves against `effort_levels` when present, even empty;
+    ///   when absent, it's sent as it is.
+    pub fn from_config(
+        effort_choice: Option<&str>,
+        effort: Option<&str>,
+        effort_levels: Option<&[String]>,
+    ) -> Self {
+        let choice = effort_choice.or(effort).and_then(normalize);
+        let levels = match effort_levels {
+            Some(levels) => ordered(levels),
+            None => choice.iter().cloned().collect(),
+        };
+        RequestEffort { choice, levels }
+    }
+
+    /// A choice sent as it is, whatever the model: `level` is its only level.
+    pub fn exactly(level: Option<&str>) -> Self {
+        Self::from_config(level, None, None)
+    }
+
+    /// The level this request carries before the send style, recorded
+    /// rejections and the replay gate are applied.
+    pub fn level(&self) -> Option<String> {
+        effective(self.choice.as_deref(), &self.levels)
+    }
+}
+
 /// Where a model's levels came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LevelSource {
@@ -310,6 +354,27 @@ pub(crate) fn deserialize_levels<'de, D: Deserializer<'de>>(
         tracing::warn!("uncaged: ignoring effort_levels {value}, which isn't a list of names");
         Vec::new()
     }))
+}
+
+/// Reads a saved list of effort levels whose absence means something: a list
+/// of names loads as it is; `null` is absent; anything else is logged and loads
+/// as absent (product invariant 18).
+pub(crate) fn deserialize_optional_levels<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    let names = match &value {
+        Value::Null => return Ok(None),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>(),
+        Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_) => None,
+    };
+    if names.is_none() {
+        tracing::warn!("uncaged: ignoring effort_levels {value}, which isn't a list of names");
+    }
+    Ok(names)
 }
 
 #[cfg(test)]

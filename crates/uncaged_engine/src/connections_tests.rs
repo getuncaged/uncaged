@@ -365,6 +365,8 @@ fn seeds_roster_from_existing_engine_json() {
             api_key: None,
             model: "local-model".into(),
             max_tokens: 8192,
+            effort_choice: None,
+            effort_levels: None,
             effort: None,
             effort_style: None,
             label: Some("lmstudio".into()),
@@ -1034,6 +1036,8 @@ fn a_seeding_engine_json_keeps_a_style_that_differs_from_the_presets() {
             api_key: Some("sk-test".into()),
             model: "openai/gpt-5".into(),
             max_tokens: 8192,
+            effort_choice: None,
+            effort_levels: None,
             effort: None,
             effort_style: Some(EffortStyle::Never),
             label: None,
@@ -1099,4 +1103,41 @@ fn discovered_levels_are_projected_without_rewriting_the_roster() {
             .as_deref(),
         Some("max")
     );
+}
+
+#[test]
+fn an_http_connection_projects_its_choice_its_levels_and_the_level_for_earlier_versions() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let conn = connections::Connection {
+        id: "openai-conn".into(),
+        preset: "openai".into(),
+        api_key: None,
+        label: "OpenAI".into(),
+        wire: "openai_compatible".into(),
+        base_url: config::OPENAI_DEFAULT_BASE_URL.into(),
+        model: "gpt-5".into(),
+        cli_command: vec![],
+        max_tokens: 8192,
+        effort: Some("xhigh".into()),
+        effort_levels: vec!["high".into(), "low".into()],
+        effort_style: None,
+        needs_key: true,
+        local: false,
+    };
+    let json = serde_json::to_value(conn.to_provider()).unwrap();
+    assert_eq!(json["effort_choice"], "xhigh", "the choice, unresolved");
+    assert_eq!(json["effort_levels"], serde_json::json!(["low", "high"]));
+    // An earlier version reads `effort` and sends the same level.
+    assert_eq!(json["effort"], "high");
+
+    // A model with no levels still says so, so nothing is sent.
+    let none = connections::Connection {
+        effort_levels: vec![],
+        model: "acme-x1".into(),
+        preset: "custom".into(),
+        ..conn
+    };
+    let json = serde_json::to_value(none.to_provider()).unwrap();
+    assert_eq!(json["effort_choice"], "xhigh");
+    assert!(json["effort_levels"].is_array());
 }

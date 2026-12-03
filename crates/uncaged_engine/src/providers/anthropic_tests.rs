@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 use super::{AnthropicProvider, StreamState, build_messages};
 use crate::claude_thinking::{self, ClaudeEffort, ThinkingCaps, ThinkingMode};
+use crate::effort::RequestEffort;
 use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg, ToolResult, ToolSpec, ToolUse};
 use crate::model_cache::{self, EffortSpec, ModelInfo};
@@ -20,7 +21,7 @@ fn provider(model: &str, effort: Option<&str>) -> AnthropicProvider {
         model: model.into(),
         base_url: "https://api.anthropic.com".into(),
         max_tokens: 4096,
-        effort: effort.map(str::to_string),
+        effort: RequestEffort::exactly(effort),
         effort_style: EffortStyle::OutputConfig,
         live_checks: replay_gate::LIVE_CHECKS,
     }
@@ -69,8 +70,8 @@ fn effort_in(
     mode: ThinkingMode,
     checks: &[LiveCheck],
 ) -> Option<ClaudeEffort> {
-    let level = provider.effort.as_deref()?;
-    claude_thinking::choose(level, mode, |shape| {
+    let level = provider.effort.level()?;
+    claude_thinking::choose(&level, mode, |shape| {
         replay_gate::allows_with(checks, GateWire::Anthropic, &provider.model, shape)
     })
 }
@@ -679,7 +680,7 @@ fn fake_provider(server: &FakeServer, model: &str) -> AnthropicProvider {
         model: model.into(),
         base_url: server.base_url.clone(),
         max_tokens: 1024,
-        effort: Some("high".into()),
+        effort: RequestEffort::exactly(Some("high")),
         effort_style: EffortStyle::OutputConfig,
         live_checks: replay_gate::LIVE_CHECKS,
     }

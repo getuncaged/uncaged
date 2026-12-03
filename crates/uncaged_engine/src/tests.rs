@@ -78,6 +78,8 @@ fn config_serializes_with_expected_tag() {
             api_key: None,
             model: "x".into(),
             max_tokens: 8192,
+            effort_choice: None,
+            effort_levels: None,
             effort: None,
             effort_style: None,
             label: Some("lmstudio".into()),
@@ -875,6 +877,8 @@ fn effort_serializes_as_lowercase_and_is_omitted_when_unset() {
         model: "claude-opus-5-5".into(),
         base_url: "https://api.anthropic.com".into(),
         max_tokens: 8192,
+        effort_choice: None,
+        effort_levels: None,
         effort: Some("xhigh".into()),
         effort_style: None,
     };
@@ -887,6 +891,8 @@ fn effort_serializes_as_lowercase_and_is_omitted_when_unset() {
         model: "qwen".into(),
         max_tokens: 8192,
         label: None,
+        effort_choice: None,
+        effort_levels: None,
         effort: None,
         effort_style: None,
     };
