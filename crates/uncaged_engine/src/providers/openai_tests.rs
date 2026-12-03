@@ -229,6 +229,7 @@ fn chat_replay(
         origin,
         payload: ReasoningPayload::ChatCompletions {
             text_field,
+            field_text: None,
             details,
         },
     })
@@ -333,9 +334,10 @@ fn reasoning_details_are_kept_whole_and_the_reasoning_text_is_shown() {
 }
 
 #[test]
-fn a_block_whose_text_did_not_all_come_from_its_field_keeps_no_text_field() {
+fn a_block_whose_text_did_not_all_come_from_its_field_keeps_that_fields_text_apart() {
     // Text, then a details-only chunk whose readable text is shown too: the
-    // block's text isn't the field's alone, so it never goes back as one.
+    // block's text isn't the field's alone, so the field's goes back on its
+    // own.
     let mixed = concat!(
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"From the field. \",",
         "\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"From the field. \",\"index\":0}]}}]}\n\n",
@@ -344,7 +346,27 @@ fn a_block_whose_text_did_not_all_come_from_its_field_keeps_no_text_field() {
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\n",
         "data: [DONE]\n\n",
     );
-    let events = parse(openrouter(), mixed, mixed.len());
+    let (shown, end) = reasoning_block(&parse(openrouter(), mixed, mixed.len()));
+    assert_eq!(shown, "From the field. Derived.");
+    assert!(
+        matches!(end, ReasoningPayload::ChatCompletions {
+            text_field: Some(ChatTextField::Reasoning),
+            field_text: Some(ref text),
+            ref details,
+        } if text == "From the field. " && !details.is_empty()),
+        "{end:?}"
+    );
+}
+
+/// A parsed stream's reasoning block: the text shown, and how it goes back.
+fn reasoning_block(events: &[ProviderEvent]) -> (String, ReasoningPayload) {
+    let shown = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::ReasoningDelta(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
     let end = events
         .iter()
         .find_map(|event| match event {
@@ -352,10 +374,7 @@ fn a_block_whose_text_did_not_all_come_from_its_field_keeps_no_text_field() {
             _ => None,
         })
         .expect("a reasoning block");
-    assert!(
-        matches!(end, ReasoningPayload::ChatCompletions { text_field: None, ref details } if !details.is_empty()),
-        "{end:?}"
-    );
+    (shown, end)
 }
 
 #[test]
@@ -926,6 +945,51 @@ async fn missing_reasoning_that_leaving_out_effort_does_not_fix_is_shown_with_a_
 }
 
 #[tokio::test]
+async fn a_failed_missing_reasoning_trial_is_shown_and_not_tried_again() {
+    // The trial without effort gets an unnamed 400: no third request
+    // restores effort and strips the reasoning.
+    let server = FakeServer::start(vec![
+        (400, MISSING_REASONING),
+        (400, BAD_REQUEST),
+        (200, SAYS_DONE),
+    ])
+    .await;
+    let provider = fake_provider(&server, "gh106-missing-then-unnamed");
+
+    let events = run(&provider).await;
+
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(message)]
+            if message.contains(MISSING_REASONING_NOTE)),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 2);
+    assert!(records(&server, "reasoning_effort", "gh106-missing-then-unnamed").is_empty());
+}
+
+#[tokio::test]
+async fn a_value_refused_on_another_field_is_shown_and_nothing_is_recorded() {
+    let temperature = json!({"detail": [{
+        "loc": ["body", "temperature"],
+        "msg": "invalid value 'high'",
+        "type": "value_error",
+        "input": "high",
+    }]})
+    .to_string();
+    let server = FakeServer::start(vec![(422, temperature.as_str()), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "gh106-temperature");
+
+    let events = run(&provider).await;
+
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(_)]),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert!(records(&server, "reasoning_effort", "gh106-temperature").is_empty());
+}
+
+#[tokio::test]
 async fn an_error_other_than_a_400_changes_nothing() {
     let server = FakeServer::start(vec![(401, r#"{"error":"bad key"}"#)]).await;
     let provider = fake_provider(&server, "deepseek-reasoner-401");
@@ -938,6 +1002,39 @@ async fn an_error_other_than_a_400_changes_nothing() {
     );
     assert_eq!(server.requests().len(), 1);
     assert!(records(&server, "reasoning_effort", "deepseek-reasoner-401").is_empty());
+}
+
+#[tokio::test]
+async fn a_429_that_calls_itself_an_invalid_request_is_not_retried() {
+    // The status wins over the type, from HTTP or inside the stream.
+    let limited = r#"{"error":{"message":"Rate limit reached for reasoning_effort","type":"invalid_request_error"}}"#;
+    let server = FakeServer::start(vec![(429, limited), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "gh106-429");
+    let events = run(&provider).await;
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(_)]),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert!(records(&server, "reasoning_effort", "gh106-429").is_empty());
+
+    let in_stream = format!(
+        "data: {}\n\n",
+        json!({"error": {
+            "code": 429,
+            "type": "invalid_request_error",
+            "message": "Rate limit reached for reasoning_effort"
+        }})
+    );
+    let server = FakeServer::start(vec![(200, in_stream.as_str()), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "gh106-429-in-stream");
+    let events = run(&provider).await;
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(_)]),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert!(records(&server, "reasoning_effort", "gh106-429-in-stream").is_empty());
 }
 
 fn in_stream_error(code: u16, message: &str) -> String {
@@ -1152,6 +1249,48 @@ async fn a_rejected_reasoning_details_goes_back_as_the_text_received() {
     let retried = &requests[1]["messages"][2];
     assert!(retried.get("reasoning_details").is_none());
     assert_eq!(retried["reasoning"], "Text as received.");
+}
+
+#[tokio::test]
+async fn rejected_details_send_back_the_fields_own_text_after_a_details_only_chunk() {
+    // GH100 success 5q, with a details-only chunk before the genuine
+    // `reasoning_content` in the same block.
+    let error = error_body("Unrecognized request argument supplied: reasoning_details");
+    let server = FakeServer::start(vec![(400, error.as_str()), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "gh106-details-first");
+    let turn = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":",
+        "[{\"type\":\"reasoning.text\",\"text\":\"Derived. \",\"index\":0}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Genuine.\",",
+        "\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Genuine.\",\"index\":0}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (shown, payload) = reasoning_block(&parse(provider.origin(), turn, 7));
+    assert_eq!(shown, "Derived. Genuine.");
+    let conversation = conversation(
+        Some("Listing."),
+        vec![reasoning(
+            &shown,
+            Some(ReasoningReplay {
+                origin: provider.origin(),
+                payload,
+            }),
+        )],
+    );
+
+    let events: Vec<_> = provider.stream(conversation).collect().await;
+
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    let requests = server.requests();
+    assert!(
+        requests[0]["messages"][2]
+            .get("reasoning_details")
+            .is_some()
+    );
+    let retried = &requests[1]["messages"][2];
+    assert!(retried.get("reasoning_details").is_none());
+    assert_eq!(retried["reasoning_content"], "Genuine.");
 }
 
 /// The `reasoning_effort` an `engine.json` OpenAI-compatible provider sends,

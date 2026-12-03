@@ -17,6 +17,7 @@ mod sse;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::stream::BoxStream;
+use retry::Omissions;
 use serde_json::Value;
 
 use crate::claude_thinking::{self, ClaudeEffort, ThinkingMode};
@@ -27,7 +28,6 @@ use crate::model::Conversation;
 use crate::model_cache;
 use crate::reasoning::ReasoningReplay;
 use crate::replay_gate::{self, GateWire, LiveCheck};
-use retry::Omissions;
 
 /// A normalized streaming event from any provider.
 #[derive(Debug, Clone, PartialEq)]

@@ -87,6 +87,11 @@ pub enum ReasoningPayload {
     /// streamed fragments of one detail joined).
     ChatCompletions {
         text_field: Option<ChatTextField>,
+        /// The text `text_field` carried, as received, when the block's shown
+        /// text isn't only that: some was read out of `details`. `None` when
+        /// the shown text is the field's exactly.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field_text: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         details: Vec<Value>,
     },
