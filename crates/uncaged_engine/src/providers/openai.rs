@@ -305,6 +305,8 @@ struct StreamState {
 #[derive(Default)]
 struct ReasoningAccum {
     text_field: Option<ChatTextField>,
+    /// What the text field carried, as received.
+    field_text: String,
     details: Vec<Value>,
     /// Text derived from `details` was shown as part of the block, so its text
     /// isn't only what the text field carried.
@@ -417,6 +419,7 @@ impl StreamState {
         match text {
             Some((field, text)) => {
                 block.text_field.get_or_insert(field);
+                block.field_text.push_str(text);
                 out.push(ProviderEvent::ReasoningDelta(text.to_string()));
             }
             None => {
@@ -438,9 +441,12 @@ impl StreamState {
             out.push(ProviderEvent::ReasoningEnd(Some(ReasoningReplay {
                 origin: self.origin.clone(),
                 payload: ReasoningPayload::ChatCompletions {
-                    // The text goes back in its field only when it is that
-                    // field's text exactly as received (GH100 invariant 11).
-                    text_field: block.text_field.filter(|_| !block.derived_shown),
+                    text_field: block.text_field,
+                    // The text goes back in its field only as that field's
+                    // text exactly as received (GH100 invariant 11): when
+                    // some shown text came from details, it's kept apart.
+                    field_text: (block.text_field.is_some() && block.derived_shown)
+                        .then_some(block.field_text),
                     details: block.details,
                 },
             })));
@@ -535,6 +541,7 @@ fn add_reasoning(
         match block.payload_for(origin) {
             Some(ReasoningPayload::ChatCompletions {
                 text_field,
+                field_text,
                 details: block_details,
             }) => {
                 if !block_details.is_empty() && !details_out {
@@ -542,9 +549,12 @@ fn add_reasoning(
                 } else if let Some(field) = text_field
                     && !omissions.replay_field_out(&replay_path(field.key()))
                 {
-                    // A block's text, when it arrived in a text field, is that
-                    // field's text exactly as received.
-                    texts.entry(field.key()).or_default().push_str(&block.text);
+                    // The field's text exactly as received: the block's
+                    // text, unless some of that was read out of details.
+                    texts
+                        .entry(field.key())
+                        .or_default()
+                        .push_str(field_text.as_deref().unwrap_or(&block.text));
                 }
             }
             Some(

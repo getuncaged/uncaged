@@ -88,8 +88,7 @@ pub use model_cache::{
     DiscoveredEffort, DiscoveryStatus, ModelCache, ModelEffort, ModelQuery,
     load as load_model_cache, merged_models,
 };
-pub use models::discover as discover_models;
-pub use models::refresh_models;
+pub use models::{discover as discover_models, refresh_models};
 pub use rejections::{Omission, RejectedItem, Rejection, forget_rejection};
 
 /// Whether the local engine is currently active (enabled with a valid backend).

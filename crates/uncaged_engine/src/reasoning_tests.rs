@@ -24,10 +24,17 @@ fn a_replay_round_trips_through_server_message_data() {
         },
         ReasoningPayload::ChatCompletions {
             text_field: Some(ChatTextField::ReasoningContent),
+            field_text: None,
             details: Vec::new(),
         },
         ReasoningPayload::ChatCompletions {
+            text_field: Some(ChatTextField::Reasoning),
+            field_text: Some("From the field.".into()),
+            details: vec![json!({ "type": "reasoning.text", "text": "Derived.", "index": 0 })],
+        },
+        ReasoningPayload::ChatCompletions {
             text_field: None,
+            field_text: None,
             details: vec![json!({ "type": "reasoning.encrypted", "data": "x", "index": 0 })],
         },
     ] {

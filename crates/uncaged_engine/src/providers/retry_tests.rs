@@ -100,6 +100,10 @@ fn only_validation_failures_are_eligible() {
     assert!(!eligible(Some(500), Some("api_error")));
     assert!(!eligible(None, Some("overloaded_error")));
     assert!(!eligible(None, None));
+    // A status wins over the type, from HTTP or inside the stream.
+    assert!(!eligible(Some(429), Some("invalid_request_error")));
+    assert!(!eligible(Some(503), Some("invalid_request_error")));
+    assert!(eligible(Some(400), Some("rate_limit_error")));
 }
 
 #[test]
@@ -236,6 +240,31 @@ fn a_refused_level_value_is_that_value_never_the_field() {
             path: "reasoning.effort".into(),
             value: "high".into(),
         }
+    );
+}
+
+#[test]
+fn a_value_refused_on_another_field_is_not_the_levels() {
+    // High is sent; the error is about `temperature`.
+    let structured = json!({"detail": [{
+        "loc": ["body", "temperature"],
+        "msg": "invalid value 'high'",
+        "type": "value_error",
+        "input": "high",
+    }]})
+    .to_string();
+    assert_eq!(chat(&structured), Classified::Unrelated);
+    let coded = json!({"error": {
+        "message": "Invalid value 'high'",
+        "code": "invalid_value",
+        "param": "temperature",
+    }})
+    .to_string();
+    assert_eq!(chat(&coded), Classified::Unrelated);
+    // Nor a value named without any field.
+    assert_eq!(
+        chat(&openai_error("invalid value 'high'")),
+        Classified::Unnamed
     );
 }
 
@@ -488,6 +517,37 @@ fn a_second_unnamed_error_leaves_out_both() {
     retrier.set_trial(Trial::Both);
     let omissions = retrier.omissions();
     assert!(omissions.omit_effort && omissions.omit_replay);
+}
+
+#[test]
+fn any_failure_of_the_missing_reasoning_trial_ends_the_retries() {
+    for failure in [
+        Classified::Unnamed,
+        Classified::Unrelated,
+        Classified::UnsupportedField {
+            path: "reasoning_content".into(),
+        },
+    ] {
+        let mut retrier = fresh();
+        retrier.sending(json!(0));
+        assert_eq!(
+            retrier.on_failure(
+                Classified::MissingRequired { reasoning: true },
+                false,
+                &chat_sent()
+            ),
+            Next::Retry(vec![Trial::MissingReasoning])
+        );
+        retrier.set_trial(Trial::MissingReasoning);
+        retrier.sending(json!(1));
+        assert_eq!(
+            retrier.on_failure(failure.clone(), false, &chat_sent()),
+            Next::Stop {
+                note: Some(MISSING_REASONING_NOTE)
+            },
+            "{failure:?}"
+        );
+    }
 }
 
 #[test]

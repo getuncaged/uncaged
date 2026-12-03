@@ -108,10 +108,15 @@ pub(crate) enum Classified {
 }
 
 /// Whether an error gets classified at all: an HTTP 400 or 422, or an
-/// in-stream error with one of those codes or of type `invalid_request_error`.
-/// Rate limits, server errors and overloads never lead to a retry.
+/// in-stream error with one of those codes. The type `invalid_request_error`
+/// counts only when no status came with the error: a status wins, so a 429 or
+/// a 5xx that calls itself an invalid request never leads to a retry. Rate
+/// limits, server errors and overloads never do.
 pub(crate) fn eligible(status: Option<u16>, kind: Option<&str>) -> bool {
-    matches!(status, Some(400 | 422)) || kind == Some("invalid_request_error")
+    match status {
+        Some(status) => matches!(status, 400 | 422),
+        None => kind == Some("invalid_request_error"),
+    }
 }
 
 /// Whether an error names the upstream that produced it (OpenRouter's
@@ -682,9 +687,11 @@ fn invalid_value_or_shape(
     if !names_value || !has_any(text, REFUSED_VALUE) {
         return None;
     }
+    // The error has to name the sent effort field too: a value alone could
+    // be another field's (`temperature: invalid value 'high'`).
     let effort_named: Vec<&&SentField> = named.iter().filter(|field| !field.replay).collect();
     match effort_named.as_slice() {
-        [] => value_at(level_path?),
+        [] => None,
         [field] if Some(field.path.as_str()) == level_path => value_at(&field.path),
         [field] if covers(&field.path, level_path?) => value_at(level_path?),
         [field] => value_at(&field.path),
@@ -918,6 +925,14 @@ impl Retrier {
         routed: bool,
         sent: &SentRequest,
     ) -> Next {
+        // The trial for missing reasoning is the only one it gets: whatever
+        // its failure says, it's shown with the history note (product
+        // invariant 6), not tried again some other way.
+        if matches!(self.trial, Trial::MissingReasoning) {
+            return Next::Stop {
+                note: Some(MISSING_REASONING_NOTE),
+            };
+        }
         let missing_note = matches!(classified, Classified::MissingRequired { reasoning: true })
             .then_some(MISSING_REASONING_NOTE);
         if self.sent.len() > MAX_RETRIES {

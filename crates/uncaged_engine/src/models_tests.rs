@@ -933,7 +933,7 @@ fn unresolved_models_keep_the_levels_an_earlier_refresh_found() {
             },
         ],
         unresolved: vec!["a".into(), "c".into()],
-        router: false,
+        router: Some(false),
     };
     let models = keep_earlier_levels(found, Some(&earlier));
     assert_eq!(models[0].effort, spec(&["low"], None), "unresolved: kept");
@@ -1326,6 +1326,54 @@ fn litellm_at_a_root_base_url_is_asked_once() {
     assert_eq!(
         discovered(&path, "custom", &server.base_url, "claude-thinking"),
         spec(&["low", "medium", "high"], None)
+    );
+}
+
+#[test]
+fn a_router_stays_a_router_when_a_later_probe_is_inconclusive() {
+    // What /model_group/info does on each refresh.
+    const ANSWERS: u32 = 0;
+    const TIMES_OUT: u32 = 1;
+    const BUSY: u32 = 2;
+    const NOT_FOUND: u32 = 3;
+    let mode = Arc::new(AtomicU32::new(ANSWERS));
+    let server_mode = mode.clone();
+    let server = FakeServer::start(move |path| match path {
+        "/models" => ok(json!({"data": [{"id": "claude-thinking"}]})),
+        "/model_group/info" => match server_mode.load(Ordering::SeqCst) {
+            ANSWERS => ok(litellm_groups()),
+            TIMES_OUT => {
+                std::thread::sleep(Duration::from_secs(2));
+                ok(litellm_groups())
+            }
+            BUSY => (503, None, "busy".into()),
+            _ => (404, None, String::new()),
+        },
+        _ => (404, None, String::new()),
+    });
+    let path = temp_cache();
+    let conn = connection("custom", "custom", &server.base_url, None);
+    let key = model_cache::server_key(&conn.wire, &server.base_url);
+
+    refresh_with(&conn, &path, FAST).unwrap();
+    assert!(load_from(&path).is_router(&key));
+
+    mode.store(TIMES_OUT, Ordering::SeqCst);
+    refresh_with(&conn, &path, FAST).unwrap();
+    assert!(
+        load_from(&path).is_router(&key),
+        "a timed-out probe says nothing, so the server stays a router"
+    );
+
+    mode.store(BUSY, Ordering::SeqCst);
+    refresh_with(&conn, &path, FAST).unwrap();
+    assert!(load_from(&path).is_router(&key), "nor does a 503");
+
+    mode.store(NOT_FOUND, Ordering::SeqCst);
+    refresh_with(&conn, &path, FAST).unwrap();
+    assert!(
+        !load_from(&path).is_router(&key),
+        "a 404 is the server saying it isn't one"
     );
 }
 
