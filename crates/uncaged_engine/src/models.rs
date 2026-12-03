@@ -43,10 +43,9 @@ use tokio::time::Instant;
 
 use crate::claude_thinking::ThinkingCaps;
 use crate::connections::{self, Connection};
-use crate::effort;
 use crate::model_cache::{self, CachedDiscovery, EffortSpec, ModelInfo};
-use crate::rejections;
 use crate::replay_gate::GateWire;
+use crate::{effort, rejections};
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -94,8 +93,13 @@ pub(crate) struct Found {
     /// Models whose levels a probe couldn't fetch this time (it failed, or the
     /// model was past the [`Limits`]). They keep what an earlier refresh found.
     pub unresolved: Vec<String>,
-    /// The server is a router (LiteLLM answered `/model_group/info`).
-    pub router: bool,
+    /// Whether the server is a router: `Some(true)` when LiteLLM answered
+    /// `/model_group/info`, `Some(false)` when the server answered that it
+    /// isn't, and `None` when nothing conclusive came back (a timeout, a
+    /// refused connection, a 429 or a 5xx). `None` keeps what an earlier
+    /// discovery found, so a slow probe can't turn a router into a plain
+    /// server and have its upstreams' rejections saved (GH100 12a).
+    pub router: Option<bool>,
 }
 
 impl Found {
@@ -103,7 +107,7 @@ impl Found {
         Self {
             models,
             unresolved: Vec::new(),
-            router: false,
+            router: Some(false),
         }
     }
 }
@@ -175,8 +179,8 @@ pub(crate) fn refresh_with(
     let now = model_cache::now();
     match discover_for(conn, limits) {
         Ok(found) => {
-            let router = found.router;
             model_cache::modify_at(cache_path, |cache| {
+                let router = found.router.unwrap_or_else(|| cache.is_router(&server));
                 let models = keep_earlier_levels(found, cache.entry(&conn.id, &server));
                 cache.record_success(&conn.id, &server, models, now);
                 cache.set_router(&conn.id, &server, router);
@@ -298,7 +302,11 @@ impl Fetcher<'_> {
         }
         let body = response.text()?;
         if !status.is_success() {
-            anyhow::bail!("HTTP {status}: {}", snippet(&body));
+            return Err(HttpError {
+                status,
+                snippet: snippet(&body),
+            }
+            .into());
         }
         serde_json::from_str(&body)
             .map_err(|err| anyhow::anyhow!("{} didn't answer valid JSON ({err})", url.path()))
@@ -405,7 +413,8 @@ fn ids_after_failed_native_list(fetcher: &Fetcher, native: anyhow::Error) -> any
     Ok(Found {
         models,
         unresolved,
-        router: false,
+        // Nothing asked whether it's a router.
+        router: None,
     })
 }
 
@@ -483,10 +492,10 @@ fn custom_models(fetcher: &Fetcher) -> anyhow::Result<Found> {
 
     // LiteLLM describes each model group. It fills only what llama.cpp left.
     // Answering at all makes the server a router (GH100 product invariant 12a).
-    let mut router = false;
+    let router;
     match litellm_model_groups(fetcher) {
         Ok(groups) => {
-            router = true;
+            router = Some(true);
             for model in models.iter_mut().filter(|model| model.effort.is_none()) {
                 if let Some((_, levels)) = groups.iter().find(|(group, _)| *group == model.id) {
                     model.effort = Some(EffortSpec {
@@ -498,6 +507,7 @@ fn custom_models(fetcher: &Fetcher) -> anyhow::Result<Found> {
         }
         Err(err) => {
             tracing::debug!("uncaged: no LiteLLM /model_group/info ({err})");
+            router = (!inconclusive(&err)).then_some(false);
             probe_failed = true;
         }
     }
@@ -531,7 +541,37 @@ fn litellm_model_groups(fetcher: &Fetcher) -> anyhow::Result<Vec<(String, Vec<St
     match ask(fetcher.server) {
         Ok(groups) => Ok(groups),
         Err(err) if root == fetcher.server => Err(err),
-        Err(_) => ask(root),
+        // A router may serve the route at either; if one couldn't say, the
+        // answer is inconclusive.
+        Err(first) => ask(root).map_err(|second| if inconclusive(&first) { first } else { second }),
+    }
+}
+
+/// A server's answer with an unsuccessful status.
+#[derive(Debug)]
+struct HttpError {
+    status: reqwest::StatusCode,
+    snippet: String,
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}: {}", self.status, self.snippet)
+    }
+}
+
+impl std::error::Error for HttpError {}
+
+/// Whether a failed probe said nothing about the server: no answer came back
+/// (a timeout or a refused connection), or the server was too busy or broken
+/// to answer (429 or 5xx). A 404, another 4xx, or an answer that isn't the
+/// expected list is the server saying no.
+fn inconclusive(err: &anyhow::Error) -> bool {
+    match err.downcast_ref::<HttpError>() {
+        Some(HttpError { status, .. }) => {
+            *status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+        }
+        None => err.downcast_ref::<reqwest::Error>().is_some(),
     }
 }
 
