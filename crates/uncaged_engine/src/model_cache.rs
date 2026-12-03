@@ -19,13 +19,18 @@ use serde::{Deserialize, Serialize};
 use crate::claude_thinking::ThinkingCaps;
 use crate::connections::Connection;
 use crate::effort::EffortState;
+use crate::rejections::Rejection;
 use crate::{config, connections, fsutil};
 
-/// The whole cache: one entry per connection id.
+/// The whole cache: one entry per connection id, and what servers rejected.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelCache {
     #[serde(default)]
     pub connections: BTreeMap<String, CachedDiscovery>,
+    /// What each endpoint rejected, shared by every connection to it
+    /// ([`crate::rejections`]). Routed rejections are never written here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejections: Vec<Rejection>,
 }
 
 /// What discovery knows about one connection.
@@ -48,6 +53,11 @@ pub struct CachedDiscovery {
     /// out; the next successful refresh clears the list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effort_unsupported: Vec<String>,
+    /// The server is a router: the last successful discovery found LiteLLM's
+    /// `/model_group/info`. Its rejections are kept for this run of the app only
+    /// (GH100 product invariant 12a).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub router: bool,
 }
 
 /// A failed discovery attempt.
@@ -308,8 +318,24 @@ impl ModelCache {
                 error: None,
                 models,
                 effort_unsupported: Vec::new(),
+                router: false,
             },
         );
+    }
+
+    /// Whether the last successful discovery for connection `id` on `server`
+    /// found a router.
+    pub(crate) fn set_router(&mut self, id: &str, server: &str, router: bool) {
+        if let Some(entry) = self.connections.get_mut(id).filter(|e| e.server == server) {
+            entry.router = router;
+        }
+    }
+
+    /// Whether a discovery for `server` found a router.
+    pub fn is_router(&self, server: &str) -> bool {
+        self.connections
+            .values()
+            .any(|entry| entry.server == server && entry.router)
     }
 
     /// Record a failed discovery: the last good result stays in use (product

@@ -33,6 +33,7 @@ fn lmstudio_config() -> UncagedConfig {
             effort: None,
             effort_style: None,
             label: Some("lmstudio".to_string()),
+            router: false,
         },
     }
 }

@@ -83,6 +83,7 @@ fn config_serializes_with_expected_tag() {
             effort: None,
             effort_style: None,
             label: Some("lmstudio".into()),
+            router: false,
         },
     };
     let json = serde_json::to_string(&cfg).unwrap();
@@ -891,6 +892,7 @@ fn effort_serializes_as_lowercase_and_is_omitted_when_unset() {
         model: "qwen".into(),
         max_tokens: 8192,
         label: None,
+        router: false,
         effort_choice: None,
         effort_levels: None,
         effort: None,

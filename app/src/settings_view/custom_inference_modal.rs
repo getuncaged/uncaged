@@ -654,7 +654,7 @@ impl CustomEndpointModal {
         self.refreshing_models = true;
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(crate::uncaged::discover_models(&id));
+            let _ = tx.send(crate::uncaged::refresh_models(&id));
         });
         ctx.spawn(rx, |me, result, ctx| {
             if let Ok(Err(err)) = result {

@@ -933,6 +933,7 @@ fn unresolved_models_keep_the_levels_an_earlier_refresh_found() {
             },
         ],
         unresolved: vec!["a".into(), "c".into()],
+        router: Some(false),
     };
     let models = keep_earlier_levels(found, Some(&earlier));
     assert_eq!(models[0].effort, spec(&["low"], None), "unresolved: kept");
@@ -1304,6 +1305,10 @@ fn custom_discovery_reads_llamacpp_props_then_litellm_groups() {
         spec(&["low", "high"], None)
     );
     assert_eq!(discovered(&path, "custom", &base_url, "plain"), None);
+    assert!(
+        load_from(&path).is_router(&model_cache::server_key("openai_compatible", &base_url)),
+        "LiteLLM answered, so the server is a router"
+    );
 }
 
 #[test]
@@ -1321,6 +1326,54 @@ fn litellm_at_a_root_base_url_is_asked_once() {
     assert_eq!(
         discovered(&path, "custom", &server.base_url, "claude-thinking"),
         spec(&["low", "medium", "high"], None)
+    );
+}
+
+#[test]
+fn a_router_stays_a_router_when_a_later_probe_is_inconclusive() {
+    // What /model_group/info does on each refresh.
+    const ANSWERS: u32 = 0;
+    const TIMES_OUT: u32 = 1;
+    const BUSY: u32 = 2;
+    const NOT_FOUND: u32 = 3;
+    let mode = Arc::new(AtomicU32::new(ANSWERS));
+    let server_mode = mode.clone();
+    let server = FakeServer::start(move |path| match path {
+        "/models" => ok(json!({"data": [{"id": "claude-thinking"}]})),
+        "/model_group/info" => match server_mode.load(Ordering::SeqCst) {
+            ANSWERS => ok(litellm_groups()),
+            TIMES_OUT => {
+                std::thread::sleep(Duration::from_secs(2));
+                ok(litellm_groups())
+            }
+            BUSY => (503, None, "busy".into()),
+            _ => (404, None, String::new()),
+        },
+        _ => (404, None, String::new()),
+    });
+    let path = temp_cache();
+    let conn = connection("custom", "custom", &server.base_url, None);
+    let key = model_cache::server_key(&conn.wire, &server.base_url);
+
+    refresh_with(&conn, &path, FAST).unwrap();
+    assert!(load_from(&path).is_router(&key));
+
+    mode.store(TIMES_OUT, Ordering::SeqCst);
+    refresh_with(&conn, &path, FAST).unwrap();
+    assert!(
+        load_from(&path).is_router(&key),
+        "a timed-out probe says nothing, so the server stays a router"
+    );
+
+    mode.store(BUSY, Ordering::SeqCst);
+    refresh_with(&conn, &path, FAST).unwrap();
+    assert!(load_from(&path).is_router(&key), "nor does a 503");
+
+    mode.store(NOT_FOUND, Ordering::SeqCst);
+    refresh_with(&conn, &path, FAST).unwrap();
+    assert!(
+        !load_from(&path).is_router(&key),
+        "a 404 is the server saying it isn't one"
     );
 }
 
@@ -1436,4 +1489,55 @@ fn no_local_probe_follows_a_redirect_to_another_server() {
             "{preset}: discovery still lists the model"
         );
     }
+}
+
+#[test]
+fn only_a_refresh_clears_the_endpoints_rejections_and_only_when_it_succeeds() {
+    use crate::rejections::{self, RejectedItem, Rejection, Target};
+    let server = FakeServer::start(|path| match path {
+        "/v1/models" => ok(json!({"data": [{"id": "m"}]})),
+        _ => (404, None, String::new()),
+    });
+    let path = temp_cache();
+    let base_url = format!("{}/v1", server.base_url);
+    let conn = connection("custom", "custom", &base_url, None);
+    let endpoint = rejections::endpoint_key("openai_compatible", &base_url);
+    let at = Target {
+        endpoint: &endpoint,
+        wire: "openai_compatible",
+        style: Some("reasoning_effort"),
+        model: "m",
+    };
+    let item = RejectedItem::EffortField {
+        path: "reasoning_effort".into(),
+    };
+    modify_at(&path, |cache| {
+        cache.record(Rejection::new(at, item.clone()))
+    })
+    .unwrap();
+
+    // Background discovery and the picker's first open keep it.
+    refresh_with(&conn, &path, FAST).unwrap();
+    assert_eq!(load_from(&path).rejections_for(at).count(), 1);
+    assert!(!load_from(&path).is_router(&model_cache::server_key("openai_compatible", &base_url)));
+
+    // A failed Refresh models keeps it.
+    let down = connection("custom", "custom", "http://127.0.0.1:9/v1", None);
+    let down_endpoint = rejections::endpoint_key("openai_compatible", "http://127.0.0.1:9/v1");
+    let down_at = Target {
+        endpoint: &down_endpoint,
+        ..at
+    };
+    modify_at(&path, |cache| {
+        cache.record(Rejection::new(down_at, item.clone()))
+    })
+    .unwrap();
+    assert!(refresh_and_clear(&down, &path).is_err());
+    assert_eq!(load_from(&path).rejections_for(down_at).count(), 1);
+
+    // A successful one clears that endpoint's records, and only those.
+    refresh_and_clear(&conn, &path).unwrap();
+    let cache = load_from(&path);
+    assert_eq!(cache.rejections_for(at).count(), 0);
+    assert_eq!(cache.rejections_for(down_at).count(), 1);
 }

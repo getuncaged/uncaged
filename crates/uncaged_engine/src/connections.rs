@@ -20,6 +20,7 @@ use crate::config::{AcpEffort, ProviderConfig, UncagedConfig};
 use crate::effort::{EffortInputs, EffortState};
 use crate::effort_style::EffortStyle;
 use crate::model_cache::DiscoveredEffort;
+use crate::replay_gate::GateWire;
 use crate::{acp_config, catalog, config, effort, effort_style, model_cache};
 
 const DEFAULT_MAX_TOKENS: u32 = 8192;
@@ -183,6 +184,14 @@ impl Connection {
         )
     }
 
+    /// Whether this connection's endpoint is a router whose rejections are kept
+    /// for this run of the app only: the `openrouter` preset or an OpenRouter
+    /// host (GH100 product invariant 12a).
+    pub fn is_router(&self) -> bool {
+        self.preset == "openrouter"
+            || GateWire::openai_compatible(&self.base_url) == GateWire::OpenRouter
+    }
+
     /// Whether this connection's effort goes to its agent as an ACP session config
     /// option: a CLI agent other than Claude Code (#79).
     pub fn effort_via_config_option(&self) -> bool {
@@ -243,6 +252,7 @@ impl Connection {
                 model: self.model.clone(),
                 max_tokens: self.max_tokens,
                 label: Some(self.label.clone()),
+                router: self.is_router(),
                 effort_choice,
                 effort_levels,
                 effort,

@@ -177,6 +177,7 @@ impl RequestEffort {
     }
 
     /// A choice sent as it is, whatever the model: `level` is its only level.
+    #[cfg(test)]
     pub fn exactly(level: Option<&str>) -> Self {
         Self::from_config(level, None, None)
     }

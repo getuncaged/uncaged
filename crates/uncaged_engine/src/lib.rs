@@ -42,6 +42,7 @@ mod models;
 mod proto;
 mod providers;
 mod reasoning;
+mod rejections;
 mod replay_gate;
 mod request_parse;
 mod system_prompt;
@@ -84,7 +85,7 @@ pub use engine::{EngineStream, run_turn};
 pub use model_cache::{
     DiscoveredEffort, DiscoveryStatus, ModelCache, load as load_model_cache, merged_models,
 };
-pub use models::discover as discover_models;
+pub use models::{discover as discover_models, refresh_models};
 
 /// Whether the local engine is currently active (enabled with a valid backend).
 /// When `false`, callers should fall back to Warp's normal server path.

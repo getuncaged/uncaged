@@ -370,6 +370,7 @@ fn seeds_roster_from_existing_engine_json() {
             effort: None,
             effort_style: None,
             label: Some("lmstudio".into()),
+            router: false,
         },
     })
     .unwrap();
@@ -1041,6 +1042,7 @@ fn a_seeding_engine_json_keeps_a_style_that_differs_from_the_presets() {
             effort: None,
             effort_style: Some(EffortStyle::Never),
             label: None,
+            router: false,
         },
     })
     .unwrap();
@@ -1140,4 +1142,31 @@ fn an_http_connection_projects_its_choice_its_levels_and_the_level_for_earlier_v
     let json = serde_json::to_value(none.to_provider()).unwrap();
     assert_eq!(json["effort_choice"], "xhigh");
     assert!(json["effort_levels"].is_array());
+}
+
+#[test]
+fn an_openrouter_connection_projects_as_a_router() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let preset = |id: &str, base_url: &str| {
+        let mut conn = connections::Connection::from_preset(
+            crate::catalog::preset_by_id(id),
+            format!("{id}-conn"),
+        );
+        conn.base_url = base_url.into();
+        conn.model = "m".into();
+        conn
+    };
+    let router = |conn: connections::Connection| {
+        serde_json::to_value(conn.to_provider()).unwrap()["router"] == true
+    };
+    assert!(router(preset(
+        "openrouter",
+        config::OPENROUTER_DEFAULT_BASE_URL
+    )));
+    assert!(
+        router(preset("custom", "https://openrouter.ai/api/v1/")),
+        "an OpenRouter host on a custom connection"
+    );
+    assert!(!router(preset("openai", config::OPENAI_DEFAULT_BASE_URL)));
+    assert!(!router(preset("custom", "http://localhost:4000/v1")));
 }

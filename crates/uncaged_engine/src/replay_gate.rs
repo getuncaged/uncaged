@@ -34,6 +34,8 @@
 //! `output_config.effort` alone. Each shape's checks are recorded below as
 //! they're run.
 
+use serde::{Deserialize, Serialize};
+
 use crate::reasoning::{self, ReasoningFormat};
 
 /// The wire a request goes out on, as the gate sees it.
@@ -63,8 +65,10 @@ impl GateWire {
     }
 }
 
-/// How a request carries the effort level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How a request carries the effort level. Serialized in rejection records
+/// ([`crate::rejections`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EffortShape {
     /// Anthropic's `output_config: {effort}`.
     OutputConfigEffort,
