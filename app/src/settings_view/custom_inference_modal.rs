@@ -21,13 +21,18 @@ use crate::editor::{
 };
 use crate::modal::{Modal, ModalViewState};
 use crate::ui_components::icons::Icon;
-use crate::uncaged::{DiscoveryView, EffortStyleOption, EffortView, DEFAULT_EFFORT_LABEL};
+use crate::uncaged::{
+    DiscoveryView, EffortStyleOption, EffortSubject, EffortView, ModelEffortView,
+    DEFAULT_EFFORT_LABEL,
+};
 use crate::view_components::action_button::{ActionButton, DangerSecondaryTheme};
 use crate::view_components::{Dropdown, DropdownItem};
 
 const LABEL_FONT_SIZE: f32 = 12.;
 const INPUT_WIDTH: f32 = 480.;
 const EFFORT_DROPDOWN_WIDTH: f32 = 200.;
+/// How many of an inspected model's notes get a **Try again** button.
+const MAX_TRY_AGAIN: usize = 8;
 /// The hint under the send-style control.
 const EFFORT_STYLE_NOTE: &str = "Most servers take reasoning_effort, OpenRouter takes a \
      reasoning object, and Anthropic takes output_config. Choose Never send for an endpoint that \
@@ -98,6 +103,18 @@ pub enum CustomEndpointModalAction {
     SelectEffortStyle(String),
     /// Ask the saved connection's provider for its models and their levels again.
     RefreshModels,
+    /// Show another model in the per-model inspector. Never changes the model requests
+    /// use (GH100 invariant 15).
+    InspectModel(String),
+    /// Set the inspected model's **Send effort** or **Send reasoning back**.
+    SetModelControl {
+        subject: EffortSubject,
+        dont_send: bool,
+    },
+    /// **Try again** on the inspected model's `n`th rejection.
+    TryAgain(usize),
+    /// Take a **Don't send** suggestion for the inspected model.
+    ApplySuggestion(EffortSubject),
 }
 
 /// What kind of backend this modal is editing. The same form serves both an
@@ -155,6 +172,19 @@ pub struct CustomEndpointModal {
     discovery: DiscoveryView,
     /// A **Refresh models** request is running.
     refreshing_models: bool,
+    /// The per-model inspector's model picker (GH100 invariant 15).
+    inspect_dropdown: ViewHandle<Dropdown<CustomEndpointModalAction>>,
+    /// The inspected model's **Send effort**.
+    effort_control_dropdown: ViewHandle<Dropdown<CustomEndpointModalAction>>,
+    /// The inspected model's **Send reasoning back**.
+    reasoning_control_dropdown: ViewHandle<Dropdown<CustomEndpointModalAction>>,
+    /// The model the inspector shows; `None` is the active (first) one.
+    inspected_model: Option<String>,
+    /// The inspected model's levels, controls, notes and suggestions. Its `model` is
+    /// empty when the inspector is hidden.
+    inspected: ModelEffortView,
+    try_again_mouse_states: Vec<MouseStateHandle>,
+    suggestion_mouse_states: Vec<MouseStateHandle>,
 }
 
 impl CustomEndpointModal {
@@ -300,6 +330,17 @@ impl CustomEndpointModal {
             dropdown.set_menu_width(EFFORT_DROPDOWN_WIDTH, ctx);
             dropdown
         });
+        let new_dropdown = |width, ctx: &mut ViewContext<Self>| {
+            ctx.add_typed_action_view(move |ctx| {
+                let mut dropdown = Dropdown::new(ctx);
+                dropdown.set_top_bar_max_width(width);
+                dropdown.set_menu_width(width, ctx);
+                dropdown
+            })
+        };
+        let inspect_dropdown = new_dropdown(MODEL_INPUT_WIDTH, ctx);
+        let effort_control_dropdown = new_dropdown(EFFORT_DROPDOWN_WIDTH, ctx);
+        let reasoning_control_dropdown = new_dropdown(EFFORT_DROPDOWN_WIDTH, ctx);
         let effort_levels_text_colors = text_colors.clone();
         let effort_levels_editor = ctx.add_typed_action_view(move |ctx| {
             let options = SingleLineEditorOptions {
@@ -343,6 +384,13 @@ impl CustomEndpointModal {
             refresh_models_mouse_state: Default::default(),
             discovery: DiscoveryView::default(),
             refreshing_models: false,
+            inspect_dropdown,
+            effort_control_dropdown,
+            reasoning_control_dropdown,
+            inspected_model: None,
+            inspected: ModelEffortView::default(),
+            try_again_mouse_states: (0..MAX_TRY_AGAIN).map(|_| Default::default()).collect(),
+            suggestion_mouse_states: (0..2).map(|_| Default::default()).collect(),
         }
     }
 
@@ -553,9 +601,142 @@ impl CustomEndpointModal {
     }
 
     /// Re-resolve the effort section from the fields as they stand (model, URL, manual
-    /// levels and choice), and rebuild the effort control's items.
+    /// levels and choice), and rebuild the effort control's items and the per-model
+    /// inspector's.
     fn refresh_effort(&mut self, ctx: &mut ViewContext<Self>) {
         self.resolve_effort(true, ctx);
+        self.resolve_inspector(true, true, ctx);
+    }
+
+    /// The models the inspector lists: the Model rows as typed, then the saved
+    /// connection's preset and discovered models, the active (first) one first.
+    fn inspectable_models(&self, id: &str, ctx: &ViewContext<Self>) -> Vec<String> {
+        let mut models: Vec<String> = Vec::new();
+        let rows = self
+            .model_rows
+            .iter()
+            .map(|row| row.name_editor.as_ref(ctx).buffer_text(ctx));
+        let saved = crate::uncaged::connections()
+            .into_iter()
+            .find(|conn| conn.id == id)
+            .map(|conn| conn.models)
+            .unwrap_or_default();
+        for model in rows.chain(saved) {
+            let model = model.trim().to_string();
+            if !model.is_empty() && !models.contains(&model) {
+                models.push(model);
+            }
+        }
+        models
+    }
+
+    /// Re-resolve the per-model inspector (GH100 invariant 15): the inspected model's
+    /// levels, controls, notes and suggestions. It only inspects: it never touches the
+    /// Effort dropdown, the effort choice or the model requests use. A dropdown is
+    /// rebuilt only when it isn't the one handling the click (#98, #99):
+    /// `rebuild_selector` for the model picker, `rebuild_controls` for the two controls.
+    fn resolve_inspector(
+        &mut self,
+        rebuild_selector: bool,
+        rebuild_controls: bool,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let Some(id) = self.refreshable_connection().map(str::to_string) else {
+            self.inspected = ModelEffortView::default();
+            return;
+        };
+        let models = self.inspectable_models(&id, ctx);
+        let Some(active) = models.first().cloned() else {
+            self.inspected = ModelEffortView::default();
+            return;
+        };
+        let model = self
+            .inspected_model
+            .clone()
+            .filter(|model| models.contains(model))
+            .unwrap_or(active);
+        self.inspected = crate::uncaged::model_effort(&id, &model);
+        self.inspected.model = model.clone();
+        if rebuild_selector {
+            let selected = models.iter().position(|m| *m == model).unwrap_or(0);
+            let items: Vec<DropdownItem<CustomEndpointModalAction>> = models
+                .iter()
+                .map(|m| {
+                    DropdownItem::new(
+                        m.clone(),
+                        CustomEndpointModalAction::InspectModel(m.clone()),
+                    )
+                })
+                .collect();
+            self.inspect_dropdown.update(ctx, |dropdown, ctx| {
+                dropdown.set_items(items, ctx);
+                dropdown.set_selected_by_index(selected, ctx);
+            });
+        }
+        if rebuild_controls {
+            let control_items = |subject| -> Vec<DropdownItem<CustomEndpointModalAction>> {
+                [("Auto", false), ("Don't send", true)]
+                    .into_iter()
+                    .map(|(label, dont_send)| {
+                        DropdownItem::new(
+                            label,
+                            CustomEndpointModalAction::SetModelControl { subject, dont_send },
+                        )
+                    })
+                    .collect()
+            };
+            for (dropdown, subject, dont_send) in [
+                (
+                    self.effort_control_dropdown.clone(),
+                    EffortSubject::Effort,
+                    self.inspected.dont_send_effort,
+                ),
+                (
+                    self.reasoning_control_dropdown.clone(),
+                    EffortSubject::Reasoning,
+                    self.inspected.dont_send_reasoning,
+                ),
+            ] {
+                let items = control_items(subject);
+                dropdown.update(ctx, |dropdown, ctx| {
+                    dropdown.set_items(items, ctx);
+                    dropdown.set_selected_by_index(usize::from(dont_send), ctx);
+                });
+            }
+        }
+        ctx.notify();
+    }
+
+    /// Set the inspected model's control, saved on the connection right away, like
+    /// **Refresh models**. `from_its_dropdown`: the control's own dropdown is handling
+    /// the click and already shows the pick.
+    fn set_model_control(
+        &mut self,
+        subject: EffortSubject,
+        dont_send: bool,
+        from_its_dropdown: bool,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let Some(id) = self.refreshable_connection().map(str::to_string) else {
+            return;
+        };
+        let model = self.inspected.model.clone();
+        if let Err(err) = crate::uncaged::set_model_control(&id, &model, subject, dont_send) {
+            log::info!("Uncaged: couldn't change {model}'s control: {err}");
+        }
+        self.resolve_inspector(false, !from_its_dropdown, ctx);
+    }
+
+    /// **Try again** on the inspected model's `index`th rejection.
+    fn try_again(&mut self, index: usize, ctx: &mut ViewContext<Self>) {
+        let Some(id) = self.refreshable_connection().map(str::to_string) else {
+            return;
+        };
+        if let Err(err) = crate::uncaged::try_again(&id, &self.inspected.model, index) {
+            log::info!("Uncaged: couldn't forget the rejection: {err}");
+        }
+        self.resolve_effort(false, ctx);
+        self.resolve_inspector(false, false, ctx);
     }
 
     /// [`Self::refresh_effort`], rebuilding the Effort dropdown only when
@@ -681,6 +862,135 @@ impl CustomEndpointModal {
         self.discovery.describe(crate::uncaged::unix_now())
     }
 
+    /// The per-model inspector, below the connection-wide effort settings: a model
+    /// picker, that model's levels, its **Send effort** and **Send reasoning back**, what
+    /// keeps either out (each rejection with **Try again**), and any **Don't send**
+    /// suggestion (GH100 invariants 14–16).
+    fn render_model_inspector(
+        &self,
+        column: &mut Flex,
+        appearance: &Appearance,
+        label: impl Fn(&'static str) -> Box<dyn Element>,
+    ) {
+        let theme = appearance.theme();
+        let note = |text: String, margin: f32| {
+            Container::new(
+                ConstrainedBox::new(
+                    Text::new(text, appearance.ui_font_family(), LABEL_FONT_SIZE)
+                        .with_color(theme.nonactive_ui_text_color().into())
+                        .soft_wrap(true)
+                        .finish(),
+                )
+                .with_width(INPUT_WIDTH)
+                .finish(),
+            )
+            .with_margin_bottom(margin)
+            .finish()
+        };
+        let button =
+            |text: String, mouse_state: MouseStateHandle, action: CustomEndpointModalAction| {
+                Container::new(
+                    appearance
+                        .ui_builder()
+                        .button(ButtonVariant::Secondary, mouse_state)
+                        .with_text_label(text)
+                        .with_style(UiComponentStyles {
+                            font_size: Some(12.),
+                            padding: Some(Coords::uniform(4.).left(8.).right(8.)),
+                            ..Default::default()
+                        })
+                        .build()
+                        .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
+                        .finish(),
+                )
+                .with_margin_bottom(12.)
+                .finish()
+            };
+        let inspected = &self.inspected;
+
+        column.add_child(
+            Container::new(label("Per model"))
+                .with_margin_bottom(4.)
+                .finish(),
+        );
+        column.add_child(note(
+            "Inspect a model: its levels, and what's kept out of its requests. This doesn't \
+             change the model requests use."
+                .to_string(),
+            4.,
+        ));
+        column.add_child(
+            Container::new(
+                ConstrainedBox::new(ChildView::new(&self.inspect_dropdown).finish())
+                    .with_width(MODEL_INPUT_WIDTH)
+                    .finish(),
+            )
+            .with_margin_bottom(4.)
+            .finish(),
+        );
+        let levels = if inspected.levels.is_empty() {
+            "No known effort levels.".to_string()
+        } else {
+            format!("Levels: {}.", inspected.levels.join(", "))
+        };
+        column.add_child(note(levels, 12.));
+
+        let mut controls = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Start);
+        for (title, dropdown) in [
+            ("Send effort", &self.effort_control_dropdown),
+            ("Send reasoning back", &self.reasoning_control_dropdown),
+        ] {
+            controls.add_child(
+                Container::new(
+                    Flex::column()
+                        .with_child(Container::new(label(title)).with_margin_bottom(4.).finish())
+                        .with_child(
+                            ConstrainedBox::new(ChildView::new(dropdown).finish())
+                                .with_width(EFFORT_DROPDOWN_WIDTH)
+                                .finish(),
+                        )
+                        .finish(),
+                )
+                .with_margin_right(MODEL_ROW_SPACING)
+                .finish(),
+            );
+        }
+        column.add_child(
+            Container::new(controls.finish())
+                .with_margin_bottom(12.)
+                .finish(),
+        );
+
+        for withheld in &inspected.notes {
+            let try_again = withheld
+                .try_again
+                .and_then(|index| Some((index, self.try_again_mouse_states.get(index)?.clone())));
+            column.add_child(note(
+                withheld.text.clone(),
+                if try_again.is_some() { 4. } else { 12. },
+            ));
+            if let Some((index, mouse_state)) = try_again {
+                column.add_child(button(
+                    "Try again".to_string(),
+                    mouse_state,
+                    CustomEndpointModalAction::TryAgain(index),
+                ));
+            }
+        }
+        for (suggestion, mouse_state) in inspected
+            .suggestions
+            .iter()
+            .zip(&self.suggestion_mouse_states)
+        {
+            column.add_child(note(suggestion.text.clone(), 4.));
+            column.add_child(button(
+                suggestion.action_label.clone(),
+                mouse_state.clone(),
+                CustomEndpointModalAction::ApplySuggestion(suggestion.subject),
+            ));
+        }
+    }
+
     /// The note under the effort control: why a choice isn't sent as chosen, how to add
     /// levels, or what changing effort costs.
     fn effort_note(&self) -> String {
@@ -692,8 +1002,8 @@ impl CustomEndpointModal {
         }
         if effort.rejected {
             return format!(
-                "This model {}: it rejected the effort parameter, so requests go without it. \
-                 Refreshing models clears this.",
+                "This model {}: the server rejected every way of sending a level, so \
+                 requests go without one. See below, or Refresh models to clear it.",
                 crate::uncaged::EFFORT_UNSUPPORTED_LABEL
             );
         }
@@ -779,6 +1089,8 @@ impl CustomEndpointModal {
         self.effort_style_choice = None;
         self.discovery = DiscoveryView::default();
         self.refreshing_models = false;
+        self.inspected_model = None;
+        self.inspected = ModelEffortView::default();
     }
 
     /// Re-applies theme-derived text colors to every editor in the modal.
@@ -1445,6 +1757,11 @@ impl View for CustomEndpointModal {
                     .finish(),
                 );
             }
+            // Per model: inspect one model's levels, controls and what's kept out
+            // (GH100 invariants 14–16). It never changes the model requests use.
+            if !self.inspected.model.is_empty() {
+                self.render_model_inspector(&mut column, appearance, label);
+            }
         }
 
         // Bottom buttons row
@@ -1605,6 +1922,18 @@ impl TypedActionView for CustomEndpointModal {
                 self.select_effort_style(key.clone(), ctx)
             }
             CustomEndpointModalAction::RefreshModels => self.refresh_models(ctx),
+            CustomEndpointModalAction::InspectModel(model) => {
+                self.inspected_model = Some(model.clone());
+                // The model picker is handling this click: rebuild only the controls.
+                self.resolve_inspector(false, true, ctx);
+            }
+            CustomEndpointModalAction::SetModelControl { subject, dont_send } => {
+                self.set_model_control(*subject, *dont_send, true, ctx);
+            }
+            CustomEndpointModalAction::TryAgain(index) => self.try_again(*index, ctx),
+            CustomEndpointModalAction::ApplySuggestion(subject) => {
+                self.set_model_control(*subject, true, false, ctx);
+            }
         }
     }
 }

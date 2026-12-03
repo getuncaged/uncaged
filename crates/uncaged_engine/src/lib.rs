@@ -61,6 +61,7 @@ pub use catalog::{
     CUSTOM_PRESET_ID, Group, PRESETS, Preset, Wire, allows_multiple as preset_allows_multiple,
     preset_by_id, presets_in,
 };
+pub use claude_thinking::EffortShape;
 pub use code_search::{
     SearchFn as CodeSearchFn, SearchRequest as CodeSearchRequest, start as start_code_search_server,
 };
@@ -73,20 +74,23 @@ pub use connections::{
     Added, Connection, ConnectionFields, Roster, UpdateOutcome, add as add_connection,
     add_configured as add_configured_connection, connect_or_focus, load as load_roster,
     load_or_seed as roster, remove as remove_connection, set_active as set_active_connection,
-    set_effort as set_connection_effort, set_model as set_connection_model,
+    set_effort as set_connection_effort, set_model as set_connection_model, set_model_control,
     update as update_connection,
 };
 pub use effort::{
-    EffortInputs, EffortState, LevelSource, format_levels as format_effort_levels,
-    label as effort_label, parse_levels as parse_effort_levels, resolve as resolve_effort,
+    Control, EffortInputs, EffortState, LevelSource, ModelControls, Subject, Withheld,
+    format_levels as format_effort_levels, label as effort_label,
+    parse_levels as parse_effort_levels, resolve as resolve_effort,
 };
 pub use effort_style::EffortStyle;
 pub use engine::{EngineStream, run_turn};
 pub use model_cache::{
-    DiscoveredEffort, DiscoveryStatus, ModelCache, load as load_model_cache, merged_models,
+    DiscoveredEffort, DiscoveryStatus, ModelCache, ModelEffort, ModelQuery,
+    load as load_model_cache, merged_models,
 };
 pub use models::discover as discover_models;
 pub use models::refresh_models;
+pub use rejections::{Omission, RejectedItem, Rejection, forget_rejection};
 
 /// Whether the local engine is currently active (enabled with a valid backend).
 /// When `false`, callers should fall back to Warp's normal server path.

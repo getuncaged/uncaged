@@ -82,6 +82,7 @@ fn config_serializes_with_expected_tag() {
             effort_levels: None,
             effort: None,
             effort_style: None,
+            model_controls: Default::default(),
             label: Some("lmstudio".into()),
             router: false,
         },
@@ -882,6 +883,7 @@ fn effort_serializes_as_lowercase_and_is_omitted_when_unset() {
         effort_levels: None,
         effort: Some("xhigh".into()),
         effort_style: None,
+        model_controls: Default::default(),
     };
     let json = serde_json::to_value(&with_effort).unwrap();
     assert_eq!(json["effort"], "xhigh");
@@ -897,6 +899,7 @@ fn effort_serializes_as_lowercase_and_is_omitted_when_unset() {
         effort_levels: None,
         effort: None,
         effort_style: None,
+        model_controls: Default::default(),
     };
     let json = serde_json::to_value(&without).unwrap();
     assert!(json.get("effort").is_none());

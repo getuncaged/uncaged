@@ -390,3 +390,120 @@ fn a_request_resolves_the_choice_an_engine_json_provider_carries() {
     );
     assert_eq!(RequestEffort::exactly(None).level(), None);
 }
+
+fn rejection(item: crate::rejections::RejectedItem) -> crate::rejections::Rejection {
+    crate::rejections::Rejection::new(
+        crate::rejections::Target {
+            endpoint: "http://x.test/v1",
+            wire: "openai_compatible",
+            style: Some("reasoning_effort"),
+            model: "m",
+        },
+        item,
+    )
+}
+
+#[test]
+fn withheld_lists_what_keeps_effort_and_reasoning_out_in_order_of_precedence() {
+    use crate::rejections::RejectedItem;
+    // GH100 product invariant 16.
+    let value = rejection(RejectedItem::EffortValue {
+        path: "reasoning_effort".into(),
+        value: "xhigh".into(),
+    });
+    let replay = rejection(RejectedItem::ReplayField {
+        path: "messages[].reasoning_content".into(),
+    });
+    let rejections = [replay.clone(), value.clone()];
+    let all = ModelControls {
+        effort: Control::DontSend,
+        replay: Control::DontSend,
+    };
+    assert_eq!(
+        withheld(&WithheldInputs {
+            style: Some(EffortStyle::Never),
+            controls: all,
+            rejections: &rejections,
+            conversation_dropped: true,
+        }),
+        [
+            Withheld::NeverSend,
+            Withheld::DontSend(Subject::Effort),
+            Withheld::Rejected(value.clone()),
+            Withheld::DontSend(Subject::Reasoning),
+            Withheld::Rejected(replay.clone()),
+            Withheld::ConversationDropped,
+        ]
+    );
+    // Never send doesn't keep the reasoning out.
+    let never = withheld(&WithheldInputs {
+        style: Some(EffortStyle::Never),
+        ..Default::default()
+    });
+    assert_eq!(never, [Withheld::NeverSend]);
+    assert_eq!(never[0].subject(), Subject::Effort);
+    // Auto leaves a saved rejection in place.
+    let auto = withheld(&WithheldInputs {
+        style: Some(EffortStyle::ReasoningEffort),
+        rejections: &rejections,
+        ..Default::default()
+    });
+    assert_eq!(
+        auto,
+        [Withheld::Rejected(value), Withheld::Rejected(replay)]
+    );
+    assert_eq!(auto[1].subject(), Subject::Reasoning);
+    assert!(
+        withheld(&WithheldInputs {
+            style: Some(EffortStyle::ReasoningEffort),
+            ..Default::default()
+        })
+        .is_empty()
+    );
+}
+
+#[test]
+fn model_controls_load_leniently() {
+    // GH100 product invariants 19 and 22.
+    let loaded: std::collections::BTreeMap<String, ModelControls> =
+        deserialize_model_controls(serde_json::json!({
+            "a": {"effort": "dont_send"},
+            "b": {"replay": "dont_send", "effort": "sometimes"},
+            "c": "dont_send",
+            "d": {"effort": "auto"},
+        }))
+        .unwrap();
+    assert_eq!(
+        loaded,
+        std::collections::BTreeMap::from([
+            (
+                "a".to_string(),
+                ModelControls {
+                    effort: Control::DontSend,
+                    replay: Control::Auto
+                }
+            ),
+            (
+                "b".to_string(),
+                ModelControls {
+                    effort: Control::Auto,
+                    replay: Control::DontSend
+                }
+            ),
+        ]),
+        "an invalid value is Auto, a non-object is dropped, all-Auto isn't kept"
+    );
+    assert!(
+        deserialize_model_controls(serde_json::json!([1]))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        serde_json::to_value(ModelControls {
+            effort: Control::DontSend,
+            replay: Control::Auto
+        })
+        .unwrap(),
+        serde_json::json!({"effort": "dont_send"})
+    );
+}

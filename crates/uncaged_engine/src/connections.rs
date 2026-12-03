@@ -11,13 +11,14 @@
 //! has to know the roster exists — it just reads the single active provider as
 //! before. Nothing here talks to the network; keys stay on the user's machine.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{Preset, Wire};
 use crate::config::{AcpEffort, ProviderConfig, UncagedConfig};
-use crate::effort::{EffortInputs, EffortState};
+use crate::effort::{Control, EffortInputs, EffortState, ModelControls, Subject};
 use crate::effort_style::EffortStyle;
 use crate::model_cache::DiscoveredEffort;
 use crate::replay_gate::GateWire;
@@ -78,6 +79,14 @@ pub struct Connection {
         deserialize_with = "effort_style::deserialize_style"
     )]
     pub effort_style: Option<EffortStyle>,
+    /// The user's **Send effort** and **Send reasoning back**, by model ID
+    /// (GH100 product invariant 15). A model without an entry is **Auto**.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "effort::deserialize_model_controls"
+    )]
+    pub model_controls: BTreeMap<String, ModelControls>,
     /// Whether this provider requires an API key (drives the "Needs key" badge).
     #[serde(default)]
     pub needs_key: bool,
@@ -114,6 +123,7 @@ impl Connection {
             effort: None,
             effort_levels: Vec::new(),
             effort_style: None,
+            model_controls: BTreeMap::new(),
             needs_key: preset.needs_key,
             local: preset.local,
         }
@@ -184,6 +194,14 @@ impl Connection {
         )
     }
 
+    /// The user's controls for `model`; **Auto** when it has none.
+    pub fn controls_for(&self, model: &str) -> ModelControls {
+        self.model_controls
+            .get(model.trim())
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// Whether this connection's endpoint is a router whose rejections are kept
     /// for this run of the app only: the `openrouter` preset or an OpenRouter
     /// host (GH100 product invariant 12a).
@@ -212,6 +230,7 @@ impl Connection {
         let effort_levels = Some(state.levels.clone());
         let effort = state.effective;
         let effort_style = self.resolved_effort_style();
+        let model_controls = self.controls_for(&self.model);
         match self.wire.as_str() {
             "anthropic" => ProviderConfig::Anthropic {
                 api_key: self.api_key.clone().unwrap_or_default(),
@@ -226,6 +245,7 @@ impl Connection {
                 effort_levels: effort_levels.clone(),
                 effort: effort.clone(),
                 effort_style,
+                model_controls,
             },
             // A CLI agent other than Claude Code resolves its choice against the levels
             // it advertises when its session starts (#79).
@@ -257,6 +277,7 @@ impl Connection {
                 effort_levels,
                 effort,
                 effort_style,
+                model_controls,
             },
         }
     }
@@ -661,6 +682,31 @@ pub fn set_effort(id: &str, effort: Option<&str>) -> anyhow::Result<()> {
     })
 }
 
+/// Set connection `id`'s **Send effort** or **Send reasoning back** for
+/// `model`. **Auto** removes the entry; saved rejections are kept either way
+/// (GH100 product invariant 16).
+pub fn set_model_control(
+    id: &str,
+    model: &str,
+    subject: Subject,
+    control: Control,
+) -> anyhow::Result<()> {
+    let model = model.trim().to_string();
+    modify(|roster| {
+        let Some(conn) = roster.connections.iter_mut().find(|c| c.id == id) else {
+            anyhow::bail!("That connection no longer exists.");
+        };
+        let mut controls = conn.controls_for(&model);
+        controls.set(subject, control);
+        if controls.is_auto() {
+            conn.model_controls.remove(&model);
+        } else {
+            conn.model_controls.insert(model, controls);
+        }
+        Ok(())
+    })
+}
+
 /// Switch a connection to another model, leaving every other field as it is.
 /// The saved effort is kept, so switching back restores it; what's sent is
 /// resolved for the new model (product invariant 9).
@@ -753,6 +799,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             effort: effort_choice.clone().or_else(|| effort.clone()),
             effort_levels: Vec::new(),
             effort_style: own_style(*effort_style, "anthropic", "anthropic"),
+            model_controls: BTreeMap::new(),
             needs_key: true,
             local: false,
         },
@@ -781,6 +828,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
                 effort: effort_choice.clone().or_else(|| effort.clone()),
                 effort_levels: Vec::new(),
                 effort_style: own_style(*effort_style, preset.id, "openai_compatible"),
+                model_controls: BTreeMap::new(),
                 needs_key: preset.needs_key,
                 local: preset.local,
             }
@@ -807,6 +855,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             effort: effort.clone(),
             effort_levels: effort_levels.clone(),
             effort_style: None,
+            model_controls: BTreeMap::new(),
             needs_key: false,
             local: true,
         },

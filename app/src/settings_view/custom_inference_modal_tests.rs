@@ -179,3 +179,187 @@ fn picking_a_send_style_does_not_update_its_dropdown_mid_click() {
         });
     });
 }
+
+/// Point the engine's files at a fresh directory, once per test process, so a
+/// saved connection never touches the user's own `~/.uncaged`.
+fn isolated_engine() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let dir = tempfile::tempdir().unwrap().keep();
+        // SAFETY: set once, before any test in this process reads these vars.
+        unsafe {
+            std::env::set_var("UNCAGED_CONNECTIONS", dir.join("connections.json"));
+            std::env::set_var("UNCAGED_MODEL_CACHE", dir.join("model_cache.json"));
+            std::env::set_var("UNCAGED_CONFIG", dir.join("engine.json"));
+        }
+    });
+}
+
+/// An editor open on a saved OpenAI connection running `gpt-5` at High, and the
+/// connection's id.
+fn editor_on_saved_connection(
+    app: &mut App,
+) -> (uncaged_ui::ViewHandle<CustomEndpointModal>, String) {
+    isolated_engine();
+    let (id, _) = crate::uncaged::add_configured(
+        "openai",
+        crate::uncaged::ConnectionEdit {
+            label: "OpenAI".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-5".into(),
+            api_key: Some("sk-test".into()),
+            cli_command: Vec::new(),
+            effort: Some("high".into()),
+            effort_levels: Vec::new(),
+            effort_style: None,
+        },
+    )
+    .unwrap();
+    let (_, editor) = app.add_window(WindowStyle::NotStealFocus, |ctx| {
+        CustomEndpointModal::new(None, None, ctx)
+    });
+    let endpoint = CustomEndpoint {
+        name: "OpenAI".into(),
+        url: "https://api.openai.com/v1".into(),
+        api_key: String::new(),
+        models: vec![::ai::api_keys::CustomEndpointModel {
+            name: "gpt-5".into(),
+            ..Default::default()
+        }],
+    };
+    editor.update(app, |editor, ctx| {
+        editor.prefill(Some(&endpoint), Some(0), ctx);
+        editor.set_effort(
+            EffortContext {
+                preset: "openai".into(),
+                wire: "openai_compatible".into(),
+                connection_id: Some(id.clone()),
+            },
+            Some("high".into()),
+            &[],
+            None,
+            ctx,
+        );
+    });
+    (editor, id)
+}
+
+/// GH100 invariant 15 and success 5s: inspecting another model, from inside the
+/// model picker's own click, changes neither the effort choice, the levels the
+/// Effort dropdown lists, nor the model requests use.
+#[test]
+fn inspecting_another_model_changes_nothing_but_the_inspector() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, id) = editor_on_saved_connection(&mut app);
+        let (before, picker) = editor.read(&app, |editor, _| {
+            assert_eq!(editor.inspected.model, "gpt-5", "the active model first");
+            (editor.effort.clone(), editor.inspect_dropdown.clone())
+        });
+        let other = crate::uncaged::connections()
+            .into_iter()
+            .find(|conn| conn.id == id)
+            .unwrap()
+            .models
+            .into_iter()
+            .find(|model| model != "gpt-5")
+            .expect("the preset lists other models");
+
+        picker.update(&mut app, |_, ctx| {
+            ctx.dispatch_typed_action(&CustomEndpointModalAction::InspectModel(other.clone()));
+        });
+
+        editor.read(&app, |editor, ctx| {
+            assert_eq!(editor.inspected.model, other);
+            assert_eq!(
+                editor.effort, before,
+                "the Effort dropdown's model is unchanged"
+            );
+            assert_eq!(editor.effort_choice.as_deref(), Some("high"));
+            assert_eq!(
+                editor.model_rows[0]
+                    .name_editor
+                    .as_ref(ctx)
+                    .buffer_text(ctx),
+                "gpt-5",
+                "what Save would write"
+            );
+        });
+        let conn = crate::uncaged::connections()
+            .into_iter()
+            .find(|conn| conn.id == id)
+            .unwrap();
+        assert_eq!(conn.model, "gpt-5");
+    });
+}
+
+/// The per-model controls dispatch from inside their own dropdowns, which the
+/// editor must not rebuild then (#98). The choice is saved for the inspected
+/// model only.
+#[test]
+fn setting_a_model_control_saves_it_without_updating_its_dropdown_mid_click() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, id) = editor_on_saved_connection(&mut app);
+        let (effort_control, reasoning_control) = editor.read(&app, |editor, _| {
+            (
+                editor.effort_control_dropdown.clone(),
+                editor.reasoning_control_dropdown.clone(),
+            )
+        });
+
+        effort_control.update(&mut app, |_, ctx| {
+            ctx.dispatch_typed_action(&CustomEndpointModalAction::SetModelControl {
+                subject: EffortSubject::Effort,
+                dont_send: true,
+            });
+        });
+        reasoning_control.update(&mut app, |_, ctx| {
+            ctx.dispatch_typed_action(&CustomEndpointModalAction::SetModelControl {
+                subject: EffortSubject::Reasoning,
+                dont_send: true,
+            });
+        });
+
+        editor.read(&app, |editor, _| {
+            assert!(editor.inspected.dont_send_effort);
+            assert!(editor.inspected.dont_send_reasoning);
+            assert!(
+                editor
+                    .inspected
+                    .notes
+                    .iter()
+                    .any(|note| note.text.contains("not to send an effort parameter")),
+                "{:?}",
+                editor.inspected.notes
+            );
+        });
+        let saved = crate::uncaged::model_effort(&id, "gpt-5");
+        assert!(saved.dont_send_effort && saved.dont_send_reasoning);
+        let view = crate::uncaged::connections()
+            .into_iter()
+            .find(|conn| conn.id == id)
+            .unwrap();
+        assert!(view.effort.dont_send);
+        assert!(view.effort.offered(), "the picker's menu stays reachable");
+        assert_eq!(
+            view.effort.saved.as_deref(),
+            Some("high"),
+            "the level is kept"
+        );
+
+        // Back to Auto restores the saved level.
+        effort_control.update(&mut app, |_, ctx| {
+            ctx.dispatch_typed_action(&CustomEndpointModalAction::SetModelControl {
+                subject: EffortSubject::Effort,
+                dont_send: false,
+            });
+        });
+        let view = crate::uncaged::connections()
+            .into_iter()
+            .find(|conn| conn.id == id)
+            .unwrap();
+        assert!(!view.effort.dont_send);
+        assert_eq!(view.effort.effective.as_deref(), Some("high"));
+    });
+}

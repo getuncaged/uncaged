@@ -78,6 +78,7 @@ pub fn build(
             effort_levels,
             effort,
             effort_style,
+            model_controls,
         } => Box::new(anthropic::AnthropicProvider {
             api_key: api_key.clone(),
             model: model.clone(),
@@ -95,6 +96,7 @@ pub fn build(
             ),
             live_checks: replay_gate::LIVE_CHECKS,
             conversation_id: conversation_id.to_string(),
+            controls: *model_controls,
         }),
         ProviderConfig::OpenAiCompatible {
             base_url,
@@ -106,6 +108,7 @@ pub fn build(
             effort,
             effort_style,
             router,
+            model_controls,
             ..
         } => Box::new(openai::OpenAiProvider {
             base_url: base_url.clone(),
@@ -123,6 +126,7 @@ pub fn build(
                 EffortStyle::openai_compatible_default(base_url),
             ),
             router: *router,
+            controls: *model_controls,
         }),
         ProviderConfig::Acp {
             command,

@@ -16,11 +16,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::claude_thinking::ThinkingCaps;
+use crate::claude_thinking::{self, ThinkingCaps, ThinkingMode};
 use crate::connections::Connection;
-use crate::effort::EffortState;
+use crate::effort::{
+    self, EffortInputs, EffortState, ModelControls, RequestEffort, Withheld, WithheldInputs,
+};
 use crate::effort_style::EffortStyle;
-use crate::rejections::{self, RejectedItem, Rejection, Target};
+use crate::rejections::{self, Omission, RejectedItem, Rejection, Target};
 use crate::{config, connections, fsutil};
 
 /// The whole cache: one entry per connection id, and what servers rejected.
@@ -112,6 +114,8 @@ pub struct DiscoveredEffort {
     pub levels: Option<Vec<String>>,
     /// How the model thinks, when discovery learned it (Anthropic, #77).
     pub thinking: Option<ThinkingCaps>,
+    /// No level can be sent to the model in its connection's send style
+    /// (GH100 product invariant 18a).
     pub rejected: bool,
 }
 
@@ -139,6 +143,91 @@ pub(crate) fn server_key(wire: &str, base_url: &str) -> String {
         base_url => base_url,
     };
     base_url.trim_end_matches('/').to_string()
+}
+
+/// How many separate turns a trial must rescue before its **Don't send**
+/// suggestion shows (GH100 product invariant 14b).
+const SUGGEST_AFTER: usize = 2;
+
+/// A model of a connection, for [`ModelCache::inspect_query`]: the fields as
+/// they stand in the editor.
+#[derive(Debug, Clone, Default)]
+pub struct ModelQuery<'a> {
+    /// The saved connection's id; empty for one not saved yet.
+    pub id: &'a str,
+    pub preset: &'a str,
+    pub wire: &'a str,
+    pub base_url: &'a str,
+    pub model: &'a str,
+    /// The saved effort choice.
+    pub saved: Option<&'a str>,
+    /// The manual **Effort levels**.
+    pub manual: &'a [String],
+    /// The connection's own send style; `None` follows the preset.
+    pub style: Option<EffortStyle>,
+    pub controls: ModelControls,
+}
+
+/// One model of a connection, as the editor inspects it and the picker
+/// shows it (GH100 part 5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelEffort {
+    pub model: String,
+    /// Its levels, in order.
+    pub levels: Vec<String>,
+    /// The connection's saved choice.
+    pub saved: Option<String>,
+    /// The level the saved choice resolves to once rejected values are taken
+    /// off, before **Don't send** and the replay gate.
+    pub effective: Option<String>,
+    pub controls: ModelControls,
+    /// What keeps effort or the reasoning out, in order of precedence.
+    pub withheld: Vec<Withheld>,
+    /// Omissions whose trial rescued enough turns to suggest **Don't send**.
+    pub suggestions: Vec<Omission>,
+    /// No level can be sent in the connection's send style (invariant 18a).
+    pub unsendable: bool,
+}
+
+/// Whether no level of a model can be sent in `style`: every level is a
+/// rejected value, or every way of sending it is ruled out by a rejected field
+/// or shape (GH100 product invariant 18a).
+fn unsendable(
+    wire: &str,
+    style: Option<EffortStyle>,
+    levels: &[String],
+    records: &[Rejection],
+    mode: ThinkingMode,
+) -> bool {
+    let Some(style) = style.filter(|style| style.shape().is_some()) else {
+        return false;
+    };
+    let mut values = Vec::new();
+    let mut fields = Vec::new();
+    let mut shapes = Vec::new();
+    for record in records {
+        match &record.item {
+            RejectedItem::EffortValue { value, .. } => values.push(value.clone()),
+            RejectedItem::EffortField { path } => fields.push(path.clone()),
+            RejectedItem::EffortShape { shape } => shapes.push(*shape),
+            RejectedItem::ReplayField { .. } => {}
+        }
+    }
+    let sendable = |level: &String| {
+        !values.contains(level)
+            && match wire {
+                "anthropic" => {
+                    claude_thinking::choose_excluding(level, mode, |_| true, &shapes, &fields)
+                        .is_some()
+                }
+                _ => !style.paths().1.iter().any(|path| {
+                    fields
+                        .iter()
+                        .any(|field| claude_thinking::covers(field, path))
+                }),
+            }
+    };
+    !levels.is_empty() && !levels.iter().any(sendable)
 }
 
 pub(crate) fn now() -> u64 {
@@ -200,18 +289,14 @@ impl ModelCache {
 
     /// What discovery says about `model`'s effort for connection `id` (or a draft
     /// with no id yet) over `wire` to `base_url`.
-    ///
-    /// `rejected` is whether a request to the model in `style` has an effort
-    /// field rejected (saved, or from this run), so requests go without effort.
-    /// A rejected value, shape or reasoning field doesn't count: other levels
-    /// and shapes can still go (GH100 part 4; part 5 replaces this).
+    /// `rejected` is left unset, since it depends on the model's levels
+    /// ([`Self::inspect`]).
     pub fn effort_for(
         &self,
         id: &str,
         wire: &str,
         base_url: &str,
         model: &str,
-        style: Option<EffortStyle>,
     ) -> DiscoveredEffort {
         let server = server_key(wire, base_url);
         let model = model.trim();
@@ -222,7 +307,8 @@ impl ModelCache {
         DiscoveredEffort {
             levels: spec.map(|spec| spec.levels.clone()),
             thinking: spec.and_then(|spec| spec.thinking.clone()),
-            rejected: self.effort_field_rejected(wire, base_url, style, model),
+            // Set where the levels are known ([`Self::inspect`]).
+            rejected: false,
         }
     }
 
@@ -250,38 +336,112 @@ impl ModelCache {
         merged_models(preset.models, &discovered, &conn.model)
     }
 
-    /// Whether a request to `model` over `wire` to `base_url`, in `style`, has
-    /// an effort field rejected, saved or from this run.
-    fn effort_field_rejected(
-        &self,
-        wire: &str,
-        base_url: &str,
-        style: Option<EffortStyle>,
-        model: &str,
-    ) -> bool {
-        let Some(style) = style else {
-            return false;
-        };
-        let endpoint = rejections::endpoint_key(wire, base_url);
-        let target = Target {
-            endpoint: &endpoint,
-            wire,
-            style: Some(style.key()),
-            model: model.trim(),
-        };
-        rejections::lookup_in(self, target)
-            .iter()
-            .any(|rejection| matches!(rejection.item, RejectedItem::EffortField { .. }))
-    }
-
-    /// The models of `conn` that requests send without effort: an effort field
-    /// was rejected in its send style.
-    pub fn effort_unsupported_for(&self, conn: &Connection) -> Vec<String> {
-        let style = conn.resolved_effort_style();
+    /// The models of `conn` that no level can be sent to in its send style
+    /// (GH100 product invariant 18a), for the picker's badge. A rejected value,
+    /// shape or reasoning field alone never lists a model.
+    pub fn effort_unsendable_for(&self, conn: &Connection) -> Vec<String> {
         self.models_for(conn)
             .into_iter()
-            .filter(|model| self.effort_field_rejected(&conn.wire, &conn.base_url, style, model))
+            .filter(|model| self.inspect(conn, model).unsendable)
             .collect()
+    }
+
+    /// `model` on `conn`, as the editor's model inspector shows it.
+    pub fn inspect(&self, conn: &Connection, model: &str) -> ModelEffort {
+        self.inspect_query(&ModelQuery {
+            id: &conn.id,
+            preset: &conn.preset,
+            wire: &conn.wire,
+            base_url: &conn.base_url,
+            model,
+            saved: conn.effort.as_deref(),
+            manual: &conn.effort_levels,
+            style: conn.effort_style,
+            controls: conn.controls_for(model),
+        })
+    }
+
+    /// A model of a connection as it stands in the editor, saved or not.
+    pub fn inspect_query(&self, query: &ModelQuery) -> ModelEffort {
+        let model = query.model.trim();
+        let style = EffortStyle::resolve(query.style, query.preset, query.wire);
+        let discovered = self.effort_for(query.id, query.wire, query.base_url, model);
+        let (levels, _) = effort::levels(&EffortInputs {
+            wire: query.wire,
+            preset: query.preset,
+            base_url: query.base_url,
+            model,
+            saved: query.saved,
+            manual: query.manual,
+            discovered: discovered.levels.as_deref(),
+            thinking: discovered.thinking.as_ref(),
+            style: query.style,
+            rejected: false,
+        });
+        // A CLI agent sends its own requests: nothing is recorded for it.
+        let endpoint = rejections::endpoint_key(query.wire, query.base_url);
+        let target = Target {
+            endpoint: &endpoint,
+            wire: query.wire,
+            style: style.map(EffortStyle::key),
+            model,
+        };
+        let records = match query.wire {
+            "cli" => Vec::new(),
+            _ => rejections::lookup_in(self, target),
+        };
+        let withheld = effort::withheld(&WithheldInputs {
+            style,
+            controls: query.controls,
+            rejections: &records,
+            conversation_dropped: false,
+        });
+        let values: Vec<String> = records
+            .iter()
+            .filter_map(|record| match &record.item {
+                RejectedItem::EffortValue { value, .. } => Some(value.clone()),
+                RejectedItem::EffortField { .. }
+                | RejectedItem::EffortShape { .. }
+                | RejectedItem::ReplayField { .. } => None,
+            })
+            .collect();
+        let saved = query.saved.and_then(effort::normalize);
+        let effective = RequestEffort {
+            choice: saved.clone(),
+            levels: levels.clone(),
+        }
+        .level_without(&values);
+        let unsendable = unsendable(
+            query.wire,
+            style,
+            &levels,
+            &records,
+            ThinkingMode::of(model, discovered.thinking.as_ref()),
+        );
+        let mut suggestions = Vec::new();
+        if query.wire != "cli" {
+            let effort =
+                style
+                    .filter(|style| style.shape().is_some())
+                    .map(|style| Omission::Effort {
+                        style: style.key().to_string(),
+                    });
+            for omission in effort.into_iter().chain([Omission::Replay]) {
+                if rejections::rescued_turns(target, omission.clone()) >= SUGGEST_AFTER {
+                    suggestions.push(omission);
+                }
+            }
+        }
+        ModelEffort {
+            model: model.to_string(),
+            levels,
+            saved,
+            effective,
+            controls: query.controls,
+            withheld,
+            suggestions,
+            unsendable,
+        }
     }
 
     /// Discovery's state for `conn`, for the editor.
@@ -301,13 +461,9 @@ impl ModelCache {
     /// `conn`'s effort resolved for its current model, with what discovery
     /// learned.
     pub fn effort_state(&self, conn: &Connection) -> EffortState {
-        conn.effort_state(&self.effort_for(
-            &conn.id,
-            &conn.wire,
-            &conn.base_url,
-            &conn.model,
-            conn.resolved_effort_style(),
-        ))
+        let mut discovered = self.effort_for(&conn.id, &conn.wire, &conn.base_url, &conn.model);
+        discovered.rejected = self.inspect(conn, &conn.model).unsendable;
+        conn.effort_state(&discovered)
     }
 
     /// Record a successful discovery for connection `id` on `server`: its models

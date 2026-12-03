@@ -52,9 +52,10 @@ use crate::ui_components::icons::Icon;
 use crate::view_components::action_button::{ActionButton, ActionButtonTheme, ButtonSize};
 
 const MENU_WIDTH: f32 = 280.;
-/// Uncaged: the effort menu only lists a handful of short levels (plus, when the saved
-/// choice was stepped down, which choice the checked level stands in for).
-const EFFORT_MENU_WIDTH: f32 = 200.;
+/// Uncaged: the effort menu lists a handful of short levels (plus, when the saved choice
+/// was stepped down, which choice the checked level stands in for), and **Don't send an
+/// effort parameter**.
+const EFFORT_MENU_WIDTH: f32 = MENU_WIDTH;
 const EFFORT_BUTTON_POSITION_ID: &str = "profile_model_selector_effort_button";
 const BLURRED_OPACITY: Opacity = 50;
 const SEPARATOR_WIDTH: f32 = 1.0;
@@ -189,6 +190,14 @@ pub enum ProfileModelSelectorAction {
         connection_id: String,
         effort: Option<String>,
     },
+    /// Uncaged: set **Don't send** (or back to **Auto**) for the active connection's
+    /// current model (GH100 invariant 17).
+    SetUncagedEffortControl {
+        connection_id: String,
+        model: String,
+        subject: crate::uncaged::EffortSubject,
+        dont_send: bool,
+    },
     ManageProfiles,
     ToggleProfileMenu,
     ToggleModelMenu,
@@ -263,6 +272,9 @@ impl ProfileModelSelector {
     /// The effort section's label: the level sent ("Medium effort", or "Default effort"
     /// when none is), marked when the saved choice had to be stepped down for this model.
     fn uncaged_effort_label(c: &crate::uncaged::ConnectionView) -> String {
+        if c.effort.dont_send {
+            return "No effort sent".to_string();
+        }
         let label = format!("{} effort", c.effort.effective_label);
         if c.effort.adjusted {
             format!("{label} · adjusted")
@@ -273,7 +285,10 @@ impl ProfileModelSelector {
 
     /// Populate the effort menu: "Default" (sends nothing) plus the levels the active
     /// connection's current model supports, the one sent checked. When the saved choice
-    /// isn't supported, the level sent in its place says so.
+    /// isn't supported, the level sent in its place says so. Below them, **Don't send an
+    /// effort parameter** for the model, checked while set, with **Send effort (Auto)** to
+    /// restore the saved level, and any **Don't send** suggestion (GH100 invariants 14b
+    /// and 17).
     fn refresh_uncaged_effort_menu(&mut self, ctx: &mut ViewContext<Self>) {
         let Some(conn) = Self::uncaged_effort_connection() else {
             return;
@@ -287,10 +302,10 @@ impl ProfileModelSelector {
                     .map(|(value, label)| (Some(value.clone()), label.clone())),
             );
         let mut selected_index = 0;
-        let items: Vec<MenuItem<ProfileModelSelectorAction>> = levels
+        let mut items: Vec<MenuItem<ProfileModelSelectorAction>> = levels
             .enumerate()
             .map(|(index, (value, label))| {
-                let is_sent = value == effort.effective;
+                let is_sent = !effort.dont_send && value == effort.effective;
                 let label = if is_sent && effort.adjusted {
                     format!("{label} (for {})", effort.saved_label)
                 } else {
@@ -309,6 +324,43 @@ impl ProfileModelSelector {
                 ))
             })
             .collect();
+        let control = |subject, dont_send| ProfileModelSelectorAction::SetUncagedEffortControl {
+            connection_id: conn.id.clone(),
+            model: conn.model.clone(),
+            subject,
+            dont_send,
+        };
+        let note = |text: &str| MenuItem::Header {
+            fields: MenuItemFields::new(text.to_string()),
+            clickable: false,
+            right_side_fields: None,
+        };
+        items.push(MenuItem::Separator);
+        for suggestion in &effort.suggestions {
+            items.push(note(&suggestion.menu_text));
+            if suggestion.subject == crate::uncaged::EffortSubject::Reasoning {
+                items.push(MenuItem::Item(
+                    MenuItemFields::new(suggestion.action_label.clone()).with_on_select_action(
+                        control(crate::uncaged::EffortSubject::Reasoning, true),
+                    ),
+                ));
+            }
+        }
+        let mut dont_send = MenuItemFields::new(crate::uncaged::DONT_SEND_EFFORT_LABEL);
+        if effort.dont_send {
+            dont_send = dont_send.with_right_side_icon(Icon::Check);
+            selected_index = items.len();
+        }
+        items.push(MenuItem::Item(dont_send.with_on_select_action(control(
+            crate::uncaged::EffortSubject::Effort,
+            true,
+        ))));
+        if effort.dont_send {
+            items.push(MenuItem::Item(
+                MenuItemFields::new(format!("Send effort (Auto): {}", effort.saved_label))
+                    .with_on_select_action(control(crate::uncaged::EffortSubject::Effort, false)),
+            ));
+        }
         self.effort_dropdown.update(ctx, |menu, ctx| {
             menu.set_width(EFFORT_MENU_WIDTH);
             menu.set_items(items, ctx);
@@ -2113,6 +2165,36 @@ impl TypedActionView for ProfileModelSelector {
                         self.show_toast(format!("Effort set to {label}"), ctx);
                     }
                     Err(e) => self.show_toast(format!("Couldn't set effort: {e}"), ctx),
+                }
+                ctx.notify();
+            }
+            ProfileModelSelectorAction::SetUncagedEffortControl {
+                connection_id,
+                model,
+                subject,
+                dont_send,
+            } => {
+                self.set_effort_menu_visibility(false, ctx);
+                match crate::uncaged::set_model_control(connection_id, model, *subject, *dont_send)
+                {
+                    Ok(()) => {
+                        let message = match (subject, dont_send) {
+                            (crate::uncaged::EffortSubject::Effort, true) => {
+                                format!("No effort parameter is sent to {model}")
+                            }
+                            (crate::uncaged::EffortSubject::Effort, false) => {
+                                format!("Effort is sent to {model} again")
+                            }
+                            (crate::uncaged::EffortSubject::Reasoning, true) => {
+                                format!("Reasoning is no longer sent back to {model}")
+                            }
+                            (crate::uncaged::EffortSubject::Reasoning, false) => {
+                                format!("Reasoning is sent back to {model} again")
+                            }
+                        };
+                        self.show_toast(message, ctx);
+                    }
+                    Err(e) => self.show_toast(format!("Couldn't change it: {e}"), ctx),
                 }
                 ctx.notify();
             }

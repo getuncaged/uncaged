@@ -94,17 +94,23 @@ pub struct EffortView {
     pub held_back: bool,
     /// The connection is set to never send effort (#75).
     pub never_sent: bool,
-    /// The model rejected the effort parameter since its models were last refreshed, so
-    /// requests to it carry none (#76).
+    /// No level can be sent to this model in the connection's send style: the server
+    /// rejected every way of sending one (GH100 invariant 18a).
     pub rejected: bool,
+    /// The user chose **Don't send an effort parameter** for this model (GH100 invariant
+    /// 17).
+    pub dont_send: bool,
+    /// **Don't send** suggestions for this model (GH100 invariant 14b).
+    pub suggestions: Vec<EffortSuggestion>,
 }
 
 impl EffortView {
-    /// Whether the picker offers an effort menu: the model has known levels, and effort
-    /// is sent to it (not held back, the connection doesn't say never, and the model
-    /// hasn't rejected it).
+    /// Whether the picker offers an effort menu: the model has known levels, and the
+    /// connection sends effort (not held back by the replay gate, and not **Never
+    /// send**). Choosing a level, **Don't send** or a saved rejection never hides it
+    /// (GH100 invariant 17).
     pub fn offered(&self) -> bool {
-        !self.levels.is_empty() && !self.held_back && !self.never_sent && !self.rejected
+        !self.levels.is_empty() && !self.held_back && !self.never_sent
     }
 
     /// The label of a level value, or "Default" for `None`.
@@ -120,6 +126,58 @@ impl EffortView {
         }
     }
 }
+
+/// What a per-model **Don't send** control is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffortSubject {
+    Effort,
+    /// The reasoning sent back on later turns.
+    Reasoning,
+}
+
+/// A suggestion to set **Don't send** for a model, after trial retries that left that
+/// item out rescued two separate turns (GH100 invariant 14b).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffortSuggestion {
+    pub subject: EffortSubject,
+    /// "Two recent turns succeeded after retrying without the effort parameter."
+    pub text: String,
+    /// The same, short enough for the picker's menu.
+    pub menu_text: String,
+    /// The control it offers: "Don't send an effort parameter".
+    pub action_label: String,
+}
+
+/// Something that keeps effort or the reasoning out of a model's requests, as the editor
+/// shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WithheldNote {
+    pub text: String,
+    /// For a saved rejection, its position among the model's notes for **Try again**.
+    pub try_again: Option<usize>,
+}
+
+/// One model of a saved connection, as the editor's model inspector shows it (GH100
+/// invariant 15). Inspecting never changes which model requests use.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelEffortView {
+    pub model: String,
+    /// Its levels, as labels.
+    pub levels: Vec<String>,
+    /// **Send effort** is **Don't send**.
+    pub dont_send_effort: bool,
+    /// **Send reasoning back** is **Don't send**.
+    pub dont_send_reasoning: bool,
+    /// What keeps effort or the reasoning out, in order of precedence.
+    pub notes: Vec<WithheldNote>,
+    pub suggestions: Vec<EffortSuggestion>,
+}
+
+/// The label for **Don't send an effort parameter**.
+pub const DONT_SEND_EFFORT_LABEL: &str = "Don't send an effort parameter";
+
+/// The label for **Don't send reasoning back**.
+pub const DONT_SEND_REASONING_LABEL: &str = "Don't send reasoning back";
 
 /// How Default (send nothing) shows in the picker and editor.
 pub const DEFAULT_EFFORT_LABEL: &str = "Default";
@@ -299,11 +357,14 @@ mod imp {
     use std::collections::HashSet;
     use std::sync::{LazyLock, Mutex};
 
-    use uncaged_engine::EffortStyle;
+    use uncaged_engine::{
+        Control, EffortStyle, ModelEffort, Omission, RejectedItem, Rejection, Subject, Withheld,
+    };
 
     use super::{
         CatalogSection, ConnectionEdit, ConnectionView, DiscoveryView, EffortStyleOption,
-        EffortView, PresetView,
+        EffortSubject, EffortSuggestion, EffortView, ModelEffortView, PresetView, WithheldNote,
+        DONT_SEND_EFFORT_LABEL, DONT_SEND_REASONING_LABEL,
     };
 
     /// Connections whose models are being discovered in the background, so a burst of
@@ -389,10 +450,17 @@ mod imp {
             // The preset's models, then the ones the provider reported, and the current one.
             models: cache.models_for(c),
             cli_command: c.cli_command.clone(),
-            effort: effort_view_of(cache.effort_state(c)),
+            effort: {
+                let inspected = cache.inspect(c, &c.model);
+                EffortView {
+                    dont_send: inspected.controls.effort == Control::DontSend,
+                    suggestions: suggestions_of(&inspected),
+                    ..effort_view_of(cache.effort_state(c))
+                }
+            },
             manual_effort_levels: c.effort_levels.clone(),
             effort_style: c.effort_style.map(|style| style.key().to_string()),
-            effort_unsupported_models: cache.effort_unsupported_for(c),
+            effort_unsupported_models: cache.effort_unsendable_for(c),
             discovery: DiscoveryView {
                 last_success: status.last_success,
                 failure: status.failure.map(|(_, message)| message),
@@ -427,6 +495,216 @@ mod imp {
             held_back: state.held_back,
             never_sent: state.style == Some(EffortStyle::Never),
             rejected: state.rejected,
+            dont_send: false,
+            suggestions: Vec::new(),
+        }
+    }
+
+    /// The **Don't send** suggestions for an inspected model, except for what's already
+    /// set to **Don't send**.
+    pub(super) fn suggestions_of(inspected: &ModelEffort) -> Vec<EffortSuggestion> {
+        inspected
+            .suggestions
+            .iter()
+            .filter_map(|omission| match omission {
+                Omission::Effort { .. } if inspected.controls.effort.is_auto() => {
+                    Some(EffortSuggestion {
+                        subject: EffortSubject::Effort,
+                        text: "Two recent turns succeeded after retrying without the effort \
+                               parameter."
+                            .to_string(),
+                        menu_text: "Two turns needed effort left out".to_string(),
+                        action_label: DONT_SEND_EFFORT_LABEL.to_string(),
+                    })
+                }
+                Omission::Replay if inspected.controls.replay.is_auto() => Some(EffortSuggestion {
+                    subject: EffortSubject::Reasoning,
+                    text: "Two recent turns succeeded after retrying without sending reasoning \
+                           back."
+                        .to_string(),
+                    menu_text: "Two turns needed reasoning left out".to_string(),
+                    action_label: DONT_SEND_REASONING_LABEL.to_string(),
+                }),
+                Omission::Effort { .. } | Omission::Replay => None,
+            })
+            .collect()
+    }
+
+    /// When a rejection happened: "on Dec 1", or "this session" for one from behind a
+    /// router, kept only until the app quits.
+    pub(super) fn rejected_when(rejection: &Rejection) -> String {
+        if rejection.session {
+            return "this session".to_string();
+        }
+        format!("on {}", day_of(rejection.at))
+    }
+
+    /// A day in the local time zone, as "Dec 1".
+    pub(super) fn day_of(at: u64) -> String {
+        use chrono::TimeZone as _;
+        i64::try_from(at)
+            .ok()
+            .and_then(|at| chrono::Local.timestamp_opt(at, 0).single())
+            .map(|time| time.format("%b %-d").to_string())
+            .unwrap_or_else(|| "an earlier day".to_string())
+    }
+
+    /// The editor's note for one thing that keeps effort or the reasoning out
+    /// (GH100 invariants 14 and 18). `inspected` says what is sent instead.
+    pub(super) fn withheld_note(withheld: &Withheld, inspected: &ModelEffort) -> String {
+        let effort_blocked = inspected
+            .withheld
+            .iter()
+            .any(|w| matches!(w, Withheld::NeverSend | Withheld::DontSend(Subject::Effort)));
+        match withheld {
+            Withheld::NeverSend => {
+                "This connection never sends an effort parameter (Send effort as: Never)."
+                    .to_string()
+            }
+            Withheld::DontSend(Subject::Effort) => {
+                "You chose not to send an effort parameter to this model.".to_string()
+            }
+            Withheld::DontSend(Subject::Reasoning) => {
+                "You chose not to send this model's reasoning back.".to_string()
+            }
+            Withheld::ConversationDropped => {
+                "Some of this conversation's reasoning was refused, so it's no longer sent \
+                 back."
+                    .to_string()
+            }
+            Withheld::Rejected(rejection) => {
+                let when = rejected_when(rejection);
+                match &rejection.item {
+                    RejectedItem::EffortValue { value, .. } => {
+                        let level = uncaged_engine::effort_label(value);
+                        let mut note = format!(
+                            "This server rejected the {level} level for this model {when}."
+                        );
+                        if inspected.saved.as_deref() == Some(value.as_str()) && !effort_blocked {
+                            match &inspected.effective {
+                                Some(sent) => note.push_str(&format!(
+                                    " {} is sent instead.",
+                                    uncaged_engine::effort_label(sent)
+                                )),
+                                None => note.push_str(" No lower level is sent."),
+                            }
+                        }
+                        note
+                    }
+                    RejectedItem::EffortField { path } => format!(
+                        "This server doesn't accept `{path}` for this model (rejected {}). \
+                         Requests go out without it.",
+                        when.trim_start_matches("on ")
+                    ),
+                    RejectedItem::EffortShape { shape } => format!(
+                        "This server refused {} for this model (rejected {}). The level goes \
+                         out another way, if the model has one.",
+                        shape_label(*shape),
+                        when.trim_start_matches("on ")
+                    ),
+                    RejectedItem::ReplayField { path } => format!(
+                        "This server doesn't accept this model's reasoning being sent back as \
+                         `{}` (rejected {}). Requests go out without it.",
+                        path.trim_start_matches("messages[]."),
+                        when.trim_start_matches("on ")
+                    ),
+                }
+            }
+        }
+    }
+
+    fn shape_label(shape: uncaged_engine::EffortShape) -> &'static str {
+        use uncaged_engine::EffortShape;
+        match shape {
+            EffortShape::AdaptiveThinking => "adaptive thinking",
+            EffortShape::BudgetThinking => "a thinking budget",
+            EffortShape::DisabledThinking => "turning thinking off",
+            EffortShape::OutputConfigEffort => "output_config.effort",
+            EffortShape::ReasoningEffort => "reasoning_effort",
+            EffortShape::ReasoningObject => "the reasoning object",
+        }
+    }
+
+    /// The editor's view of `model` on saved connection `id`.
+    fn inspect(id: &str, model: &str) -> Option<ModelEffort> {
+        let roster = uncaged_engine::roster();
+        let conn = roster.connections.iter().find(|conn| conn.id == id)?;
+        Some(uncaged_engine::load_model_cache().inspect(conn, model))
+    }
+
+    pub(super) fn model_effort_view(inspected: &ModelEffort) -> ModelEffortView {
+        let mut rejections = 0;
+        let notes = inspected
+            .withheld
+            .iter()
+            .map(|withheld| WithheldNote {
+                text: withheld_note(withheld, inspected),
+                try_again: matches!(withheld, Withheld::Rejected(_)).then(|| {
+                    rejections += 1;
+                    rejections - 1
+                }),
+            })
+            .collect();
+        ModelEffortView {
+            model: inspected.model.clone(),
+            levels: inspected
+                .levels
+                .iter()
+                .map(|level| uncaged_engine::effort_label(level))
+                .collect(),
+            dont_send_effort: inspected.controls.effort == Control::DontSend,
+            dont_send_reasoning: inspected.controls.replay == Control::DontSend,
+            notes,
+            suggestions: suggestions_of(inspected),
+        }
+    }
+
+    /// `model` of saved connection `id`, as the editor's model inspector shows it.
+    pub fn model_effort(id: &str, model: &str) -> ModelEffortView {
+        inspect(id, model)
+            .map(|inspected| model_effort_view(&inspected))
+            .unwrap_or_default()
+    }
+
+    /// Set **Send effort** or **Send reasoning back** for `model` of connection `id`.
+    pub fn set_model_control(
+        id: &str,
+        model: &str,
+        subject: EffortSubject,
+        dont_send: bool,
+    ) -> Result<(), String> {
+        let subject = match subject {
+            EffortSubject::Effort => Subject::Effort,
+            EffortSubject::Reasoning => Subject::Reasoning,
+        };
+        let control = if dont_send {
+            Control::DontSend
+        } else {
+            Control::Auto
+        };
+        uncaged_engine::set_model_control(id, model, subject, control).map_err(|e| e.to_string())
+    }
+
+    /// **Try again** on the `index`th rejection the inspector shows for `model` of
+    /// connection `id`: the next request sends that item again.
+    pub fn try_again(id: &str, model: &str, index: usize) -> Result<(), String> {
+        let rejection = inspect(id, model).and_then(|inspected| {
+            inspected
+                .withheld
+                .into_iter()
+                .filter_map(|withheld| match withheld {
+                    Withheld::Rejected(rejection) => Some(rejection),
+                    Withheld::NeverSend | Withheld::DontSend(_) | Withheld::ConversationDropped => {
+                        None
+                    }
+                })
+                .nth(index)
+        });
+        match rejection {
+            Some(rejection) => uncaged_engine::forget_rejection(&rejection)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            None => Ok(()),
         }
     }
 
@@ -451,15 +729,7 @@ mod imp {
         let model = model.trim();
         let connection_id = connection_id.filter(|id| !id.is_empty());
         let discovered = connection_id
-            .map(|id| {
-                uncaged_engine::load_model_cache().effort_for(
-                    id,
-                    wire,
-                    base_url,
-                    model,
-                    EffortStyle::resolve(style.and_then(EffortStyle::from_key), preset, wire),
-                )
-            })
+            .map(|id| uncaged_engine::load_model_cache().effort_for(id, wire, base_url, model))
             .unwrap_or_default();
         effort_view_of(uncaged_engine::resolve_known_effort(
             &uncaged_engine::EffortInputs {
@@ -662,7 +932,7 @@ mod imp {
 mod imp {
     use super::{
         CatalogSection, ConnectionEdit, ConnectionView, DiscoveryView, EffortStyleOption,
-        EffortView,
+        EffortSubject, EffortView, ModelEffortView,
     };
 
     pub fn engine_active() -> bool {
@@ -732,6 +1002,20 @@ mod imp {
     pub fn refresh_models(_id: &str) -> Result<(), String> {
         Err("The local engine is not available on this build.".to_string())
     }
+    pub fn model_effort(_id: &str, _model: &str) -> ModelEffortView {
+        ModelEffortView::default()
+    }
+    pub fn set_model_control(
+        _id: &str,
+        _model: &str,
+        _subject: EffortSubject,
+        _dont_send: bool,
+    ) -> Result<(), String> {
+        Err("The local engine is not available on this build.".to_string())
+    }
+    pub fn try_again(_id: &str, _model: &str, _index: usize) -> Result<(), String> {
+        Err("The local engine is not available on this build.".to_string())
+    }
     pub fn discovery(_id: &str) -> DiscoveryView {
         DiscoveryView::default()
     }
@@ -739,8 +1023,9 @@ mod imp {
 
 pub use imp::{
     activate, add_configured, catalog_sections, connect, connections, discover_models, discovery,
-    effort_styles, effort_view, engine_active, format_effort_levels, parse_effort_levels,
-    preset_allows_multiple, preset_seed, refresh_models, remove, set_effort, set_model, update,
+    effort_styles, effort_view, engine_active, format_effort_levels, model_effort,
+    parse_effort_levels, preset_allows_multiple, preset_seed, refresh_models, remove, set_effort,
+    set_model, set_model_control, try_again, update,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]

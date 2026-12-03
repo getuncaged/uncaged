@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::retry::{self, Next, Omissions, Retrier, SentEffort, SentRequest, Wire};
 use super::sse::SseDecoder;
 use super::{Provider, ProviderEvent, StreamEnd, error_kind, next_turn, request_effort, with_note};
-use crate::effort::RequestEffort;
+use crate::effort::{self, ModelControls, RequestEffort, WithheldInputs};
 use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg};
 use crate::model_cache;
@@ -40,6 +40,8 @@ pub struct OpenAiProvider {
     /// The endpoint routes requests to upstreams it picks (OpenRouter), so
     /// what it rejects is kept for this run of the app only.
     pub router: bool,
+    /// The user's **Send effort** and **Send reasoning back** for `model`.
+    pub controls: ModelControls,
 }
 
 impl Provider for OpenAiProvider {
@@ -147,10 +149,14 @@ impl OpenAiProvider {
         };
         let discovered_router =
             model_cache::load().is_router(&model_cache::server_key(wire.key(), &self.base_url));
-        let mut retrier = Retrier::new(Omissions::saved(
-            &rejections::lookup(target),
-            Default::default(),
-        ));
+        // Chat Completions has no signed blocks for a conversation to drop.
+        let withheld = effort::withheld(&WithheldInputs {
+            style: Some(self.effort_style),
+            controls: self.controls,
+            rejections: &rejections::lookup(target),
+            conversation_dropped: false,
+        });
+        let mut retrier = Retrier::new(Omissions::from_withheld(&withheld, Default::default()));
         let turn = next_turn();
         let (mut body, mut sent) = self.build(&conversation, &retrier.omissions());
         loop {
