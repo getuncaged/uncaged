@@ -106,9 +106,13 @@ pub fn format_levels(levels: &[String]) -> String {
 }
 
 /// The level to send for a saved choice, given the levels the current model
-/// supports (product invariant 9):
+/// supports (GH46 product invariant 9, GH100 invariant 1d):
 /// - a supported choice is sent as it is (in the model's own spelling);
-/// - otherwise the highest supported level below it in the fixed order;
+/// - Off (`none`/`off`) resolves to the model's own Off, or nothing;
+/// - a choice that asks for reasoning never resolves to Off: it steps down to
+///   the highest supported level below it that still asks for reasoning. On a
+///   model whose only such level is the unranked on/off switch `on` (e.g.
+///   `off, on`), it resolves to `on`;
 /// - otherwise, or for Default, nothing.
 ///
 /// Unknown names only ever match exactly.
@@ -118,12 +122,26 @@ pub fn effective(saved: Option<&str>, levels: &[String]) -> Option<String> {
         return Some(saved);
     }
     let ceiling = rank(&saved)?;
-    levels
+    if ceiling == 0 {
+        return levels.iter().find(|level| rank(level) == Some(0)).cloned();
+    }
+    let stepped_down = levels
         .iter()
         .filter_map(|level| rank(level).map(|r| (r, level)))
-        .filter(|(r, _)| *r <= ceiling)
+        .filter(|(r, _)| (1..=ceiling).contains(r))
         .max_by_key(|(r, _)| *r)
-        .map(|(_, level)| level.clone())
+        .map(|(_, level)| level.clone());
+    stepped_down.or_else(|| only_switch_on(levels))
+}
+
+/// The model's `on` level when it's the only level that asks for reasoning
+/// (an on/off switch such as LM Studio's `off, on`).
+fn only_switch_on(levels: &[String]) -> Option<String> {
+    let mut positive = levels.iter().filter(|level| rank(level) != Some(0));
+    match (positive.next(), positive.next()) {
+        (Some(level), None) if level.eq_ignore_ascii_case("on") => Some(level.clone()),
+        _ => None,
+    }
 }
 
 /// Where a model's levels came from.
