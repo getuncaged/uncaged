@@ -14,7 +14,7 @@ use super::{
     with_note,
 };
 use crate::claude_thinking::ClaudeEffort;
-use crate::effort::RequestEffort;
+use crate::effort::{self, ModelControls, RequestEffort, WithheldInputs};
 use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg};
 use crate::model_cache;
@@ -41,6 +41,8 @@ pub struct AnthropicProvider {
     /// The conversation this turn belongs to: thinking blocks it dropped stay
     /// out ([`super::replay_fallback`]).
     pub conversation_id: String,
+    /// The user's **Send effort** and **Send reasoning back** for `model`.
+    pub controls: ModelControls,
 }
 
 impl Provider for AnthropicProvider {
@@ -158,10 +160,14 @@ impl AnthropicProvider {
         };
         let discovered_router =
             model_cache::load().is_router(&model_cache::server_key(wire.key(), &self.base_url));
-        let mut retrier = Retrier::new(Omissions::saved(
-            &rejections::lookup(target),
-            replay_fallback::dropped(&self.conversation_id),
-        ));
+        let dropped = replay_fallback::dropped(&self.conversation_id);
+        let withheld = effort::withheld(&WithheldInputs {
+            style: Some(self.effort_style),
+            controls: self.controls,
+            rejections: &rejections::lookup(target),
+            conversation_dropped: !dropped.is_empty(),
+        });
+        let mut retrier = Retrier::new(Omissions::from_withheld(&withheld, dropped));
         let turn = next_turn();
         let (mut body, mut sent) = self.build(&conversation, &retrier.omissions());
         loop {

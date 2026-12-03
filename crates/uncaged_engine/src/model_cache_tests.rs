@@ -111,7 +111,7 @@ fn a_failed_refresh_keeps_the_last_good_result() {
     );
     assert_eq!(
         cache
-            .effort_for("anthropic", "anthropic", "", "claude-x", None)
+            .effort_for("anthropic", "anthropic", "", "claude-x")
             .levels,
         Some(vec!["low".to_string(), "high".to_string()])
     );
@@ -145,8 +145,7 @@ fn results_from_another_server_are_ignored_and_dropped_on_failure() {
                 "custom",
                 "openai_compatible",
                 "http://localhost:8080/v1",
-                "old-model",
-                None
+                "old-model"
             )
             .levels,
         None
@@ -179,7 +178,7 @@ fn an_old_cache_keeps_its_models_and_drops_the_old_rejection_list() {
         vec![model("qwen", Some(&["low", "high"]))]
     );
     let conn = connection("lmstudio", "lmstudio", server, "qwen");
-    assert!(cache.effort_unsupported_for(&conn).is_empty());
+    assert!(cache.effort_unsendable_for(&conn).is_empty());
     assert!(!cache.effort_state(&conn).rejected);
 
     modify_at(&path, |_| {}).unwrap();
@@ -190,7 +189,7 @@ fn an_old_cache_keeps_its_models_and_drops_the_old_rejection_list() {
 
 #[test]
 fn only_a_rejected_effort_field_sends_a_model_without_effort() {
-    // The interim `rejected` (GH100 part 4) until part 5's controls.
+    // GH100 product invariant 18a.
     let server = "http://localhost:1234/v1";
     let conn = connection("lmstudio", "lmstudio", server, "qwen");
     let style = conn
@@ -229,24 +228,18 @@ fn only_a_rejected_effort_field_sends_a_model_without_effort() {
         !cache.effort_state(&conn).rejected,
         "a value or a reasoning field: other levels still go"
     );
-    assert!(cache.effort_unsupported_for(&conn).is_empty());
+    assert!(cache.effort_unsendable_for(&conn).is_empty());
 
     cache.record(Rejection::new(
         target,
         RejectedItem::EffortField { path: level_path },
     ));
     assert!(cache.effort_state(&conn).rejected);
-    assert_eq!(cache.effort_unsupported_for(&conn), ["qwen"]);
+    assert_eq!(cache.effort_unsendable_for(&conn), ["qwen"]);
+    let mut object_style = conn.clone();
+    object_style.effort_style = Some(EffortStyle::ReasoningObject);
     assert!(
-        !cache
-            .effort_for(
-                "lmstudio",
-                "openai_compatible",
-                server,
-                "qwen",
-                Some(EffortStyle::ReasoningObject)
-            )
-            .rejected,
+        !cache.inspect(&object_style, "qwen").unsendable,
         "another send style on the same URL is separate"
     );
 }
@@ -390,4 +383,110 @@ fn a_cli_agent_takes_its_advertised_levels_and_an_http_connection_its_discovered
         cache.effort_state(&codex).source,
         Some(crate::effort::LevelSource::Manual)
     );
+}
+
+fn record_for(cache: &mut ModelCache, conn: &Connection, style: &str, item: RejectedItem) {
+    let endpoint = rejections::endpoint_key(&conn.wire, &conn.base_url);
+    cache.record(Rejection::new(
+        Target {
+            endpoint: &endpoint,
+            wire: &conn.wire,
+            style: Some(style),
+            model: &conn.model,
+        },
+        item,
+    ));
+}
+
+#[test]
+fn inspecting_a_model_shows_the_level_sent_after_a_rejected_value() {
+    let mut conn = connection("lmstudio", "lmstudio", "http://localhost:1234/v1", "qwen");
+    conn.effort = Some("xhigh".into());
+    conn.effort_levels = vec!["low".into(), "high".into(), "xhigh".into()];
+    let mut cache = ModelCache::default();
+    record_for(
+        &mut cache,
+        &conn,
+        "reasoning_effort",
+        RejectedItem::EffortValue {
+            path: "reasoning_effort".into(),
+            value: "xhigh".into(),
+        },
+    );
+    let inspected = cache.inspect(&conn, "qwen");
+    assert_eq!(inspected.levels, ["low", "high", "xhigh"]);
+    assert_eq!(inspected.saved.as_deref(), Some("xhigh"));
+    assert_eq!(inspected.effective.as_deref(), Some("high"));
+    assert!(matches!(
+        inspected.withheld.as_slice(),
+        [Withheld::Rejected(_)]
+    ));
+    assert!(
+        !inspected.unsendable,
+        "a rejected value never earns the badge"
+    );
+    assert!(cache.effort_unsendable_for(&conn).is_empty());
+}
+
+#[test]
+fn on_anthropic_a_model_is_unsendable_only_when_no_shape_is_left() {
+    let conn = connection("anthropic", "anthropic", "", "claude-x");
+    let mut cache = ModelCache::default();
+    record_for(
+        &mut cache,
+        &conn,
+        "output_config",
+        RejectedItem::EffortShape {
+            shape: crate::claude_thinking::EffortShape::AdaptiveThinking,
+        },
+    );
+    assert!(
+        !cache.inspect(&conn, "claude-x").unsendable,
+        "output_config.effort is still left"
+    );
+    record_for(
+        &mut cache,
+        &conn,
+        "output_config",
+        RejectedItem::EffortField {
+            path: "output_config.effort".into(),
+        },
+    );
+    assert!(cache.inspect(&conn, "claude-x").unsendable);
+    assert_eq!(cache.effort_unsendable_for(&conn), ["claude-x"]);
+}
+
+#[test]
+fn a_suggestion_shows_after_two_rescued_turns_and_effort_ones_follow_the_style() {
+    // GH100 product invariant 14b.
+    let server = "http://gh107-suggest.test/v1";
+    let conn = connection("custom", "custom", server, "m");
+    let endpoint = rejections::endpoint_key("openai_compatible", server);
+    let target = Target {
+        endpoint: &endpoint,
+        wire: "openai_compatible",
+        style: Some("reasoning_effort"),
+        model: "m",
+    };
+    let effort = Omission::Effort {
+        style: "reasoning_effort".into(),
+    };
+    let cache = ModelCache::default();
+    rejections::credit(target, effort.clone(), 1);
+    rejections::credit(target, effort.clone(), 1);
+    assert!(
+        cache.inspect(&conn, "m").suggestions.is_empty(),
+        "two retries in one turn count once"
+    );
+    rejections::credit(target, effort.clone(), 2);
+    rejections::credit(target, Omission::Replay, 3);
+    rejections::credit(target, Omission::Replay, 4);
+    assert_eq!(
+        cache.inspect(&conn, "m").suggestions,
+        [effort, Omission::Replay]
+    );
+    // Another send style on the same URL: the reasoning one only.
+    let mut object = conn.clone();
+    object.effort_style = Some(EffortStyle::ReasoningObject);
+    assert_eq!(cache.inspect(&object, "m").suggestions, [Omission::Replay]);
 }

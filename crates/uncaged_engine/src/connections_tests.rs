@@ -58,6 +58,7 @@ fn usable_rules() {
         effort: None,
         effort_levels: vec![],
         effort_style: None,
+        model_controls: Default::default(),
         needs_key: false,
         local: true,
     };
@@ -80,6 +81,7 @@ fn usable_rules() {
         effort: None,
         effort_levels: vec![],
         effort_style: None,
+        model_controls: Default::default(),
         needs_key: true,
         local: false,
     };
@@ -107,6 +109,7 @@ fn to_provider_maps_each_wire() {
         effort: None,
         effort_levels: vec![],
         effort_style: None,
+        model_controls: Default::default(),
         needs_key: true,
         local: false,
     };
@@ -138,6 +141,7 @@ fn to_provider_maps_each_wire() {
         effort: None,
         effort_levels: vec![],
         effort_style: None,
+        model_controls: Default::default(),
         needs_key: false,
         local: true,
     };
@@ -164,6 +168,7 @@ fn cli_connection(preset: &str, command: &str, effort: Option<&str>) -> connecti
         effort: effort.map(str::to_string),
         effort_levels: vec![],
         effort_style: None,
+        model_controls: Default::default(),
         needs_key: false,
         local: true,
     }
@@ -369,6 +374,7 @@ fn seeds_roster_from_existing_engine_json() {
             effort_levels: None,
             effort: None,
             effort_style: None,
+            model_controls: Default::default(),
             label: Some("lmstudio".into()),
             router: false,
         },
@@ -1022,11 +1028,58 @@ fn a_rejection_goes_to_the_model_cache_and_never_to_the_roster() {
     assert_eq!(cache.rejections_for(target("gpt-4o")).count(), 1);
     assert_eq!(cache.rejections_for(target("gpt-5")).count(), 0);
     let conn = connections::load().get(&added.id).unwrap().clone();
-    assert!(cache.effort_state(&conn).rejected);
+    assert!(matches!(
+        cache.inspect(&conn, "gpt-4o").withheld.as_slice(),
+        [crate::effort::Withheld::Rejected(_)]
+    ));
     assert_eq!(
         std::fs::read(dir.join("connections.json")).unwrap(),
         roster_before
     );
+}
+
+#[test]
+fn the_picker_level_is_the_one_sent_after_a_rejected_value() {
+    // GH100 #107 review: XHigh rejected, High succeeds; the picker shows High.
+    let _guard = ENV_LOCK.lock().unwrap();
+    isolate();
+    let mut edit = custom_fields("vLLM", "http://gh107-xhigh.test/v1", "");
+    edit.effort = Some("xhigh".into());
+    edit.effort_levels = vec!["low".into(), "high".into(), "xhigh".into()];
+    let added = connections::add_configured("custom", edit).unwrap();
+    let conn = connections::load().get(&added.id).unwrap().clone();
+
+    let state = crate::model_cache::load().effort_state(&conn);
+    assert_eq!(state.effective.as_deref(), Some("xhigh"));
+    assert!(!state.adjusted);
+
+    let endpoint = crate::rejections::endpoint_key("openai_compatible", &conn.base_url);
+    crate::rejections::record(
+        crate::rejections::Rejection::new(
+            crate::rejections::Target {
+                endpoint: &endpoint,
+                wire: "openai_compatible",
+                style: Some("reasoning_effort"),
+                model: &conn.model,
+            },
+            crate::rejections::RejectedItem::EffortValue {
+                path: "reasoning_effort".into(),
+                value: "xhigh".into(),
+            },
+        ),
+        false,
+    );
+
+    let cache = crate::model_cache::load();
+    assert_eq!(
+        cache.inspect(&conn, &conn.model).effective.as_deref(),
+        Some("high"),
+        "what the provider sends"
+    );
+    let state = cache.effort_state(&conn);
+    assert_eq!(state.effective.as_deref(), Some("high"));
+    assert_eq!(state.saved.as_deref(), Some("xhigh"));
+    assert!(state.adjusted, "marked as not the level chosen");
 }
 
 #[test]
@@ -1044,6 +1097,7 @@ fn a_seeding_engine_json_keeps_a_style_that_differs_from_the_presets() {
             effort_levels: None,
             effort: None,
             effort_style: Some(EffortStyle::Never),
+            model_controls: Default::default(),
             label: None,
             router: false,
         },
@@ -1126,6 +1180,7 @@ fn an_http_connection_projects_its_choice_its_levels_and_the_level_for_earlier_v
         effort: Some("xhigh".into()),
         effort_levels: vec!["high".into(), "low".into()],
         effort_style: None,
+        model_controls: Default::default(),
         needs_key: true,
         local: false,
     };
@@ -1172,4 +1227,53 @@ fn an_openrouter_connection_projects_as_a_router() {
     );
     assert!(!router(preset("openai", config::OPENAI_DEFAULT_BASE_URL)));
     assert!(!router(preset("custom", "http://localhost:4000/v1")));
+}
+
+#[test]
+fn model_controls_round_trip_and_reach_the_provider_for_the_current_model() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let _dir = isolate();
+    let added = connections::add_configured(
+        "openai",
+        fields(
+            "OpenAI".into(),
+            "https://api.openai.com/v1".into(),
+            "gpt-5".into(),
+            Some("sk-test".into()),
+            vec![],
+        ),
+    )
+    .unwrap();
+    use crate::effort::{Control, Subject};
+    connections::set_model_control(&added.id, "gpt-5", Subject::Effort, Control::DontSend).unwrap();
+    connections::set_model_control(&added.id, "o3", Subject::Reasoning, Control::DontSend).unwrap();
+    let conn = connections::load().get(&added.id).unwrap().clone();
+    assert_eq!(conn.controls_for("gpt-5").effort, Control::DontSend);
+    assert_eq!(conn.controls_for("o3").replay, Control::DontSend);
+    assert!(
+        conn.controls_for("gpt-4o").is_auto(),
+        "a missing control is Auto"
+    );
+    let json = serde_json::to_value(&conn).unwrap();
+    assert_eq!(
+        json["model_controls"],
+        serde_json::json!({"gpt-5": {"effort": "dont_send"}, "o3": {"replay": "dont_send"}})
+    );
+    let provider = serde_json::to_value(conn.to_provider()).unwrap();
+    assert_eq!(
+        provider["model_controls"],
+        serde_json::json!({"effort": "dont_send"}),
+        "only the current model's"
+    );
+
+    // Back to Auto removes the entry.
+    connections::set_model_control(&added.id, "gpt-5", Subject::Effort, Control::Auto).unwrap();
+    let conn = connections::load().get(&added.id).unwrap().clone();
+    assert!(!conn.model_controls.contains_key("gpt-5"));
+    assert!(
+        serde_json::to_value(conn.to_provider())
+            .unwrap()
+            .get("model_controls")
+            .is_none()
+    );
 }

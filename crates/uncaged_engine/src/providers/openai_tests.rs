@@ -25,6 +25,7 @@ fn provider(base_url: &str, model: &str, effort: Option<&str>) -> OpenAiProvider
         effort: RequestEffort::exactly(effort),
         effort_style: EffortStyle::ReasoningEffort,
         router: false,
+        controls: Default::default(),
     }
 }
 
@@ -571,6 +572,7 @@ fn fake_provider(server: &FakeServer, model: &str) -> OpenAiProvider {
         effort: RequestEffort::exactly(Some("high")),
         effort_style: EffortStyle::ReasoningEffort,
         router: false,
+        controls: Default::default(),
     }
 }
 
@@ -1413,4 +1415,31 @@ async fn a_saved_rejection_leaves_its_item_out_at_its_own_endpoint_until_forgott
     assert!(rejections::forget(target, &item).unwrap());
     send(server.base_url.clone()).await;
     assert_eq!(server.requests()[2]["reasoning_effort"], "high");
+}
+
+#[tokio::test]
+async fn each_dont_send_control_leaves_out_only_its_own_item() {
+    use crate::effort::{Control, ModelControls};
+    let server = FakeServer::start(vec![(200, SAYS_DONE), (200, SAYS_DONE)]).await;
+    let no_effort = OpenAiProvider {
+        controls: ModelControls {
+            effort: Control::DontSend,
+            replay: Control::Auto,
+        },
+        ..fake_provider(&server, "gh107-controls")
+    };
+    run(&no_effort).await;
+    let no_reasoning = OpenAiProvider {
+        controls: ModelControls {
+            effort: Control::Auto,
+            replay: Control::DontSend,
+        },
+        ..fake_provider(&server, "gh107-controls")
+    };
+    run(&no_reasoning).await;
+    let requests = server.requests();
+    assert!(requests[0].get("reasoning_effort").is_none());
+    assert!(reasoning_content(&requests[0]).is_some());
+    assert_eq!(requests[1]["reasoning_effort"], "high");
+    assert_eq!(reasoning_content(&requests[1]), None);
 }

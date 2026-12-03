@@ -40,6 +40,9 @@ pub struct Rejection {
     pub item: RejectedItem,
     /// When it was recorded, in seconds since the Unix epoch.
     pub at: u64,
+    /// It came from behind a router and lasts for this run of the app only.
+    #[serde(skip)]
+    pub session: bool,
 }
 
 /// What was rejected.
@@ -97,6 +100,7 @@ impl Rejection {
             model: target.model.to_string(),
             item,
             at: model_cache::now(),
+            session: false,
         }
     }
 
@@ -166,8 +170,6 @@ impl ModelCache {
     }
 
     /// Remove the saved record of `item` at `target`. Whether there was one.
-    // **Try again** in the editor calls it from part 5 (#107).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn forget(&mut self, target: Target, item: &RejectedItem) -> bool {
         remove(&mut self.rejections, target, item)
     }
@@ -202,8 +204,9 @@ fn remove(list: &mut Vec<Rejection>, target: Target, item: &RejectedItem) -> boo
 
 /// Record `rejection`: in this run's list when it was `routed`, else in the
 /// model cache on disk.
-pub(crate) fn record(rejection: Rejection, routed: bool) {
+pub(crate) fn record(mut rejection: Rejection, routed: bool) {
     if routed {
+        rejection.session = true;
         upsert(&mut session(), rejection);
         return;
     }
@@ -232,10 +235,14 @@ pub fn lookup_in(cache: &ModelCache, target: Target) -> Vec<Rejection> {
     found
 }
 
+/// **Try again** on `rejection`: remove its record, saved or from this run,
+/// so the next request sends that item again. Whether there was one.
+pub fn forget_rejection(rejection: &Rejection) -> anyhow::Result<bool> {
+    forget(rejection.target(), &rejection.item)
+}
+
 /// Remove the record of `item` at `target`, saved or from this run (**Try
 /// again**). Whether there was one.
-// The editor's **Try again** calls it from part 5 (#107).
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn forget(target: Target, item: &RejectedItem) -> anyhow::Result<bool> {
     let from_session = remove(&mut session(), target, item);
     let saved = model_cache::modify_at(&model_cache::cache_path(), |cache| {
@@ -302,8 +309,6 @@ pub(crate) fn credit(target: Target, omission: Omission, turn: u64) {
 
 /// How many turns at `target` leaving out `omission` rescued. A suggestion
 /// shows from two.
-// The editor and picker show the suggestion from part 5 (#107).
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn rescued_turns(target: Target, omission: Omission) -> usize {
     suggestions()
         .get(&SuggestionKey::new(target, omission))

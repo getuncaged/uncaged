@@ -32,6 +32,7 @@ fn lmstudio_config() -> UncagedConfig {
             effort_levels: None,
             effort: None,
             effort_style: None,
+            model_controls: Default::default(),
             label: Some("lmstudio".to_string()),
             router: false,
         },

@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use serde_json::Value;
 
 use crate::claude_thinking::{EffortShape, covers};
+use crate::effort::{Subject, Withheld};
 use crate::rejections::{self, Omission, RejectedItem, Rejection, Target};
 
 /// The most retries one request gets.
@@ -770,13 +771,29 @@ impl Omissions {
     }
 
     /// What saved rejections and a conversation's dropped blocks leave out.
+    #[cfg(test)]
     pub(crate) fn saved(records: &[Rejection], dropped: HashSet<BlockId>) -> Self {
+        let withheld: Vec<Withheld> = records.iter().cloned().map(Withheld::Rejected).collect();
+        Self::from_withheld(&withheld, dropped)
+    }
+
+    /// What a request leaves out before any retry: everything [`withheld`]
+    /// lists, and the conversation's `dropped` blocks.
+    ///
+    /// [`withheld`]: crate::effort::withheld
+    pub(crate) fn from_withheld(withheld: &[Withheld], dropped: HashSet<BlockId>) -> Self {
         let mut omissions = Omissions {
             dropped_blocks: dropped,
             ..Default::default()
         };
-        for record in records {
-            omissions.add(&record.item);
+        for entry in withheld {
+            match entry {
+                // The style itself sends nothing.
+                Withheld::NeverSend | Withheld::ConversationDropped => {}
+                Withheld::DontSend(Subject::Effort) => omissions.omit_effort = true,
+                Withheld::DontSend(Subject::Reasoning) => omissions.omit_replay = true,
+                Withheld::Rejected(rejection) => omissions.add(&rejection.item),
+            }
         }
         omissions
     }

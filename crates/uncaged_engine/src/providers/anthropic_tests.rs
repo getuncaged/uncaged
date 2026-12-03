@@ -27,6 +27,7 @@ fn provider(model: &str, effort: Option<&str>) -> AnthropicProvider {
         effort_style: EffortStyle::OutputConfig,
         live_checks: replay_gate::LIVE_CHECKS,
         conversation_id: format!("conversation-{model}"),
+        controls: Default::default(),
     }
 }
 
@@ -687,6 +688,7 @@ fn fake_provider(server: &FakeServer, model: &str) -> AnthropicProvider {
         effort_style: EffortStyle::OutputConfig,
         live_checks: replay_gate::LIVE_CHECKS,
         conversation_id: format!("conversation-{model}"),
+        controls: Default::default(),
     }
 }
 

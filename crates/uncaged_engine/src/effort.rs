@@ -17,12 +17,15 @@
 //! Whether it's actually sent is decided later, where the request is built, by
 //! that style and the [replay gate](crate::replay_gate).
 
-use serde::{Deserialize, Deserializer};
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::catalog;
 use crate::claude_thinking::{self, ThinkingCaps, ThinkingMode};
 use crate::effort_style::EffortStyle;
+use crate::rejections::Rejection;
 use crate::replay_gate::{self, GateWire};
 
 /// The rank of a known level name, low to high. `none` and `off` both mean
@@ -333,6 +336,183 @@ fn gate_wire(wire: &str, base_url: &str) -> Option<GateWire> {
         "cli" => None,
         _ => Some(GateWire::openai_compatible(base_url)),
     }
+}
+
+/// The user's **Send effort** or **Send reasoning back** for one model (GH100
+/// product invariant 15). Deliberately not "Off", which is an effort level.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Control {
+    /// Send, subject to saved rejections.
+    #[default]
+    Auto,
+    DontSend,
+}
+
+impl Control {
+    pub fn is_auto(&self) -> bool {
+        *self == Control::Auto
+    }
+}
+
+/// What a per-model control is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Subject {
+    Effort,
+    /// The reasoning sent back on later turns.
+    Reasoning,
+}
+
+/// One model's controls. A missing control is **Auto** (invariant 19).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ModelControls {
+    #[serde(skip_serializing_if = "Control::is_auto")]
+    pub effort: Control,
+    #[serde(skip_serializing_if = "Control::is_auto")]
+    pub replay: Control,
+}
+
+impl ModelControls {
+    pub fn is_auto(&self) -> bool {
+        self.effort.is_auto() && self.replay.is_auto()
+    }
+
+    pub fn get(&self, subject: Subject) -> Control {
+        match subject {
+            Subject::Effort => self.effort,
+            Subject::Reasoning => self.replay,
+        }
+    }
+
+    pub fn set(&mut self, subject: Subject, control: Control) {
+        match subject {
+            Subject::Effort => self.effort = control,
+            Subject::Reasoning => self.replay = control,
+        }
+    }
+
+    /// Read one model's controls leniently: an unknown value is logged and is
+    /// **Auto** (invariant 22).
+    fn from_value(model: &str, value: &Value) -> Self {
+        let control = |key: &str| match &value[key] {
+            Value::Null => Control::Auto,
+            other => serde_json::from_value(other.clone()).unwrap_or_else(|_| {
+                tracing::warn!(
+                    "uncaged: ignoring {key} control {other} for {model}, which isn't auto or \
+                     dont_send"
+                );
+                Control::Auto
+            }),
+        };
+        ModelControls {
+            effort: control("effort"),
+            replay: control("replay"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelControls {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(ModelControls::from_value(
+            "the model",
+            &Value::deserialize(deserializer)?,
+        ))
+    }
+}
+
+/// Reads a connection's per-model controls leniently: an entry that isn't an
+/// object is logged and dropped, and **Auto** entries aren't kept.
+pub(crate) fn deserialize_model_controls<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, ModelControls>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    let Value::Object(entries) = value else {
+        if !value.is_null() {
+            tracing::warn!("uncaged: ignoring model_controls {value}, which isn't an object");
+        }
+        return Ok(BTreeMap::new());
+    };
+    Ok(entries
+        .iter()
+        .filter_map(|(model, controls)| {
+            if !controls.is_object() {
+                tracing::warn!("uncaged: ignoring the controls {controls} for {model}");
+                return None;
+            }
+            let controls = ModelControls::from_value(model, controls);
+            (!controls.is_auto()).then(|| (model.clone(), controls))
+        })
+        .collect())
+}
+
+/// Something that keeps effort or the reasoning out of a model's requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Withheld {
+    /// The connection's send style is **Never send** (effort only).
+    NeverSend,
+    /// The user chose **Don't send** for this model.
+    DontSend(Subject),
+    /// A saved rejection, or one from this run.
+    Rejected(Rejection),
+    /// This conversation's refused thinking blocks (reasoning only).
+    ConversationDropped,
+}
+
+impl Withheld {
+    /// What this keeps out.
+    pub fn subject(&self) -> Subject {
+        match self {
+            Withheld::NeverSend => Subject::Effort,
+            Withheld::DontSend(subject) => *subject,
+            Withheld::Rejected(rejection) if rejection.item.is_effort() => Subject::Effort,
+            Withheld::Rejected(_) | Withheld::ConversationDropped => Subject::Reasoning,
+        }
+    }
+}
+
+/// What [`withheld`] decides from.
+#[derive(Debug, Clone, Default)]
+pub struct WithheldInputs<'a> {
+    /// The connection's send style; `None` for a CLI agent.
+    pub style: Option<EffortStyle>,
+    pub controls: ModelControls,
+    /// The rejections that apply to the model's requests.
+    pub rejections: &'a [Rejection],
+    /// The conversation dropped some of its thinking blocks.
+    pub conversation_dropped: bool,
+}
+
+/// Everything that keeps effort or the reasoning out of a model's requests,
+/// in order of precedence (GH100 product invariant 16): for effort, **Never
+/// send**, **Don't send**, then saved rejections; for the reasoning, **Don't
+/// send**, saved rejections, then the conversation's dropped blocks. **Never
+/// send** doesn't affect the reasoning. The request builder and the editor
+/// both read it, so they never disagree.
+pub fn withheld(inputs: &WithheldInputs) -> Vec<Withheld> {
+    let mut out = Vec::new();
+    if inputs.style == Some(EffortStyle::Never) {
+        out.push(Withheld::NeverSend);
+    }
+    if !inputs.controls.effort.is_auto() {
+        out.push(Withheld::DontSend(Subject::Effort));
+    }
+    let rejected = |effort: bool| {
+        inputs
+            .rejections
+            .iter()
+            .filter(move |rejection| rejection.item.is_effort() == effort)
+            .cloned()
+            .map(Withheld::Rejected)
+    };
+    out.extend(rejected(true));
+    if !inputs.controls.replay.is_auto() {
+        out.push(Withheld::DontSend(Subject::Reasoning));
+    }
+    out.extend(rejected(false));
+    if inputs.conversation_dropped {
+        out.push(Withheld::ConversationDropped);
+    }
+    out
 }
 
 /// Reads a saved effort leniently: a string is a level name (blank is Default);

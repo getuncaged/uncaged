@@ -191,7 +191,8 @@ fn a_connection_set_to_never_send_offers_no_effort_menu() {
 }
 
 #[test]
-fn a_model_that_rejected_effort_gets_no_effort_menu() {
+fn a_model_that_rejected_effort_keeps_its_effort_menu() {
+    // GH100 invariant 17: a saved rejection no longer hides the menu.
     let mut view = effort_view(
         None,
         "anthropic",
@@ -204,7 +205,7 @@ fn a_model_that_rejected_effort_gets_no_effort_menu() {
     );
     assert!(view.offered());
     view.rejected = true;
-    assert!(!view.offered());
+    assert!(view.offered());
 }
 
 #[test]
@@ -280,4 +281,170 @@ fn another_cli_agent_has_no_levels_before_its_first_session() {
     );
     assert!(view.levels.is_empty());
     assert!(!view.offered());
+}
+
+fn rejection(item: uncaged_engine::RejectedItem, session: bool) -> uncaged_engine::Rejection {
+    uncaged_engine::Rejection {
+        endpoint: "https://api.openai.com/v1".into(),
+        wire: "openai_compatible".into(),
+        style: item.is_effort().then(|| "reasoning_effort".to_string()),
+        model: "gpt-5".into(),
+        item,
+        at: 1_764_590_400,
+        session,
+    }
+}
+
+fn inspected(withheld: Vec<uncaged_engine::Withheld>) -> uncaged_engine::ModelEffort {
+    uncaged_engine::ModelEffort {
+        model: "gpt-5".into(),
+        levels: vec!["low".into(), "high".into(), "xhigh".into()],
+        saved: Some("xhigh".into()),
+        effective: Some("high".into()),
+        withheld,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn each_withheld_item_has_a_note_with_when_it_happened() {
+    use uncaged_engine::{RejectedItem, Subject, Withheld};
+    let xhigh = rejection(
+        RejectedItem::EffortValue {
+            path: "reasoning_effort".into(),
+            value: "xhigh".into(),
+        },
+        false,
+    );
+    let replay = rejection(
+        RejectedItem::ReplayField {
+            path: "messages[].reasoning_content".into(),
+        },
+        true,
+    );
+    let day = super::imp::day_of(xhigh.at);
+    let model = inspected(vec![
+        Withheld::Rejected(xhigh.clone()),
+        Withheld::Rejected(replay.clone()),
+    ]);
+    let note = |withheld: &Withheld| super::imp::withheld_note(withheld, &model);
+    assert_eq!(
+        note(&Withheld::Rejected(xhigh.clone())),
+        format!(
+            "This server rejected the XHigh level for this model on {day}. High is sent instead."
+        )
+    );
+    assert_eq!(
+        note(&Withheld::Rejected(replay)),
+        "This server doesn't accept this model's reasoning being sent back as \
+         `reasoning_content` (rejected this session). Requests go out without it."
+    );
+    let field = rejection(
+        RejectedItem::EffortField {
+            path: "reasoning_effort".into(),
+        },
+        false,
+    );
+    assert!(note(&Withheld::Rejected(field)).contains(&format!("(rejected {day})")));
+    assert!(note(&Withheld::NeverSend).contains("never sends"));
+    assert!(note(&Withheld::DontSend(Subject::Effort)).contains("not to send an effort"));
+    assert!(note(&Withheld::DontSend(Subject::Reasoning)).contains("reasoning back"));
+
+    // With effort not sent at all, a value note doesn't claim a level is sent.
+    let blocked = inspected(vec![
+        Withheld::DontSend(Subject::Effort),
+        Withheld::Rejected(xhigh.clone()),
+    ]);
+    assert_eq!(
+        super::imp::withheld_note(&Withheld::Rejected(xhigh), &blocked),
+        format!("This server rejected the XHigh level for this model on {day}.")
+    );
+}
+
+#[test]
+fn the_inspector_numbers_only_rejections_for_try_again_and_drops_taken_suggestions() {
+    use uncaged_engine::{Control, ModelControls, Omission, RejectedItem, Subject, Withheld};
+    let mut model = inspected(vec![
+        Withheld::DontSend(Subject::Effort),
+        Withheld::Rejected(rejection(
+            RejectedItem::EffortField {
+                path: "reasoning_effort".into(),
+            },
+            false,
+        )),
+        Withheld::Rejected(rejection(
+            RejectedItem::ReplayField {
+                path: "messages[].reasoning".into(),
+            },
+            false,
+        )),
+    ]);
+    model.controls = ModelControls {
+        effort: Control::DontSend,
+        replay: Control::Auto,
+    };
+    model.suggestions = vec![
+        Omission::Effort {
+            style: "reasoning_effort".into(),
+        },
+        Omission::Replay,
+    ];
+    let view = super::imp::model_effort_view(&model);
+    let try_again: Vec<_> = view
+        .notes
+        .iter()
+        .map(|note| note.try_again.is_some())
+        .collect();
+    assert_eq!(try_again, [false, true, true]);
+    assert_ne!(
+        view.notes[1].try_again, view.notes[2].try_again,
+        "each rejection has its own identity"
+    );
+    assert_eq!(view.levels, ["Low", "High", "XHigh"]);
+    assert!(view.dont_send_effort && !view.dont_send_reasoning);
+    // Effort is already Don't send: only the reasoning suggestion is left.
+    assert_eq!(view.suggestions.len(), 1);
+    assert_eq!(view.suggestions[0].subject, EffortSubject::Reasoning);
+    assert_eq!(view.suggestions[0].action_label, DONT_SEND_REASONING_LABEL);
+}
+
+#[test]
+fn a_saved_rejection_or_dont_send_never_hides_the_picker_menu() {
+    let view = EffortView {
+        levels: vec![("high".into(), "High".into())],
+        rejected: true,
+        dont_send: true,
+        ..Default::default()
+    };
+    assert!(view.offered());
+    let never = EffortView {
+        never_sent: true,
+        ..view.clone()
+    };
+    assert!(!never.offered());
+}
+
+#[test]
+fn a_cli_agent_gets_no_dont_send_control_even_if_one_is_saved() {
+    // GH100 #107 review: the ACP provider takes its effort option whatever the
+    // per-model controls say, so the picker mustn't claim none is sent.
+    let conn: uncaged_engine::Connection = serde_json::from_value(serde_json::json!({
+        "id": "claude-code-conn",
+        "preset": "claude-code",
+        "label": "Claude Code",
+        "wire": "cli",
+        "model": "sonnet",
+        "cli_command": ["claude-code-acp"],
+        "effort": "high",
+        "model_controls": {"sonnet": {"effort": "dont_send", "replay": "dont_send"}},
+    }))
+    .unwrap();
+    assert_eq!(
+        conn.controls_for("sonnet").effort,
+        uncaged_engine::Control::DontSend,
+        "the saved control is read"
+    );
+    let view = super::imp::connection_view(&conn, None, &Default::default());
+    assert!(!view.effort.dont_send);
+    assert!(view.effort.suggestions.is_empty());
 }

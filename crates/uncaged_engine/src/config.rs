@@ -24,6 +24,7 @@ use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 
+use crate::effort::ModelControls;
 use crate::effort_style::EffortStyle;
 
 /// The default Anthropic API base. Uncaged only talks to the public
@@ -105,6 +106,10 @@ pub enum ProviderConfig {
             deserialize_with = "crate::effort_style::deserialize_style"
         )]
         effort_style: Option<EffortStyle>,
+        /// The user's **Send effort** and **Send reasoning back** for `model`
+        /// (GH100 product invariant 15). Missing: **Auto**.
+        #[serde(default, skip_serializing_if = "ModelControls::is_auto")]
+        model_controls: ModelControls,
     },
     /// Any OpenAI Chat Completions-compatible endpoint.
     #[serde(rename = "openai_compatible")]
@@ -161,6 +166,10 @@ pub enum ProviderConfig {
             deserialize_with = "crate::effort_style::deserialize_style"
         )]
         effort_style: Option<EffortStyle>,
+        /// The user's **Send effort** and **Send reasoning back** for `model`
+        /// (GH100 product invariant 15). Missing: **Auto**.
+        #[serde(default, skip_serializing_if = "ModelControls::is_auto")]
+        model_controls: ModelControls,
     },
     /// Delegate to a CLI agent over the Agent Client Protocol (stdio JSON-RPC).
     /// e.g. command = ["claude-code-acp"] or ["gemini", "--experimental-acp"].
@@ -363,6 +372,7 @@ fn read_env_config() -> Option<UncagedConfig> {
             effort_levels: None,
             effort: None,
             effort_style: None,
+            model_controls: ModelControls::default(),
         },
         "openai" | "openrouter" | "ollama" | "lmstudio" | "openai_compatible" => {
             let default_base = match provider.as_str() {
@@ -383,6 +393,7 @@ fn read_env_config() -> Option<UncagedConfig> {
                 effort_levels: None,
                 effort: None,
                 effort_style: None,
+                model_controls: ModelControls::default(),
             }
         }
         "acp" => {
