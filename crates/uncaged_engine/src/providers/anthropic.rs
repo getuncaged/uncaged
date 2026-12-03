@@ -7,15 +7,21 @@ use futures::channel::mpsc;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
 
+use super::retry::{self, Next, Omissions, ReplayedBlock, Retrier, SentEffort, SentRequest, Wire};
 use super::sse::SseDecoder;
-use super::{Provider, ProviderEvent, claude_effort, effort_fallback, replay_fallback};
+use super::{
+    Provider, ProviderEvent, StreamEnd, claude_effort, error_kind, next_turn, replay_fallback,
+    with_note,
+};
 use crate::claude_thinking::ClaudeEffort;
 use crate::effort::RequestEffort;
 use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg};
+use crate::model_cache;
 use crate::reasoning::{
     Reasoning, ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire,
 };
+use crate::rejections::{self, Target};
 use crate::replay_gate::LiveCheck;
 
 #[derive(Clone)]
@@ -32,6 +38,9 @@ pub struct AnthropicProvider {
     /// The replay gate's record of live checks:
     /// [`crate::replay_gate::LIVE_CHECKS`] outside tests.
     pub live_checks: &'static [LiveCheck],
+    /// The conversation this turn belongs to: thinking blocks it dropped stay
+    /// out ([`super::replay_fallback`]).
+    pub conversation_id: String,
 }
 
 impl Provider for AnthropicProvider {
@@ -51,12 +60,24 @@ impl AnthropicProvider {
     /// The Messages request body. `effort` is what to send for the level,
     /// already past the replay gate; `None` leaves the body as it was before
     /// effort.
+    #[cfg(test)]
     fn request_body(&self, conversation: &Conversation, effort: Option<&ClaudeEffort>) -> Value {
+        self.request_body_without(conversation, effort, &Omissions::default())
+    }
+
+    /// [`Self::request_body`], without the thinking blocks `omissions` leaves
+    /// out.
+    fn request_body_without(
+        &self,
+        conversation: &Conversation,
+        effort: Option<&ClaudeEffort>,
+        omissions: &Omissions,
+    ) -> Value {
         let mut body = json!({
             "model": self.model,
             "max_tokens": self.max_tokens,
             "system": conversation.system_prompt,
-            "messages": build_messages(&conversation.messages, &self.origin()),
+            "messages": build_messages(&conversation.messages, &self.origin(), omissions),
             "tools": build_tools(conversation),
             "stream": true,
         });
@@ -67,14 +88,40 @@ impl AnthropicProvider {
     }
 
     /// What this request carries for the configured level, if anything.
+    #[cfg(test)]
     fn effort(&self) -> Option<ClaudeEffort> {
+        self.effort_without(&Omissions::default())
+    }
+
+    /// What this request carries for the level, once `omissions` is applied.
+    fn effort_without(&self, omissions: &Omissions) -> Option<ClaudeEffort> {
         claude_effort(
-            self.effort.level().as_deref(),
+            &self.effort,
+            omissions,
             self.effort_style,
             &self.base_url,
             &self.model,
             self.live_checks,
         )
+    }
+
+    /// The request for `omissions`, and what it carries.
+    fn build(&self, conversation: &Conversation, omissions: &Omissions) -> (Value, SentRequest) {
+        let effort = self.effort_without(omissions);
+        let body = self.request_body_without(conversation, effort.as_ref(), omissions);
+        let sent = SentRequest {
+            effort: effort.map(|effort| SentEffort {
+                level: effort
+                    .level()
+                    .map(|(path, level)| (path, level.to_string())),
+                shape: Some(effort.shape()),
+                thinking_type: effort.thinking_type(),
+                paths: effort.fields().to_vec(),
+            }),
+            replay_fields: Vec::new(),
+            replayed_blocks: replayed_blocks_in(&body),
+        };
+        (body, sent)
     }
 
     /// Who produces this provider's reasoning, and so whose reasoning it
@@ -100,51 +147,83 @@ impl AnthropicProvider {
         conversation: Conversation,
         tx: &mpsc::UnboundedSender<ProviderEvent>,
     ) -> anyhow::Result<()> {
-        let effort = self.effort();
-        let mut body = self.request_body(&conversation, effort.as_ref());
-        if replay_fallback::known_rejected(&self.base_url, &self.model) {
-            strip_replay(&mut body);
-        }
-        let replayed = carries_replay(&body);
-
-        // At most one retry for each fallback, the replay one first: its
-        // error mentions `thinking`, which the effort check would also match.
-        let mut replay_retried = false;
-        let mut effort_retried = false;
-        let mut response = self.send(&body).await?;
-        while !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            if replayed
-                && !replay_retried
-                && replay_fallback::anthropic_rejects_replay(status, &text)
-            {
-                // A replayed thinking block was refused (preserved thinking's
-                // history check): send the history without any.
-                replay_fallback::remember_rejected(&self.base_url, &self.model);
-                strip_replay(&mut body);
-                replay_retried = true;
-            } else if effort.is_some()
-                && !effort_retried
-                && effort_fallback::rejects_effort(status, &text)
-            {
-                // The model doesn't take this effort setting: send it as
-                // before effort, without `thinking` or `output_config.effort`
-                // and with the configured `max_tokens`.
-                effort_fallback::remember_unsupported(&self.base_url, &self.model);
-                effort_fallback::strip_effort(&mut body);
-                body["max_tokens"] = json!(self.max_tokens);
-                effort_retried = true;
-            } else {
-                anyhow::bail!("Anthropic API error {status}: {text}");
+        let wire = Wire::Anthropic;
+        let endpoint = rejections::endpoint_key(wire.key(), &self.base_url);
+        let style = self.effort_style.key();
+        let target = Target {
+            endpoint: &endpoint,
+            wire: wire.key(),
+            style: Some(style),
+            model: &self.model,
+        };
+        let discovered_router =
+            model_cache::load().is_router(&model_cache::server_key(wire.key(), &self.base_url));
+        let mut retrier = Retrier::new(Omissions::saved(
+            &rejections::lookup(target),
+            replay_fallback::dropped(&self.conversation_id),
+        ));
+        let turn = next_turn();
+        let (mut body, mut sent) = self.build(&conversation, &retrier.omissions());
+        loop {
+            retrier.sending(body.clone());
+            let (status, kind, error_body, message) = match self.attempt(&body, tx).await? {
+                StreamEnd::Completed { confirmed } => {
+                    if confirmed {
+                        retrier.succeeded(target, &self.conversation_id, turn, Some(style));
+                    }
+                    return Ok(());
+                }
+                StreamEnd::Rejected {
+                    status,
+                    kind,
+                    body,
+                    message,
+                } => (status, kind, body, message),
+            };
+            if !retry::eligible(status, kind.as_deref()) {
+                anyhow::bail!("{message}");
             }
-            response = self.send(&body).await?;
+            let classified = retry::classify(wire, &error_body, &sent, &self.model);
+            // The Anthropic wire has no router preset.
+            let routed =
+                rejections::routed(false, discovered_router, retry::names_upstream(&error_body));
+            let trials = match retrier.on_failure(classified, routed, &sent) {
+                Next::Retry(trials) => trials,
+                Next::Stop { note } => return Err(with_note(message, note)),
+            };
+            let next = trials.into_iter().find_map(|trial| {
+                retrier.set_trial(trial);
+                let (body, sent) = self.build(&conversation, &retrier.omissions());
+                (!retrier.was_sent(&body)).then_some((body, sent))
+            });
+            match next {
+                Some(next) => (body, sent) = next,
+                None => anyhow::bail!("{message}"),
+            }
         }
+    }
 
+    /// Send one request and pass its stream on.
+    async fn attempt(
+        &self,
+        body: &Value,
+        tx: &mpsc::UnboundedSender<ProviderEvent>,
+    ) -> anyhow::Result<StreamEnd> {
+        let response = self.send(body).await?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Ok(StreamEnd::Rejected {
+                status: Some(status.as_u16()),
+                kind: error_kind(&text),
+                message: format!("Anthropic API error {status}: {text}"),
+                body: text,
+            });
+        }
         let mut decoder = SseDecoder::new();
         let mut stream = StreamState::new(self.origin());
         let mut bytes = response.bytes_stream();
-
+        let mut emitted = false;
         while let Some(chunk) = bytes.next().await {
             let chunk = chunk?;
             for payload in decoder.push(&chunk) {
@@ -152,17 +231,30 @@ impl AnthropicProvider {
                     continue;
                 };
                 let mut events = Vec::new();
-                let finished = stream.on_event(&event, &mut events);
+                let finished = stream.on_event(&event, &mut events)?;
+                emitted |= !events.is_empty();
                 for event in events {
                     let _ = tx.unbounded_send(event);
                 }
-                if finished? {
-                    return Ok(());
+                if let Some((kind, message)) = stream.error.take() {
+                    // Once output has started, an error ends the turn.
+                    if emitted {
+                        anyhow::bail!("{message}");
+                    }
+                    return Ok(StreamEnd::Rejected {
+                        status: None,
+                        kind,
+                        body: payload,
+                        message,
+                    });
+                }
+                if finished {
+                    return Ok(StreamEnd::Completed { confirmed: true });
                 }
             }
         }
-        let _ = tx.unbounded_send(ProviderEvent::Done);
-        Ok(())
+        // Only `message_stop` completes a message (product invariant 6c).
+        anyhow::bail!("the Anthropic stream ended early, before the message was complete")
     }
 }
 
@@ -172,6 +264,8 @@ struct StreamState {
     origin: ReasoningOrigin,
     /// The content blocks in progress, by index.
     blocks: HashMap<i64, Block>,
+    /// An `error` event arrived: its type and message.
+    error: Option<(Option<String>, String)>,
 }
 
 /// A content block in progress.
@@ -190,6 +284,7 @@ impl StreamState {
         Self {
             origin,
             blocks: HashMap::new(),
+            error: None,
         }
     }
 
@@ -313,12 +408,17 @@ impl StreamState {
                 return Ok(true);
             }
             Some("error") => {
-                let message = event
-                    .get("error")
+                let error = event.get("error");
+                let message = error
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
                     .unwrap_or("unknown Anthropic stream error");
-                anyhow::bail!("{message}");
+                let kind = error
+                    .and_then(|e| e.get("type"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                self.error = Some((kind, message.to_string()));
+                return Ok(true);
             }
             Some(_) | None => {}
         }
@@ -363,9 +463,26 @@ fn tool_id(id: &str) -> String {
 }
 
 /// The content block that sends `reasoning` back to `origin`, unchanged, or
-/// `None` if another model produced it (or it isn't an Anthropic block).
-fn reasoning_block(reasoning: &Reasoning, origin: &ReasoningOrigin) -> Option<Value> {
-    match reasoning.payload_for(origin)? {
+/// `None` if another model produced it (or it isn't an Anthropic block), or
+/// `omissions` leaves it out: all replayed reasoning, or this block.
+fn reasoning_block(
+    reasoning: &Reasoning,
+    origin: &ReasoningOrigin,
+    omissions: &Omissions,
+) -> Option<Value> {
+    if omissions.omit_replay {
+        return None;
+    }
+    let payload = reasoning.payload_for(origin)?;
+    let id = match payload {
+        ReasoningPayload::AnthropicThinking { signature } => replay_fallback::block_id(signature),
+        ReasoningPayload::AnthropicRedactedThinking { data } => replay_fallback::block_id(data),
+        ReasoningPayload::ChatCompletions { .. } => return None,
+    };
+    if omissions.dropped_blocks.contains(&id) {
+        return None;
+    }
+    match payload {
         ReasoningPayload::AnthropicThinking { signature } => Some(json!({
             "type": "thinking",
             "thinking": reasoning.text,
@@ -379,36 +496,37 @@ fn reasoning_block(reasoning: &Reasoning, origin: &ReasoningOrigin) -> Option<Va
     }
 }
 
-fn is_replayed_block(block: &Value) -> bool {
-    matches!(
-        block.get("type").and_then(Value::as_str),
-        Some("thinking" | "redacted_thinking")
-    )
-}
-
-/// Whether the request body sends thinking blocks back.
-fn carries_replay(body: &Value) -> bool {
-    body["messages"].as_array().is_some_and(|messages| {
-        messages.iter().any(|message| {
-            message["content"]
-                .as_array()
-                .is_some_and(|content| content.iter().any(is_replayed_block))
-        })
-    })
-}
-
-/// Removes every thinking and redacted thinking block from the request body,
-/// keeping text and tool calls. Removing all of them is always valid; the
-/// API rejects removing only some.
-fn strip_replay(body: &mut Value) {
-    let Some(messages) = body["messages"].as_array_mut() else {
-        return;
-    };
-    for message in messages {
-        if let Some(content) = message["content"].as_array_mut() {
-            content.retain(|block| !is_replayed_block(block));
+/// The replayed thinking blocks in a request body, in order, with where
+/// each sits.
+fn replayed_blocks_in(body: &Value) -> Vec<ReplayedBlock> {
+    let mut blocks = Vec::new();
+    for (message, entry) in body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        for (content, block) in entry["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let id = match block.get("type").and_then(Value::as_str) {
+                Some("thinking") => block["signature"].as_str(),
+                Some("redacted_thinking") => block["data"].as_str(),
+                Some(_) | None => None,
+            };
+            if let Some(id) = id {
+                blocks.push(ReplayedBlock {
+                    message,
+                    content,
+                    id: replay_fallback::block_id(id),
+                });
+            }
         }
     }
+    blocks
 }
 
 /// Lower neutral messages into Anthropic's role/content-block format, merging
@@ -417,7 +535,11 @@ fn strip_replay(body: &mut Value) {
 /// An assistant turn's thinking blocks go back with it, in the order and
 /// place the model produced them, when `origin` (this connection's model)
 /// produced them; blocks from another model are dropped.
-fn build_messages(messages: &[NeutralMsg], origin: &ReasoningOrigin) -> Vec<Value> {
+fn build_messages(
+    messages: &[NeutralMsg],
+    origin: &ReasoningOrigin,
+    omissions: &Omissions,
+) -> Vec<Value> {
     let mut out: Vec<(String, Vec<Value>)> = Vec::new();
 
     let mut push = |role: &str, mut blocks: Vec<Value>| {
@@ -450,14 +572,14 @@ fn build_messages(messages: &[NeutralMsg], origin: &ReasoningOrigin) -> Vec<Valu
                     reasoning
                         .iter()
                         .filter(move |r| r.after_tool_uses == position)
-                        .filter_map(|r| reasoning_block(r, origin))
+                        .filter_map(|r| reasoning_block(r, origin, omissions))
                 };
                 // Before the first tool call, thinking keeps its place around
                 // the text too.
                 let mut blocks: Vec<Value> = reasoning
                     .iter()
                     .filter(|r| r.after_tool_uses == 0 && !r.after_text)
-                    .filter_map(|r| reasoning_block(r, origin))
+                    .filter_map(|r| reasoning_block(r, origin, omissions))
                     .collect();
                 if let Some(text) = text {
                     blocks.push(json!({ "type": "text", "text": text }));
@@ -466,7 +588,7 @@ fn build_messages(messages: &[NeutralMsg], origin: &ReasoningOrigin) -> Vec<Valu
                     reasoning
                         .iter()
                         .filter(|r| r.after_tool_uses == 0 && r.after_text)
-                        .filter_map(|r| reasoning_block(r, origin)),
+                        .filter_map(|r| reasoning_block(r, origin, omissions)),
                 );
                 for (position, call) in tool_uses.iter().enumerate() {
                     if position > 0 {
@@ -484,7 +606,7 @@ fn build_messages(messages: &[NeutralMsg], origin: &ReasoningOrigin) -> Vec<Valu
                     reasoning
                         .iter()
                         .filter(|r| r.after_tool_uses > 0 && r.after_tool_uses >= tool_uses.len())
-                        .filter_map(|r| reasoning_block(r, origin)),
+                        .filter_map(|r| reasoning_block(r, origin, omissions)),
                 );
                 push("assistant", blocks);
             }

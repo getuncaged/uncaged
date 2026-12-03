@@ -13,12 +13,9 @@
 //! clearing. Records are cleared only by a successful **Refresh models** on
 //! their endpoint ([`clear_endpoint`]) or one at a time ([`forget`]); a
 //! successful request or a background discovery never clears them (13).
-//!
-//! The request path records and reads them from #106 (GH100 part 4) on, and the
-//! editor shows them from #107 (part 5).
-#![cfg_attr(not(test), allow(dead_code))]
 
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
 
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -169,6 +166,8 @@ impl ModelCache {
     }
 
     /// Remove the saved record of `item` at `target`. Whether there was one.
+    // **Try again** in the editor calls it from part 5 (#107).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn forget(&mut self, target: Target, item: &RejectedItem) -> bool {
         remove(&mut self.rejections, target, item)
     }
@@ -235,6 +234,8 @@ pub fn lookup_in(cache: &ModelCache, target: Target) -> Vec<Rejection> {
 
 /// Remove the record of `item` at `target`, saved or from this run (**Try
 /// again**). Whether there was one.
+// The editor's **Try again** calls it from part 5 (#107).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn forget(target: Target, item: &RejectedItem) -> anyhow::Result<bool> {
     let from_session = remove(&mut session(), target, item);
     let saved = model_cache::modify_at(&model_cache::cache_path(), |cache| {
@@ -248,6 +249,65 @@ pub fn forget(target: Target, item: &RejectedItem) -> anyhow::Result<bool> {
 pub(crate) fn clear_endpoint(cache_path: &std::path::Path, endpoint: &str) -> anyhow::Result<()> {
     session().retain(|rejection| rejection.endpoint != endpoint);
     model_cache::modify_at(cache_path, |cache| cache.clear_endpoint(endpoint))
+}
+
+/// What a trial retry left out to rescue a turn, for the **Don't send**
+/// suggestion (GH100 product invariant 14b). Not a rejection: nothing is
+/// recorded, and it lasts for this run of the app only.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Omission {
+    /// Effort, in one send style.
+    Effort { style: String },
+    /// The reasoning sent back.
+    Replay,
+}
+
+/// Which suggestion a rescued turn counts toward.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SuggestionKey {
+    endpoint: String,
+    wire: String,
+    model: String,
+    omission: Omission,
+}
+
+impl SuggestionKey {
+    fn new(target: Target, omission: Omission) -> Self {
+        SuggestionKey {
+            endpoint: target.endpoint.to_string(),
+            wire: target.wire.to_string(),
+            model: target.model.to_string(),
+            omission,
+        }
+    }
+}
+
+/// The turns each suggestion's trial rescued, for this run of the app.
+static SUGGESTIONS: LazyLock<Mutex<HashMap<SuggestionKey, HashSet<u64>>>> =
+    LazyLock::new(Default::default);
+
+fn suggestions() -> std::sync::MutexGuard<'static, HashMap<SuggestionKey, HashSet<u64>>> {
+    SUGGESTIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A trial that left out exactly `omission` rescued `turn` at `target`.
+pub(crate) fn credit(target: Target, omission: Omission, turn: u64) {
+    suggestions()
+        .entry(SuggestionKey::new(target, omission))
+        .or_default()
+        .insert(turn);
+}
+
+/// How many turns at `target` leaving out `omission` rescued. A suggestion
+/// shows from two.
+// The editor and picker show the suggestion from part 5 (#107).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn rescued_turns(target: Target, omission: Omission) -> usize {
+    suggestions()
+        .get(&SuggestionKey::new(target, omission))
+        .map_or(0, HashSet::len)
 }
 
 /// Forget this run's records for `endpoint`, as a restart does (only that

@@ -184,8 +184,22 @@ impl RequestEffort {
 
     /// The level this request carries before the send style, recorded
     /// rejections and the replay gate are applied.
+    #[cfg(test)]
     pub fn level(&self) -> Option<String> {
-        effective(self.choice.as_deref(), &self.levels)
+        self.level_without(&[])
+    }
+
+    /// The level once the `rejected` values are taken off the model's levels:
+    /// the next lower one that still asks for reasoning, or nothing (GH100
+    /// product invariant 7).
+    pub fn level_without(&self, rejected: &[String]) -> Option<String> {
+        let levels: Vec<String> = self
+            .levels
+            .iter()
+            .filter(|level| !rejected.contains(level))
+            .cloned()
+            .collect();
+        effective(self.choice.as_deref(), &levels)
     }
 }
 

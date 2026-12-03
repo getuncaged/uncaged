@@ -143,7 +143,6 @@ fn an_old_cache_loads_without_records_and_a_newer_one_keeps_them() {
         r#"{"connections": {"c": {"server": "http://x.test/v1", "effort_unsupported": ["m"]}}}"#;
     let cache: ModelCache = serde_json::from_str(old).unwrap();
     assert!(cache.rejections.is_empty());
-    assert_eq!(cache.connections["c"].effort_unsupported, ["m"]);
     assert!(!cache.connections["c"].router);
     // No records: nothing new is written.
     let json = serde_json::to_value(&cache).unwrap();

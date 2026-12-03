@@ -1,0 +1,571 @@
+use serde_json::json;
+
+use super::*;
+
+/// A Chat Completions request that sent `reasoning_effort: high` and
+/// `reasoning_content` back.
+fn chat_sent() -> SentRequest {
+    SentRequest {
+        effort: Some(SentEffort {
+            level: Some(("reasoning_effort", "high".into())),
+            shape: None,
+            thinking_type: None,
+            paths: vec!["reasoning_effort"],
+        }),
+        replay_fields: vec!["messages[].reasoning_content".into()],
+        replayed_blocks: Vec::new(),
+    }
+}
+
+/// OpenRouter's `reasoning: {effort: high}` object, with `replay` sent back.
+fn object_sent(replay: &[&str]) -> SentRequest {
+    SentRequest {
+        effort: Some(SentEffort {
+            level: Some(("reasoning.effort", "high".into())),
+            shape: None,
+            thinking_type: None,
+            paths: vec!["reasoning", "reasoning.effort"],
+        }),
+        replay_fields: replay.iter().map(|path| path.to_string()).collect(),
+        replayed_blocks: Vec::new(),
+    }
+}
+
+fn block(message: usize, content: usize, id: BlockId) -> ReplayedBlock {
+    ReplayedBlock {
+        message,
+        content,
+        id,
+    }
+}
+
+/// An Anthropic request that sent `effort` and replayed three blocks.
+fn anthropic_sent(effort: ClaudeEffortFor) -> SentRequest {
+    let effort = match effort {
+        ClaudeEffortFor::Adaptive => crate::claude_thinking::ClaudeEffort::Adaptive("high".into()),
+        ClaudeEffortFor::Budget => crate::claude_thinking::ClaudeEffort::Budget(4096),
+        ClaudeEffortFor::OutputConfig => {
+            crate::claude_thinking::ClaudeEffort::OutputConfig("high".into())
+        }
+        ClaudeEffortFor::Disabled => crate::claude_thinking::ClaudeEffort::Disabled,
+    };
+    SentRequest {
+        effort: Some(SentEffort {
+            level: effort
+                .level()
+                .map(|(path, level)| (path, level.to_string())),
+            shape: Some(effort.shape()),
+            thinking_type: effort.thinking_type(),
+            paths: effort.fields().to_vec(),
+        }),
+        replay_fields: Vec::new(),
+        replayed_blocks: vec![block(1, 0, 11), block(3, 0, 22), block(5, 1, 33)],
+    }
+}
+
+enum ClaudeEffortFor {
+    Adaptive,
+    Budget,
+    OutputConfig,
+    Disabled,
+}
+
+fn chat(body: &str) -> Classified {
+    classify(Wire::ChatCompletions, body, &chat_sent(), "qwq-32b")
+}
+
+fn anthropic(effort: ClaudeEffortFor, body: &str) -> Classified {
+    classify(Wire::Anthropic, body, &anthropic_sent(effort), "claude-x")
+}
+
+fn openai_error(message: &str) -> String {
+    json!({"error": {"message": message, "type": "invalid_request_error"}}).to_string()
+}
+
+fn anthropic_error(message: &str) -> String {
+    json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}})
+        .to_string()
+}
+
+fn field(path: &str) -> Classified {
+    Classified::UnsupportedField { path: path.into() }
+}
+
+#[test]
+fn only_validation_failures_are_eligible() {
+    assert!(eligible(Some(400), None));
+    assert!(eligible(Some(422), None));
+    assert!(eligible(None, Some("invalid_request_error")));
+    assert!(!eligible(Some(429), None));
+    assert!(!eligible(Some(500), Some("api_error")));
+    assert!(!eligible(None, Some("overloaded_error")));
+    assert!(!eligible(None, None));
+}
+
+#[test]
+fn a_signature_error_is_binding_whatever_field_it_names() {
+    let signature = "messages.3.content.0: Invalid `signature` in `thinking` block";
+    assert_eq!(
+        anthropic(ClaudeEffortFor::Adaptive, &anthropic_error(signature)),
+        Classified::Binding {
+            blocks: vec![22, 33]
+        },
+        "the first invalid block and every later one"
+    );
+    // GH100 success 5u: a proxy adding `error.param: "thinking"`.
+    let with_param = json!({"error": {
+        "type": "invalid_request_error",
+        "message": "Invalid `signature` in `thinking` block",
+        "param": "thinking",
+    }})
+    .to_string();
+    assert_eq!(
+        anthropic(ClaudeEffortFor::Adaptive, &with_param),
+        Classified::Binding {
+            blocks: vec![11, 22, 33]
+        },
+        "no block named: all of them"
+    );
+    let bound = "The thinking block is bound to a different conversation";
+    assert!(matches!(
+        anthropic(ClaudeEffortFor::OutputConfig, &anthropic_error(bound)),
+        Classified::Binding { .. }
+    ));
+    // Without replayed blocks there's nothing to bind.
+    let mut sent = anthropic_sent(ClaudeEffortFor::Adaptive);
+    sent.replayed_blocks.clear();
+    assert_ne!(
+        classify(
+            Wire::Anthropic,
+            &anthropic_error(signature),
+            &sent,
+            "claude-x"
+        ),
+        Classified::Binding { blocks: vec![] }
+    );
+}
+
+#[test]
+fn errors_about_the_whole_request_are_shown() {
+    assert_eq!(
+        anthropic(
+            ClaudeEffortFor::Adaptive,
+            &anthropic_error("prompt is too long: 210000 tokens > 200000 maximum")
+        ),
+        Classified::Unrelated
+    );
+    let too_long = json!({"error": {
+        "message": "This model's maximum context length is 128000 tokens",
+        "code": "context_length_exceeded",
+        "param": "messages",
+    }})
+    .to_string();
+    assert_eq!(chat(&too_long), Classified::Unrelated);
+    assert_eq!(
+        chat(&openai_error("The response was filtered: content_filter")),
+        Classified::Unrelated
+    );
+}
+
+#[test]
+fn a_missing_field_is_never_blamed_on_what_was_sent() {
+    let kimi = "thinking is enabled but reasoning_content is missing in assistant tool call message at index 2";
+    assert_eq!(
+        chat(&openai_error(kimi)),
+        Classified::MissingRequired { reasoning: true }
+    );
+    assert_eq!(
+        chat(&openai_error("messages: at least one message is required")),
+        Classified::MissingRequired { reasoning: false }
+    );
+    let pydantic = json!({"detail": [{
+        "loc": ["body", "messages", 2, "reasoning_content"],
+        "msg": "Field required",
+        "type": "missing",
+    }]})
+    .to_string();
+    assert_eq!(
+        chat(&pydantic),
+        Classified::MissingRequired { reasoning: true }
+    );
+}
+
+#[test]
+fn a_constraint_between_values_is_unnamed() {
+    assert_eq!(
+        anthropic(
+            ClaudeEffortFor::Budget,
+            &anthropic_error("`max_tokens` must be greater than `thinking.budget_tokens`")
+        ),
+        Classified::Unnamed
+    );
+}
+
+#[test]
+fn a_refused_level_value_is_that_value_never_the_field() {
+    let openai = "Unsupported value: 'reasoning_effort' does not support 'high' with this model. Supported values are: 'low' and 'medium'.";
+    let value = Classified::InvalidValue {
+        path: "reasoning_effort".into(),
+        value: "high".into(),
+    };
+    assert_eq!(chat(&openai_error(openai)), value);
+    let coded = json!({"error": {
+        "message": "Invalid value for reasoning_effort",
+        "code": "unsupported_value",
+        "param": "reasoning_effort",
+    }})
+    .to_string();
+    assert_eq!(chat(&coded), value);
+    let pydantic = json!({"detail": [{
+        "loc": ["body", "reasoning_effort"],
+        "msg": "Input should be 'low' or 'medium'",
+        "type": "literal_error",
+        "input": "high",
+    }]})
+    .to_string();
+    assert_eq!(chat(&pydantic), value);
+    // On OpenRouter's object, at `reasoning.effort`.
+    assert_eq!(
+        classify(
+            Wire::ChatCompletions,
+            &openai_error("Invalid value 'high' for reasoning.effort"),
+            &object_sent(&[]),
+            "m",
+        ),
+        Classified::InvalidValue {
+            path: "reasoning.effort".into(),
+            value: "high".into(),
+        }
+    );
+}
+
+#[test]
+fn a_refused_thinking_type_rejects_that_shape() {
+    assert_eq!(
+        anthropic(
+            ClaudeEffortFor::Adaptive,
+            &anthropic_error("thinking.type: adaptive thinking is not supported on this model")
+        ),
+        Classified::ShapeRejected(EffortShape::AdaptiveThinking)
+    );
+    assert_eq!(
+        anthropic(
+            ClaudeEffortFor::Disabled,
+            &anthropic_error("thinking.type: disabled is not supported for this model")
+        ),
+        Classified::ShapeRejected(EffortShape::DisabledThinking)
+    );
+    let pydantic = json!({"detail": [{
+        "loc": ["body", "thinking", "type"],
+        "msg": "Input should be 'enabled' or 'disabled'",
+        "type": "literal_error",
+    }]})
+    .to_string();
+    assert_eq!(
+        anthropic(ClaudeEffortFor::Adaptive, &pydantic),
+        Classified::ShapeRejected(EffortShape::AdaptiveThinking)
+    );
+    assert_eq!(
+        anthropic(
+            ClaudeEffortFor::Adaptive,
+            &anthropic_error("thinking.type: Input should be 'enabled' or 'disabled'")
+        ),
+        Classified::ShapeRejected(EffortShape::AdaptiveThinking)
+    );
+}
+
+#[test]
+fn an_unknown_field_that_was_sent_is_rejected_by_its_path() {
+    assert_eq!(
+        chat(&openai_error(
+            "Unrecognized request argument supplied: reasoning_content"
+        )),
+        field("messages[].reasoning_content")
+    );
+    assert_eq!(
+        chat(&openai_error(
+            "reasoning_effort is not supported with this model"
+        )),
+        field("reasoning_effort")
+    );
+    let openrouter =
+        r#"{"error":{"message":"Unrecognized request argument supplied: reasoning","code":400}}"#;
+    assert_eq!(
+        classify(Wire::ChatCompletions, openrouter, &object_sent(&[]), "m"),
+        field("reasoning"),
+        "the object's name rejects the whole object"
+    );
+    assert_eq!(
+        anthropic(
+            ClaudeEffortFor::OutputConfig,
+            &anthropic_error(
+                "output_config.effort: This model does not support the effort parameter."
+            )
+        ),
+        field("output_config.effort")
+    );
+    assert_eq!(
+        anthropic(
+            ClaudeEffortFor::Adaptive,
+            &anthropic_error("thinking: Extra inputs are not permitted")
+        ),
+        field("thinking"),
+        "an extra `thinking` is a field, not a refused shape"
+    );
+    let pydantic = json!({"detail": [{
+        "loc": ["body", "messages", 2, "reasoning_content"],
+        "msg": "Extra inputs are not permitted",
+        "type": "extra_forbidden",
+    }]})
+    .to_string();
+    assert_eq!(chat(&pydantic), field("messages[].reasoning_content"));
+    let coded = json!({"error": {
+        "message": "Unknown parameter: 'reasoning_effort'.",
+        "code": "unknown_parameter",
+        "param": "reasoning_effort",
+    }})
+    .to_string();
+    assert_eq!(chat(&coded), field("reasoning_effort"));
+}
+
+#[test]
+fn only_identifiers_name_fields_and_ambiguous_names_are_unnamed() {
+    // `reasoning` is both the object and `messages[].reasoning`.
+    let both = object_sent(&["messages[].reasoning"]);
+    assert_eq!(
+        classify(
+            Wire::ChatCompletions,
+            &openai_error("Unrecognized request argument supplied: reasoning"),
+            &both,
+            "m",
+        ),
+        Classified::Unnamed
+    );
+    // Prose names no field.
+    assert_eq!(
+        chat(&openai_error(
+            "This model does not support reasoning effort"
+        )),
+        Classified::Unnamed
+    );
+    // The field named, but no reason next to it.
+    assert_eq!(
+        chat(&openai_error(
+            "reasoning_effort is only supported on reasoning models"
+        )),
+        Classified::Unnamed
+    );
+    assert_eq!(chat(&openai_error("Bad request")), Classified::Unnamed);
+    // Ollama names the model, not a field.
+    assert_eq!(
+        classify(
+            Wire::ChatCompletions,
+            &openai_error("\"llama3.2\" does not support thinking"),
+            &chat_sent(),
+            "llama3.2",
+        ),
+        Classified::Unnamed
+    );
+}
+
+#[test]
+fn an_error_about_something_not_sent_changes_nothing() {
+    assert_eq!(
+        anthropic(
+            ClaudeEffortFor::Adaptive,
+            &anthropic_error("max_tokens: must be at most 128000")
+        ),
+        Classified::Unrelated
+    );
+    let elsewhere = json!({"detail": [{
+        "loc": ["body", "messages", 0, "content"],
+        "msg": "Input should be a valid string",
+        "type": "string_type",
+    }]})
+    .to_string();
+    assert_eq!(chat(&elsewhere), Classified::Unrelated);
+    assert_eq!(
+        chat(&openai_error(
+            "Unrecognized request argument supplied: top_k"
+        )),
+        Classified::Unrelated
+    );
+}
+
+#[test]
+fn an_error_names_its_upstream_only_with_a_provider_name() {
+    assert!(names_upstream(
+        r#"{"error":{"message":"x","metadata":{"provider_name":"DeepInfra"}}}"#
+    ));
+    assert!(!names_upstream(
+        r#"{"error":{"message":"x","metadata":{}}}"#
+    ));
+    assert!(!names_upstream("not json"));
+}
+
+fn fresh() -> Retrier {
+    let mut retrier = Retrier::new(Omissions::default());
+    retrier.sending(json!(0));
+    retrier
+}
+
+#[test]
+fn a_rejected_value_steps_down_and_the_last_retry_leaves_effort_out() {
+    let mut retrier = fresh();
+    let sent = chat_sent();
+    let xhigh = Classified::InvalidValue {
+        path: "reasoning_effort".into(),
+        value: "xhigh".into(),
+    };
+    assert_eq!(
+        retrier.on_failure(xhigh, false, &sent),
+        Next::Retry(vec![Trial::None])
+    );
+    retrier.sending(json!(1));
+    assert_eq!(retrier.omissions().values, ["xhigh"]);
+    assert!(!retrier.omissions().omit_effort);
+
+    let high = Classified::InvalidValue {
+        path: "reasoning_effort".into(),
+        value: "high".into(),
+    };
+    assert_eq!(
+        retrier.on_failure(high, false, &sent),
+        Next::Retry(vec![Trial::LastAfterValue])
+    );
+    retrier.set_trial(Trial::LastAfterValue);
+    retrier.sending(json!(2));
+    let omissions = retrier.omissions();
+    assert_eq!(omissions.values, ["xhigh", "high"]);
+    assert!(omissions.omit_effort);
+    assert!(!omissions.omit_replay, "the reasoning stays");
+    assert_eq!(
+        retrier.on_failure(Classified::Unnamed, false, &sent),
+        Next::Stop { note: None },
+        "two retries at most"
+    );
+}
+
+#[test]
+fn a_trial_is_never_carried_into_the_next_retry() {
+    // GH100 success 5v: an unnamed error's trial, then a classified error.
+    let mut retrier = fresh();
+    let sent = chat_sent();
+    assert_eq!(
+        retrier.on_failure(Classified::Unnamed, false, &sent),
+        Next::Retry(vec![Trial::Effort, Trial::Replay])
+    );
+    retrier.set_trial(Trial::Effort);
+    retrier.sending(json!(1));
+    assert!(retrier.omissions().omit_effort);
+    assert_eq!(
+        retrier.on_failure(field("messages[].reasoning_content"), false, &sent),
+        Next::Retry(vec![Trial::None])
+    );
+    retrier.set_trial(Trial::None);
+    let omissions = retrier.omissions();
+    assert!(!omissions.omit_effort, "the trial is gone");
+    assert_eq!(omissions.replay_fields, ["messages[].reasoning_content"]);
+    retrier.sending(json!(2));
+    // The cap holds after a justified change.
+    assert_eq!(
+        retrier.on_failure(Classified::Unnamed, false, &sent),
+        Next::Stop { note: None }
+    );
+}
+
+#[test]
+fn a_second_unnamed_error_leaves_out_both() {
+    let mut retrier = fresh();
+    let sent = chat_sent();
+    retrier.on_failure(Classified::Unnamed, false, &sent);
+    retrier.set_trial(Trial::Effort);
+    retrier.sending(json!(1));
+    assert_eq!(
+        retrier.on_failure(Classified::Unnamed, false, &sent),
+        Next::Retry(vec![Trial::Both])
+    );
+    retrier.set_trial(Trial::Both);
+    let omissions = retrier.omissions();
+    assert!(omissions.omit_effort && omissions.omit_replay);
+}
+
+#[test]
+fn missing_reasoning_tries_once_without_effort_then_shows_the_note() {
+    let missing = Classified::MissingRequired { reasoning: true };
+    let mut retrier = fresh();
+    assert_eq!(
+        retrier.on_failure(missing.clone(), false, &chat_sent()),
+        Next::Retry(vec![Trial::MissingReasoning])
+    );
+    retrier.sending(json!(1));
+    assert_eq!(
+        retrier.on_failure(missing.clone(), false, &chat_sent()),
+        Next::Stop {
+            note: Some(MISSING_REASONING_NOTE)
+        }
+    );
+    // Without effort sent there's nothing to try.
+    let mut sent = chat_sent();
+    sent.effort = None;
+    assert_eq!(
+        fresh().on_failure(missing, false, &sent),
+        Next::Stop {
+            note: Some(MISSING_REASONING_NOTE)
+        }
+    );
+    assert_eq!(
+        fresh().on_failure(
+            Classified::MissingRequired { reasoning: false },
+            false,
+            &sent
+        ),
+        Next::Stop { note: None }
+    );
+}
+
+#[test]
+fn a_field_is_recorded_as_effort_or_reasoning_by_what_was_sent() {
+    let mut retrier = fresh();
+    let sent = chat_sent();
+    retrier.on_failure(field("reasoning_effort"), false, &sent);
+    retrier.sending(json!(1));
+    retrier.on_failure(field("messages[].reasoning_content"), true, &sent);
+    let omissions = retrier.omissions();
+    assert_eq!(omissions.fields, ["reasoning_effort"]);
+    assert_eq!(omissions.replay_fields, ["messages[].reasoning_content"]);
+    assert!(omissions.rejects_any(&["reasoning_effort"]));
+    assert!(omissions.replay_field_out("messages[].reasoning_content"));
+    assert!(!omissions.replay_field_out("messages[].reasoning_details"));
+}
+
+#[test]
+fn saved_records_and_dropped_blocks_start_the_request() {
+    let endpoint = "http://x.test/v1";
+    let target = Target {
+        endpoint,
+        wire: "openai_compatible",
+        style: Some("reasoning_effort"),
+        model: "m",
+    };
+    let records = [
+        Rejection::new(
+            target,
+            RejectedItem::EffortValue {
+                path: "reasoning_effort".into(),
+                value: "xhigh".into(),
+            },
+        ),
+        Rejection::new(
+            target,
+            RejectedItem::ReplayField {
+                path: "messages[].reasoning".into(),
+            },
+        ),
+    ];
+    let omissions = Omissions::saved(&records, HashSet::from([7]));
+    assert_eq!(omissions.values, ["xhigh"]);
+    assert_eq!(omissions.replay_fields, ["messages[].reasoning"]);
+    assert!(omissions.dropped_blocks.contains(&7));
+    assert!(!omissions.omit_effort);
+}

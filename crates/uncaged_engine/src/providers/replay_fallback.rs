@@ -1,69 +1,60 @@
-//! Recovering when a provider rejects the reasoning we send back.
+//! Thinking blocks a conversation stopped sending back. Spec: specs/GH100
+//! (tech §4, product invariant 10).
 //!
-//! Replaying reasoning (see `crate::reasoning`) can fail in ways the engine
-//! can't rule out up front:
+//! Anthropic's preserved thinking accepts a replayed thinking block only while
+//! the conversation before it is unchanged. When a request's blocks are
+//! refused for their signature or binding, the retry leaves out the first
+//! refused block and every later one ([`super::retry`]). Once that retry
+//! completes, those blocks stay out of every later request in the same
+//! conversation; other conversations are unaffected. The record lives only in
+//! memory: after a restart the blocks are sent once more, and the same
+//! recovery happens again.
 //!
-//! - **Anthropic's preserved thinking** (Claude Opus 5.5, Sonnet 5.5, Fable
-//!   5.1/5.2, on accounts where it is enforced) accepts a thinking block only
-//!   while `system`, the tools and every earlier message are byte-identical
-//!   to when the block was produced. Otherwise it answers 400 ("Invalid
-//!   `signature` in `thinking` block. The block is bound to a different
-//!   conversation…"). Removing every thinking block is always valid; removing
-//!   some from the middle is not.
-//! - **OpenAI-compatible servers** may reject a message field they don't know
-//!   (`reasoning_content`, `reasoning`, `reasoning_details`).
-//!
-//! Either way the request is sent once more without any replayed reasoning,
-//! and the model is remembered so later requests skip replay from the start
-//! (until the app restarts). This runs before the effort fallback, whose
-//! error matching ("thinking", "reasoning") would otherwise take the blame
-//! and turn effort off instead.
+//! `run_turn` builds a new provider every turn, so this can't live on the
+//! provider.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{LazyLock, Mutex};
 
-static REPLAY_REJECTED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+use super::retry::BlockId;
 
-fn key(base_url: &str, model: &str) -> String {
-    format!("{}\n{model}", base_url.trim_end_matches('/'))
-}
+static CONVERSATION_DROPS: LazyLock<Mutex<HashMap<String, HashSet<BlockId>>>> =
+    LazyLock::new(Default::default);
 
-/// Whether to leave replayed reasoning out for this model: it was rejected
-/// before.
-pub(super) fn known_rejected(base_url: &str, model: &str) -> bool {
-    REPLAY_REJECTED
+fn drops() -> std::sync::MutexGuard<'static, HashMap<String, HashSet<BlockId>>> {
+    CONVERSATION_DROPS
         .lock()
-        .is_ok_and(|set| set.contains(&key(base_url, model)))
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Remember that this model rejected replayed reasoning.
-pub(super) fn remember_rejected(base_url: &str, model: &str) {
+/// A replayed block's id: a hash of its signature, or of a redacted block's
+/// data.
+pub(super) fn block_id(signature_or_data: &str) -> BlockId {
+    let mut hasher = DefaultHasher::new();
+    signature_or_data.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The blocks `conversation_id` no longer sends back.
+pub(super) fn dropped(conversation_id: &str) -> HashSet<BlockId> {
+    drops().get(conversation_id).cloned().unwrap_or_default()
+}
+
+/// Stop sending `blocks` back in `conversation_id`: a retry without them
+/// completed.
+pub(super) fn drop_blocks(conversation_id: &str, blocks: Vec<BlockId>) {
+    if blocks.is_empty() {
+        return;
+    }
     tracing::info!(
-        "uncaged: {model} rejected the reasoning sent back to it; sending requests without it"
+        "uncaged: a thinking block was refused for its signature; this conversation no longer \
+         sends it back"
     );
-    if let Ok(mut set) = REPLAY_REJECTED.lock() {
-        set.insert(key(base_url, model));
-    }
-}
-
-/// Whether an Anthropic error response rejects a replayed thinking block: a
-/// 400 that names a `thinking` block and its signature or its binding.
-pub(super) fn anthropic_rejects_replay(status: reqwest::StatusCode, body: &str) -> bool {
-    if status != reqwest::StatusCode::BAD_REQUEST {
-        return false;
-    }
-    let body = body.to_ascii_lowercase();
-    let names_a_block = body.contains("thinking` block") || body.contains("thinking block");
-    names_a_block
-        && (body.contains("signature") || body.contains("bound to a different conversation"))
-}
-
-/// Whether a Chat Completions error response may be rejecting replayed
-/// reasoning. Servers word an unknown field in many ways, so any 400 (or the
-/// 422 of a validating server) counts; the retry tells.
-pub(super) fn chat_may_reject_replay(status: reqwest::StatusCode) -> bool {
-    status == reqwest::StatusCode::BAD_REQUEST
-        || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    drops()
+        .entry(conversation_id.to_string())
+        .or_default()
+        .extend(blocks);
 }
 
 #[cfg(test)]

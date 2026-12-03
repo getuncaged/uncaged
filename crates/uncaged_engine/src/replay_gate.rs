@@ -35,7 +35,6 @@
 //! they're run.
 
 use crate::reasoning::{self, ReasoningFormat};
-use serde::{Deserialize, Serialize};
 
 /// The wire a request goes out on, as the gate sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,24 +63,7 @@ impl GateWire {
     }
 }
 
-/// How a request carries the effort level. Serialized in rejection records
-/// ([`crate::rejections`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EffortShape {
-    /// Anthropic's `output_config: {effort}`.
-    OutputConfigEffort,
-    /// A top-level `reasoning_effort` (OpenAI Chat Completions).
-    ReasoningEffort,
-    /// OpenRouter's `reasoning: {effort}` object (#75).
-    ReasoningObject,
-    /// Anthropic's `thinking: {type: "adaptive", display: "summarized"}` with
-    /// `output_config: {effort}`, for adaptive Claude models (#77).
-    AdaptiveThinking,
-    /// Anthropic's `thinking: {type: "enabled", budget_tokens}`, for
-    /// budget-only Claude models (#77).
-    BudgetThinking,
-}
+pub use crate::claude_thinking::EffortShape;
 
 /// A family of models that need their reasoning replayed in tool loops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

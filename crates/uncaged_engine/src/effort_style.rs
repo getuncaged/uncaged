@@ -83,6 +83,23 @@ impl EffortStyle {
         }
     }
 
+    /// The path that carries the level, and every path this style sets
+    /// (objects included), as rejections name them. Empty for
+    /// [`EffortStyle::Never`].
+    pub fn paths(self) -> (Option<&'static str>, &'static [&'static str]) {
+        match self {
+            EffortStyle::ReasoningEffort => (Some("reasoning_effort"), &["reasoning_effort"]),
+            EffortStyle::ReasoningObject => {
+                (Some("reasoning.effort"), &["reasoning", "reasoning.effort"])
+            }
+            EffortStyle::OutputConfig => (
+                Some("output_config.effort"),
+                &["output_config", "output_config.effort"],
+            ),
+            EffortStyle::Never => (None, &[]),
+        }
+    }
+
     /// The styles a connection over `wire` ("anthropic" | "openai_compatible" |
     /// "cli") can use. None for CLI agents, which take effort as their own
     /// session option.

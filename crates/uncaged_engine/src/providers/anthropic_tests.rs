@@ -8,11 +8,13 @@ use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg, ToolResult, ToolSpec, ToolUse};
 use crate::model_cache::{self, EffortSpec, ModelInfo};
 use crate::providers::fake_server::FakeServer;
+use crate::providers::retry::Omissions;
 use crate::providers::sse::SseDecoder;
-use crate::providers::{Provider as _, ProviderEvent, effort_fallback, replay_fallback};
+use crate::providers::{Provider as _, ProviderEvent};
 use crate::reasoning::{
     Reasoning, ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire,
 };
+use crate::rejections::{self, RejectedItem, Target};
 use crate::replay_gate::{self, EffortShape, GateWire, LiveCheck, ReplayFamily, Verdict};
 
 fn provider(model: &str, effort: Option<&str>) -> AnthropicProvider {
@@ -24,6 +26,7 @@ fn provider(model: &str, effort: Option<&str>) -> AnthropicProvider {
         effort: RequestEffort::exactly(effort),
         effort_style: EffortStyle::OutputConfig,
         live_checks: replay_gate::LIVE_CHECKS,
+        conversation_id: format!("conversation-{model}"),
     }
 }
 
@@ -117,7 +120,7 @@ fn with_default_the_body_is_unchanged() {
             "model": "claude-sonnet-4-5",
             "max_tokens": 4096,
             "system": "be brief",
-            "messages": build_messages(&conversation.messages, &provider.origin()),
+            "messages": build_messages(&conversation.messages, &provider.origin(), &Omissions::default()),
             "tools": [{
                 "name": "read_files",
                 "description": "Read files",
@@ -358,7 +361,7 @@ fn tool_ids_from_other_providers_are_made_valid_and_still_pair() {
         }]),
     ];
 
-    let built = build_messages(&messages, &origin());
+    let built = build_messages(&messages, &origin(), &Omissions::default());
 
     assert_eq!(built[1]["content"][0]["id"], "run_shell_command_1");
     assert_eq!(built[2]["content"][0]["tool_use_id"], "run_shell_command_1");
@@ -560,7 +563,7 @@ fn a_tool_turn_sends_its_thinking_back_unchanged_and_first() {
         block("", redacted("EmwKAhgBEgy3va3pzix/LafPsn4a"), 0),
     ]);
 
-    let built = build_messages(&messages, &origin());
+    let built = build_messages(&messages, &origin(), &Omissions::default());
 
     assert_eq!(
         built[1],
@@ -603,7 +606,7 @@ fn thinking_between_tool_calls_and_after_text_keeps_its_place() {
         NeutralMsg::ToolResults(vec![result("toolu_1"), result("toolu_2")]),
     ];
 
-    let built = build_messages(&messages, &origin());
+    let built = build_messages(&messages, &origin(), &Omissions::default());
 
     let order: Vec<_> = built[1]["content"]
         .as_array()
@@ -634,7 +637,7 @@ fn thinking_from_another_model_is_dropped() {
         "claude-sonnet-5-5",
     );
 
-    let built = build_messages(&messages, &other);
+    let built = build_messages(&messages, &other, &Omissions::default());
 
     let types: Vec<_> = built[1]["content"]
         .as_array()
@@ -657,7 +660,7 @@ fn a_turn_with_only_reasoning_is_not_sent() {
         NeutralMsg::User("hello?".into()),
     ];
 
-    let built = build_messages(&messages, &origin());
+    let built = build_messages(&messages, &origin(), &Omissions::default());
 
     // The two user turns merge; no assistant turn holds only thinking.
     assert_eq!(built.len(), 1);
@@ -683,6 +686,7 @@ fn fake_provider(server: &FakeServer, model: &str) -> AnthropicProvider {
         effort: RequestEffort::exactly(Some("high")),
         effort_style: EffortStyle::OutputConfig,
         live_checks: replay_gate::LIVE_CHECKS,
+        conversation_id: format!("conversation-{model}"),
     }
 }
 
@@ -707,10 +711,26 @@ fn thinking_blocks(request: &Value) -> usize {
         .count()
 }
 
+/// What `server` recorded for `model`, saved or from this run.
+fn records(server: &FakeServer, model: &str) -> Vec<RejectedItem> {
+    let endpoint = rejections::endpoint_key("anthropic", &server.base_url);
+    rejections::lookup(Target {
+        endpoint: &endpoint,
+        wire: "anthropic",
+        style: Some("output_config"),
+        model,
+    })
+    .into_iter()
+    .map(|rejection| rejection.item)
+    .collect()
+}
+
 #[tokio::test]
-async fn a_rejected_thinking_block_is_stripped_and_retried_once_without_touching_effort() {
+async fn a_refused_thinking_block_stays_out_of_its_conversation_once_the_retry_completes() {
+    // GH100 product invariant 10.
     let server = FakeServer::start(vec![
         (400, BINDING_ERROR),
+        (200, SAYS_DONE),
         (200, SAYS_DONE),
         (200, SAYS_DONE),
     ])
@@ -737,31 +757,67 @@ async fn a_rejected_thinking_block_is_stripped_and_retried_once_without_touching
     assert_eq!(requests[1]["messages"][1]["content"][0]["type"], "text");
     assert_eq!(requests[1]["messages"][1]["content"][1]["type"], "tool_use");
     assert_eq!(requests[1]["output_config"]["effort"], "high");
-    assert!(!effort_fallback::known_unsupported(
-        &server.base_url,
-        "claude-opus-5-5"
-    ));
-    assert!(replay_fallback::known_rejected(
-        &server.base_url,
-        "claude-opus-5-5"
-    ));
+    assert!(
+        records(&server, "claude-opus-5-5").is_empty(),
+        "nothing saved: it's this conversation's"
+    );
 
-    // The next request to this model doesn't replay at all.
+    // The next request in this conversation leaves the block out…
     let events: Vec<_> = provider
         .stream(replaying_conversation(&provider))
         .collect()
         .await;
     assert_eq!(events.last(), Some(&ProviderEvent::Done));
+    assert_eq!(thinking_blocks(&server.requests()[2]), 0);
+
+    // …and another conversation still sends its own.
+    let other = AnthropicProvider {
+        conversation_id: "another-conversation".into(),
+        ..provider.clone()
+    };
+    other
+        .stream(replaying_conversation(&other))
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(thinking_blocks(&server.requests()[3]), 1);
+}
+
+#[tokio::test]
+async fn a_failed_binding_retry_leaves_the_conversation_unchanged() {
+    let server = FakeServer::start(vec![
+        (400, BINDING_ERROR),
+        (
+            529,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+        ),
+        (200, SAYS_DONE),
+    ])
+    .await;
+    let provider = fake_provider(&server, "claude-gh106-binding-fails");
+
+    let events: Vec<_> = provider
+        .stream(replaying_conversation(&provider))
+        .collect()
+        .await;
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(message)] if message.contains("Overloaded")),
+        "{events:?}"
+    );
+
+    provider
+        .stream(replaying_conversation(&provider))
+        .collect::<Vec<_>>()
+        .await;
     let requests = server.requests();
     assert_eq!(requests.len(), 3);
-    assert_eq!(thinking_blocks(&requests[2]), 0);
+    assert_eq!(thinking_blocks(&requests[2]), 1, "still sent");
 }
 
 #[tokio::test]
 async fn an_unrelated_400_keeps_the_thinking_and_fails() {
     let error = r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: must be at most 128000"}}"#;
     let server = FakeServer::start(vec![(400, error), (200, SAYS_DONE)]).await;
-    let provider = fake_provider(&server, "claude-opus-5-5");
+    let provider = fake_provider(&server, "claude-gh106-unrelated");
 
     let events: Vec<_> = provider
         .stream(replaying_conversation(&provider))
@@ -773,17 +829,10 @@ async fn an_unrelated_400_keeps_the_thinking_and_fails() {
         "{events:?}"
     );
     assert_eq!(server.requests().len(), 1);
-    assert!(!replay_fallback::known_rejected(
-        &server.base_url,
-        "claude-opus-5-5"
-    ));
-    assert!(!effort_fallback::known_unsupported(
-        &server.base_url,
-        "claude-opus-5-5"
-    ));
+    assert!(records(&server, "claude-gh106-unrelated").is_empty());
 }
 
-// ---- falling back when the API rejects thinking (#77) ----
+// ---- a refused thinking shape (#77, GH100 invariant 9) ----
 
 const THINKING_ERROR: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"thinking.type: adaptive thinking is not supported on this model"}}"#;
 
@@ -795,8 +844,29 @@ fn plain_conversation() -> Conversation {
     }
 }
 
+/// Discovery said `model` on `server` thinks with `types`.
+fn discovered(server: &FakeServer, model: &str, types: &[&str], takes_effort: bool) {
+    let server_key = model_cache::server_key("anthropic", &server.base_url);
+    model_cache::modify_at(&model_cache::cache_path(), |cache| {
+        cache.record_success(
+            &server.base_url,
+            &server_key,
+            vec![ModelInfo {
+                id: model.into(),
+                effort: Some(EffortSpec {
+                    levels: vec!["low".into(), "medium".into(), "high".into()],
+                    thinking: Some(caps(types, takes_effort)),
+                    ..Default::default()
+                }),
+            }],
+            1,
+        )
+    })
+    .unwrap();
+}
+
 #[tokio::test]
-async fn a_rejected_thinking_is_retried_once_without_thinking_or_effort() {
+async fn a_refused_thinking_type_moves_on_to_the_next_shape_and_records_only_it() {
     let server = FakeServer::start(vec![
         (400, THINKING_ERROR),
         (200, SAYS_DONE),
@@ -816,47 +886,52 @@ async fn a_rejected_thinking_is_retried_once_without_thinking_or_effort() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0]["thinking"]["type"], "adaptive");
     assert_eq!(requests[0]["output_config"]["effort"], "high");
-    // The retry goes out as it did before effort.
+    // The next shape for the level: `output_config.effort` alone.
     assert!(requests[1].get("thinking").is_none());
-    assert!(requests[1].get("output_config").is_none());
-    assert_eq!(requests[1]["max_tokens"], 1024);
-    assert!(effort_fallback::known_unsupported(
-        &server.base_url,
-        "claude-gh77-adaptive-retry"
-    ));
+    assert_eq!(requests[1]["output_config"]["effort"], "high");
+    assert_eq!(
+        records(&server, "claude-gh77-adaptive-retry"),
+        [RejectedItem::EffortShape {
+            shape: EffortShape::AdaptiveThinking
+        }]
+    );
 
-    // The next request leaves both out from the start.
-    let events: Vec<_> = provider.stream(plain_conversation()).collect().await;
-    assert_eq!(events.last(), Some(&ProviderEvent::Done));
+    // The next request starts from that shape.
+    provider
+        .stream(plain_conversation())
+        .collect::<Vec<_>>()
+        .await;
     let requests = server.requests();
-    assert_eq!(requests.len(), 3);
     assert!(requests[2].get("thinking").is_none());
-    assert!(requests[2].get("output_config").is_none());
+    assert_eq!(requests[2]["output_config"]["effort"], "high");
 }
 
 #[tokio::test]
-async fn a_rejected_budget_is_retried_with_the_configured_max_tokens() {
+async fn a_rejected_effort_field_is_retried_without_it_and_recorded_by_path() {
+    let error = r#"{"type":"error","error":{"type":"invalid_request_error","message":"output_config.effort: This model does not support the effort parameter."}}"#;
+    let server = FakeServer::start(vec![(400, error), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "claude-gh106-no-effort");
+
+    let events: Vec<_> = provider.stream(plain_conversation()).collect().await;
+
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    let requests = server.requests();
+    assert_eq!(requests[0]["output_config"]["effort"], "high");
+    assert!(requests[1].get("output_config").is_none());
+    assert_eq!(
+        records(&server, "claude-gh106-no-effort"),
+        [RejectedItem::EffortField {
+            path: "output_config.effort".into()
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_budget_constraint_is_a_trial_that_puts_max_tokens_back() {
     let model = "claude-gh77-budget-retry";
     let error = r#"{"type":"error","error":{"type":"invalid_request_error","message":"`max_tokens` must be greater than `thinking.budget_tokens`"}}"#;
     let server = FakeServer::start(vec![(400, error), (200, SAYS_DONE)]).await;
-    // Discovery said this model is budget-only.
-    let server_key = model_cache::server_key("anthropic", &server.base_url);
-    model_cache::modify_at(&model_cache::cache_path(), |cache| {
-        cache.record_success(
-            &server.base_url,
-            &server_key,
-            vec![ModelInfo {
-                id: model.into(),
-                effort: Some(EffortSpec {
-                    levels: vec!["low".into(), "medium".into(), "high".into()],
-                    thinking: Some(caps(&["enabled"], false)),
-                    ..Default::default()
-                }),
-            }],
-            1,
-        )
-    })
-    .unwrap();
+    discovered(&server, model, &["enabled"], false);
     let provider = AnthropicProvider {
         live_checks: ALL_PASSED,
         ..fake_provider(&server, model)
@@ -875,4 +950,79 @@ async fn a_rejected_budget_is_retried_with_the_configured_max_tokens() {
     assert!(requests[1].get("thinking").is_none());
     assert!(requests[1].get("output_config").is_none());
     assert_eq!(requests[1]["max_tokens"], 1024);
+    assert!(
+        records(&server, model).is_empty(),
+        "a trial records nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_disabled_thinking_is_recorded_and_high_still_goes_out() {
+    // GH100 product invariant 9, with the replay gate still in place.
+    let model = "claude-gh106-disabled";
+    let error = r#"{"type":"error","error":{"type":"invalid_request_error","message":"thinking.type: disabled is not supported for this model"}}"#;
+    let server = FakeServer::start(vec![(400, error), (200, SAYS_DONE), (200, SAYS_DONE)]).await;
+    discovered(&server, model, &["adaptive", "disabled"], true);
+    let off = AnthropicProvider {
+        effort: RequestEffort::exactly(Some("off")),
+        ..fake_provider(&server, model)
+    };
+
+    let events: Vec<_> = off.stream(plain_conversation()).collect().await;
+
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    let requests = server.requests();
+    assert_eq!(requests[0]["thinking"], json!({ "type": "disabled" }));
+    assert!(
+        requests[1].get("thinking").is_none(),
+        "Off has no shape left"
+    );
+    assert_eq!(
+        records(&server, model),
+        [RejectedItem::EffortShape {
+            shape: EffortShape::DisabledThinking
+        }]
+    );
+    // High isn't affected: the gate still keeps it to `output_config.effort`.
+    let high = fake_provider(&server, model);
+    high.stream(plain_conversation()).collect::<Vec<_>>().await;
+    let requests = server.requests();
+    assert_eq!(requests[2]["output_config"]["effort"], "high");
+}
+
+#[tokio::test]
+async fn a_stream_that_ends_before_message_stop_is_an_error() {
+    let cut_off = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hal"}}
+"#;
+    let server = FakeServer::start(vec![(200, cut_off)]).await;
+    let provider = fake_provider(&server, "claude-gh106-cut-off");
+    let events: Vec<_> = provider.stream(plain_conversation()).collect().await;
+    assert!(
+        matches!(&events[..], [ProviderEvent::TextDelta(_), ProviderEvent::Error(message)]
+            if message.contains("ended early")),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_in_stream_error_is_retried_only_when_it_is_a_validation_failure() {
+    let overloaded = "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+    let server = FakeServer::start(vec![(200, overloaded), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "claude-gh106-overloaded");
+    let events: Vec<_> = provider.stream(plain_conversation()).collect().await;
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(message)] if message.contains("Overloaded")),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 1);
+
+    let invalid = "data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"output_config.effort: This model does not support the effort parameter.\"}}\n\n";
+    let server = FakeServer::start(vec![(200, invalid), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "claude-gh106-in-stream");
+    let events: Vec<_> = provider.stream(plain_conversation()).collect().await;
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].get("output_config").is_none());
 }

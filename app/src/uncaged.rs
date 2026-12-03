@@ -451,7 +451,15 @@ mod imp {
         let model = model.trim();
         let connection_id = connection_id.filter(|id| !id.is_empty());
         let discovered = connection_id
-            .map(|id| uncaged_engine::load_model_cache().effort_for(id, wire, base_url, model))
+            .map(|id| {
+                uncaged_engine::load_model_cache().effort_for(
+                    id,
+                    wire,
+                    base_url,
+                    model,
+                    EffortStyle::resolve(style.and_then(EffortStyle::from_key), preset, wire),
+                )
+            })
             .unwrap_or_default();
         effort_view_of(uncaged_engine::resolve_known_effort(
             &uncaged_engine::EffortInputs {

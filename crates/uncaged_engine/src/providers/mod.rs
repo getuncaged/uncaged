@@ -6,13 +6,15 @@
 
 mod acp;
 mod anthropic;
-mod effort_fallback;
 #[cfg(test)]
 #[path = "fake_server_tests.rs"]
 mod fake_server;
 mod openai;
 mod replay_fallback;
+mod retry;
 mod sse;
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::stream::BoxStream;
 use serde_json::Value;
@@ -25,6 +27,7 @@ use crate::model::Conversation;
 use crate::model_cache;
 use crate::reasoning::ReasoningReplay;
 use crate::replay_gate::{self, GateWire, LiveCheck};
+use retry::Omissions;
 
 /// A normalized streaming event from any provider.
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +94,7 @@ pub fn build(
                 EffortStyle::OutputConfig,
             ),
             live_checks: replay_gate::LIVE_CHECKS,
+            conversation_id: conversation_id.to_string(),
         }),
         ProviderConfig::OpenAiCompatible {
             base_url,
@@ -101,6 +105,7 @@ pub fn build(
             effort_levels,
             effort,
             effort_style,
+            router,
             ..
         } => Box::new(openai::OpenAiProvider {
             base_url: base_url.clone(),
@@ -117,6 +122,7 @@ pub fn build(
                 "openai_compatible",
                 EffortStyle::openai_compatible_default(base_url),
             ),
+            router: *router,
         }),
         ProviderConfig::Acp {
             command,
@@ -138,36 +144,40 @@ pub fn build(
     }
 }
 
-/// The effort level to put on an HTTP request, if any: the configured level,
-/// unless the connection never sends effort ([`EffortStyle::Never`]), the model
-/// rejected effort before ([`effort_fallback`]) or the replay gate holds it back
-/// for this model, wire and the style's shape. Every HTTP provider asks this
-/// (Anthropic through [`claude_effort`]) while building its request, so the
-/// gate holds whatever the level's source.
+/// The effort level to put on a Chat Completions request, if any: the level
+/// once rejected values are taken off ([`RequestEffort::level_without`]),
+/// unless the connection never sends effort ([`EffortStyle::Never`]), the
+/// request leaves effort out (a trial, or a rejected field of this style), or
+/// the replay gate holds it back for this model, wire and the style's shape.
 fn request_effort(
-    effort: Option<&str>,
+    effort: &RequestEffort,
+    omissions: &Omissions,
     wire: GateWire,
     style: EffortStyle,
-    base_url: &str,
     model: &str,
 ) -> Option<String> {
     // "Never send" wins over everything, a shape that passed the gate included.
     let shape = style.shape()?;
-    let effort = sendable_effort(effort, base_url, model)?;
+    if omissions.omit_effort || omissions.rejects_any(style.paths().1) {
+        return None;
+    }
+    let level = effort.level_without(&omissions.values)?;
     if !replay_gate::allows(wire, model, shape) {
         log_held_back(model);
         return None;
     }
-    Some(effort.to_string())
+    Some(level)
 }
 
 /// What an Anthropic request carries for its effort level, if anything: as
 /// [`request_effort`], but the shape follows how the model thinks
-/// ([`claude_thinking`], #77), from its last known capabilities, and falls back
-/// to what the model was sent before #77 while the replay gate holds its own
-/// shape back. `checks` is the gate's record ([`replay_gate::LIVE_CHECKS`]).
+/// ([`claude_thinking`], #77), from its last known capabilities, skipping the
+/// shapes refused and those that send a rejected field, and falls back to what
+/// the model was sent before #77 while the replay gate holds its own shape
+/// back. `checks` is the gate's record ([`replay_gate::LIVE_CHECKS`]).
 fn claude_effort(
-    effort: Option<&str>,
+    effort: &RequestEffort,
+    omissions: &Omissions,
     style: EffortStyle,
     base_url: &str,
     model: &str,
@@ -175,22 +185,59 @@ fn claude_effort(
 ) -> Option<ClaudeEffort> {
     // "Never send" wins over everything, as above.
     style.shape()?;
-    let level = sendable_effort(effort, base_url, model)?;
+    if omissions.omit_effort {
+        return None;
+    }
+    let level = effort.level_without(&omissions.values)?;
     let mode = ThinkingMode::of(
         model,
         model_cache::claude_thinking(base_url, model).as_ref(),
     );
     let allows = |shape| replay_gate::allows_with(checks, GateWire::Anthropic, model, shape);
-    if claude_thinking::held_back(level, mode, allows) {
+    if claude_thinking::held_back(&level, mode, allows) {
         log_held_back(model);
     }
-    claude_thinking::choose(level, mode, allows)
+    claude_thinking::choose_excluding(&level, mode, allows, &omissions.shapes, &omissions.fields)
 }
 
-/// The configured level, unless the model rejected effort before
-/// ([`effort_fallback`]).
-fn sendable_effort<'a>(effort: Option<&'a str>, base_url: &str, model: &str) -> Option<&'a str> {
-    effort.filter(|_| !effort_fallback::known_unsupported(base_url, model))
+/// How one request attempt ended.
+#[derive(Debug)]
+enum StreamEnd {
+    /// The stream ended. `confirmed`: it ended normally on its wire (product
+    /// invariant 6c), so what the retries justified can be recorded.
+    Completed { confirmed: bool },
+    /// An error before any output: an HTTP error, or one inside the stream.
+    /// `message` is what's shown if it isn't retried.
+    Rejected {
+        status: Option<u16>,
+        kind: Option<String>,
+        body: String,
+        message: String,
+    },
+}
+
+/// A failed request's message, with its note.
+fn with_note(message: String, note: Option<&str>) -> anyhow::Error {
+    match note {
+        Some(note) => anyhow::anyhow!("{message}\n\n{note}"),
+        None => anyhow::anyhow!("{message}"),
+    }
+}
+
+/// A new turn's id, for counting the turns a trial rescued.
+fn next_turn() -> u64 {
+    static TURNS: AtomicU64 = AtomicU64::new(0);
+    TURNS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// An error body's `error.type`, if it has one.
+fn error_kind(body: &str) -> Option<String> {
+    serde_json::from_str::<Value>(body)
+        .ok()?
+        .get("error")?
+        .get("type")?
+        .as_str()
+        .map(str::to_string)
 }
 
 fn log_held_back(model: &str) {
