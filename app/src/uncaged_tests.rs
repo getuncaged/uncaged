@@ -390,8 +390,16 @@ fn the_inspector_numbers_only_rejections_for_try_again_and_drops_taken_suggestio
         Omission::Replay,
     ];
     let view = super::imp::model_effort_view(&model);
-    let try_again: Vec<_> = view.notes.iter().map(|note| note.try_again).collect();
-    assert_eq!(try_again, [None, Some(0), Some(1)]);
+    let try_again: Vec<_> = view
+        .notes
+        .iter()
+        .map(|note| note.try_again.is_some())
+        .collect();
+    assert_eq!(try_again, [false, true, true]);
+    assert_ne!(
+        view.notes[1].try_again, view.notes[2].try_again,
+        "each rejection has its own identity"
+    );
     assert_eq!(view.levels, ["Low", "High", "XHigh"]);
     assert!(view.dont_send_effort && !view.dont_send_reasoning);
     // Effort is already Don't send: only the reasoning suggestion is left.
@@ -414,4 +422,29 @@ fn a_saved_rejection_or_dont_send_never_hides_the_picker_menu() {
         ..view.clone()
     };
     assert!(!never.offered());
+}
+
+#[test]
+fn a_cli_agent_gets_no_dont_send_control_even_if_one_is_saved() {
+    // GH100 #107 review: the ACP provider takes its effort option whatever the
+    // per-model controls say, so the picker mustn't claim none is sent.
+    let conn: uncaged_engine::Connection = serde_json::from_value(serde_json::json!({
+        "id": "claude-code-conn",
+        "preset": "claude-code",
+        "label": "Claude Code",
+        "wire": "cli",
+        "model": "sonnet",
+        "cli_command": ["claude-code-acp"],
+        "effort": "high",
+        "model_controls": {"sonnet": {"effort": "dont_send", "replay": "dont_send"}},
+    }))
+    .unwrap();
+    assert_eq!(
+        conn.controls_for("sonnet").effort,
+        uncaged_engine::Control::DontSend,
+        "the saved control is read"
+    );
+    let view = super::imp::connection_view(&conn, None, &Default::default());
+    assert!(!view.effort.dont_send);
+    assert!(view.effort.suggestions.is_empty());
 }

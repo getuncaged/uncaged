@@ -363,3 +363,82 @@ fn setting_a_model_control_saves_it_without_updating_its_dropdown_mid_click() {
         assert_eq!(view.effort.effective.as_deref(), Some("high"));
     });
 }
+
+/// Save a rejection of each replayed field in `paths` for the saved OpenAI
+/// connection's `gpt-5`, as the provider records them.
+fn seed_rejections(paths: &[String]) {
+    let rejections: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            serde_json::json!({
+                "endpoint": "https://api.openai.com/v1",
+                "wire": "openai_compatible",
+                "model": "gpt-5",
+                "item": {"kind": "replay_field", "path": path},
+                "at": 1,
+            })
+        })
+        .collect();
+    let cache = std::env::var("UNCAGED_MODEL_CACHE").unwrap();
+    std::fs::write(
+        cache,
+        serde_json::json!({ "rejections": rejections }).to_string(),
+    )
+    .unwrap();
+}
+
+/// GH100 #107 review: every rejection shown gets its own **Try again**, and a
+/// click clears the one it was shown under, even after another window cleared
+/// an earlier one.
+#[test]
+fn try_again_clears_the_rejection_it_was_shown_under() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, id) = editor_on_saved_connection(&mut app);
+        let paths: Vec<String> = (0..9)
+            .map(|n| format!("messages[].reasoning_{n}"))
+            .collect();
+        seed_rejections(&paths);
+        editor.update(&mut app, |editor, ctx| {
+            editor.resolve_inspector(false, false, ctx)
+        });
+        let keys: Vec<String> = editor.read(&app, |editor, _| {
+            assert!(
+                editor.try_again_mouse_states.len() >= 9,
+                "a handle for each"
+            );
+            editor
+                .inspected
+                .notes
+                .iter()
+                .filter_map(|note| note.try_again.clone())
+                .collect()
+        });
+        assert_eq!(keys.len(), 9, "the ninth gets a button too");
+
+        // Another window clears the first, then the fifth's button is clicked
+        // (dispatched from inside the editor, as a click is).
+        crate::uncaged::try_again(&id, "gpt-5", &keys[0]).unwrap();
+        let inside = editor.read(&app, |editor, _| editor.inspect_dropdown.clone());
+        inside.update(&mut app, |_, ctx| {
+            ctx.dispatch_typed_action(&CustomEndpointModalAction::TryAgain(keys[4].clone()));
+        });
+
+        let left: Vec<String> = crate::uncaged::model_effort(&id, "gpt-5")
+            .notes
+            .into_iter()
+            .filter_map(|note| note.try_again)
+            .collect();
+        let expected: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| ![0, 4].contains(index))
+            .map(|(_, key)| key.clone())
+            .collect();
+        assert_eq!(left, expected);
+
+        // A key whose record is gone changes nothing.
+        crate::uncaged::try_again(&id, "gpt-5", &keys[4]).unwrap();
+        assert_eq!(crate::uncaged::model_effort(&id, "gpt-5").notes.len(), 7);
+    });
+}

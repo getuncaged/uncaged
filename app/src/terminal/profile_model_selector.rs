@@ -283,47 +283,80 @@ impl ProfileModelSelector {
         }
     }
 
-    /// Populate the effort menu: "Default" (sends nothing) plus the levels the active
-    /// connection's current model supports, the one sent checked. When the saved choice
-    /// isn't supported, the level sent in its place says so. Below them, **Don't send an
-    /// effort parameter** for the model, checked while set, with **Send effort (Auto)** to
-    /// restore the saved level, and any **Don't send** suggestion (GH100 invariants 14b
-    /// and 17).
-    fn refresh_uncaged_effort_menu(&mut self, ctx: &mut ViewContext<Self>) {
-        let Some(conn) = Self::uncaged_effort_connection() else {
-            return;
-        };
-        let effort = &conn.effort;
-        let levels = std::iter::once((None, crate::uncaged::DEFAULT_EFFORT_LABEL.to_string()))
+    /// The effort menu's levels: "Default" (`None`, sends nothing), then the ones the
+    /// current model supports, each with its label and whether it's the level sent. When
+    /// the saved choice isn't sent as chosen (the model doesn't support it, or rejected
+    /// it), the level sent in its place says so.
+    fn effort_menu_levels(
+        effort: &crate::uncaged::EffortView,
+    ) -> Vec<(Option<String>, String, bool)> {
+        std::iter::once((None, crate::uncaged::DEFAULT_EFFORT_LABEL.to_string()))
             .chain(
                 effort
                     .levels
                     .iter()
                     .map(|(value, label)| (Some(value.clone()), label.clone())),
-            );
-        let mut selected_index = 0;
-        let mut items: Vec<MenuItem<ProfileModelSelectorAction>> = levels
-            .enumerate()
-            .map(|(index, (value, label))| {
+            )
+            .map(|(value, label)| {
                 let is_sent = !effort.dont_send && value == effort.effective;
                 let label = if is_sent && effort.adjusted {
                     format!("{label} (for {})", effort.saved_label)
                 } else {
                     label
                 };
-                let mut fields = MenuItemFields::new(label);
-                if is_sent {
-                    fields = fields.with_right_side_icon(Icon::Check);
-                    selected_index = index;
-                }
-                MenuItem::Item(fields.with_on_select_action(
-                    ProfileModelSelectorAction::SelectUncagedEffort {
-                        connection_id: conn.id.clone(),
-                        effort: value,
-                    },
-                ))
+                (value, label, is_sent)
             })
-            .collect();
+            .collect()
+    }
+
+    /// Populate the effort menu: [`Self::effort_menu_levels`], the one sent checked.
+    /// Below them, for an HTTP connection, **Don't send an effort parameter** for the
+    /// model and any **Don't send** suggestion ([`Self::push_effort_controls`]).
+    fn refresh_uncaged_effort_menu(&mut self, ctx: &mut ViewContext<Self>) {
+        let Some(conn) = Self::uncaged_effort_connection() else {
+            return;
+        };
+        let mut selected_index = 0;
+        let mut items: Vec<MenuItem<ProfileModelSelectorAction>> =
+            Self::effort_menu_levels(&conn.effort)
+                .into_iter()
+                .enumerate()
+                .map(|(index, (value, label, is_sent))| {
+                    let mut fields = MenuItemFields::new(label);
+                    if is_sent {
+                        fields = fields.with_right_side_icon(Icon::Check);
+                        selected_index = index;
+                    }
+                    MenuItem::Item(fields.with_on_select_action(
+                        ProfileModelSelectorAction::SelectUncagedEffort {
+                            connection_id: conn.id.clone(),
+                            effort: value,
+                        },
+                    ))
+                })
+                .collect();
+        // A CLI agent takes effort as its own option: the per-model controls don't
+        // reach it, so it keeps the level menu alone.
+        if conn.wire != "cli" {
+            Self::push_effort_controls(&conn, &mut items, &mut selected_index);
+        }
+        self.effort_dropdown.update(ctx, |menu, ctx| {
+            menu.set_width(EFFORT_MENU_WIDTH);
+            menu.set_items(items, ctx);
+            menu.set_selected_by_index(selected_index, ctx);
+            ctx.notify();
+        });
+    }
+
+    /// The effort menu's per-model controls, for an HTTP connection: any **Don't send**
+    /// suggestion, then **Don't send an effort parameter**, checked while set, with **Send
+    /// effort (Auto)** to restore the saved level (GH100 invariants 14b and 17).
+    fn push_effort_controls(
+        conn: &crate::uncaged::ConnectionView,
+        items: &mut Vec<MenuItem<ProfileModelSelectorAction>>,
+        selected_index: &mut usize,
+    ) {
+        let effort = &conn.effort;
         let control = |subject, dont_send| ProfileModelSelectorAction::SetUncagedEffortControl {
             connection_id: conn.id.clone(),
             model: conn.model.clone(),
@@ -349,7 +382,7 @@ impl ProfileModelSelector {
         let mut dont_send = MenuItemFields::new(crate::uncaged::DONT_SEND_EFFORT_LABEL);
         if effort.dont_send {
             dont_send = dont_send.with_right_side_icon(Icon::Check);
-            selected_index = items.len();
+            *selected_index = items.len();
         }
         items.push(MenuItem::Item(dont_send.with_on_select_action(control(
             crate::uncaged::EffortSubject::Effort,
@@ -361,12 +394,6 @@ impl ProfileModelSelector {
                     .with_on_select_action(control(crate::uncaged::EffortSubject::Effort, false)),
             ));
         }
-        self.effort_dropdown.update(ctx, |menu, ctx| {
-            menu.set_width(EFFORT_MENU_WIDTH);
-            menu.set_items(items, ctx);
-            menu.set_selected_by_index(selected_index, ctx);
-            ctx.notify();
-        });
     }
 
     /// The chip's effort section: the current effort and a chevron, opening the effort menu.
@@ -2389,3 +2416,7 @@ impl View for ProfileModelSelector {
 impl Entity for ProfileModelSelector {
     type Event = ProfileModelSelectorEvent;
 }
+
+#[cfg(test)]
+#[path = "profile_model_selector_tests.rs"]
+mod tests;

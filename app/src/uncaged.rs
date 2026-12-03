@@ -153,8 +153,9 @@ pub struct EffortSuggestion {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WithheldNote {
     pub text: String,
-    /// For a saved rejection, its position among the model's notes for **Try again**.
-    pub try_again: Option<usize>,
+    /// For a saved rejection, which one **Try again** clears: the record's identity, so a
+    /// click clears the record shown even if another window cleared one before it.
+    pub try_again: Option<String>,
 }
 
 /// One model of a saved connection, as the editor's model inspector shows it (GH100
@@ -424,7 +425,7 @@ mod imp {
         }
     }
 
-    fn connection_view(
+    pub(super) fn connection_view(
         c: &uncaged_engine::Connection,
         active_id: Option<&str>,
         cache: &uncaged_engine::ModelCache,
@@ -451,11 +452,18 @@ mod imp {
             models: cache.models_for(c),
             cli_command: c.cli_command.clone(),
             effort: {
-                let inspected = cache.inspect(c, &c.model);
-                EffortView {
-                    dont_send: inspected.controls.effort == Control::DontSend,
-                    suggestions: suggestions_of(&inspected),
-                    ..effort_view_of(cache.effort_state(c))
+                let view = effort_view_of(cache.effort_state(c));
+                // A CLI agent takes effort as its own option and runs its own requests:
+                // the per-model controls don't reach it.
+                if c.wire == "cli" {
+                    view
+                } else {
+                    let inspected = cache.inspect(c, &c.model);
+                    EffortView {
+                        dont_send: inspected.controls.effort == Control::DontSend,
+                        suggestions: suggestions_of(&inspected),
+                        ..view
+                    }
                 }
             },
             manual_effort_levels: c.effort_levels.clone(),
@@ -633,16 +641,17 @@ mod imp {
     }
 
     pub(super) fn model_effort_view(inspected: &ModelEffort) -> ModelEffortView {
-        let mut rejections = 0;
         let notes = inspected
             .withheld
             .iter()
             .map(|withheld| WithheldNote {
                 text: withheld_note(withheld, inspected),
-                try_again: matches!(withheld, Withheld::Rejected(_)).then(|| {
-                    rejections += 1;
-                    rejections - 1
-                }),
+                try_again: match withheld {
+                    Withheld::Rejected(rejection) => Some(rejection_key(rejection)),
+                    Withheld::NeverSend | Withheld::DontSend(_) | Withheld::ConversationDropped => {
+                        None
+                    }
+                },
             })
             .collect();
         ModelEffortView {
@@ -685,20 +694,36 @@ mod imp {
         uncaged_engine::set_model_control(id, model, subject, control).map_err(|e| e.to_string())
     }
 
-    /// **Try again** on the `index`th rejection the inspector shows for `model` of
-    /// connection `id`: the next request sends that item again.
-    pub fn try_again(id: &str, model: &str, index: usize) -> Result<(), String> {
+    /// A rejection's identity for **Try again**: what it was rejected for and where,
+    /// without when, so the same record is found however it's listed.
+    pub(super) fn rejection_key(rejection: &Rejection) -> String {
+        serde_json::to_string(&(
+            &rejection.endpoint,
+            &rejection.wire,
+            &rejection.style,
+            &rejection.model,
+            &rejection.item,
+        ))
+        .unwrap_or_default()
+    }
+
+    /// **Try again** on the rejection `key` ([`rejection_key`]) the inspector shows for
+    /// `model` of connection `id`: the next request sends that item again. Nothing
+    /// happens when that record is already gone.
+    pub fn try_again(id: &str, model: &str, key: &str) -> Result<(), String> {
         let rejection = inspect(id, model).and_then(|inspected| {
             inspected
                 .withheld
                 .into_iter()
-                .filter_map(|withheld| match withheld {
-                    Withheld::Rejected(rejection) => Some(rejection),
-                    Withheld::NeverSend | Withheld::DontSend(_) | Withheld::ConversationDropped => {
-                        None
+                .find_map(|withheld| match withheld {
+                    Withheld::Rejected(rejection) if rejection_key(&rejection) == key => {
+                        Some(rejection)
                     }
+                    Withheld::Rejected(_)
+                    | Withheld::NeverSend
+                    | Withheld::DontSend(_)
+                    | Withheld::ConversationDropped => None,
                 })
-                .nth(index)
         });
         match rejection {
             Some(rejection) => uncaged_engine::forget_rejection(&rejection)
@@ -1013,7 +1038,7 @@ mod imp {
     ) -> Result<(), String> {
         Err("The local engine is not available on this build.".to_string())
     }
-    pub fn try_again(_id: &str, _model: &str, _index: usize) -> Result<(), String> {
+    pub fn try_again(_id: &str, _model: &str, _key: &str) -> Result<(), String> {
         Err("The local engine is not available on this build.".to_string())
     }
     pub fn discovery(_id: &str) -> DiscoveryView {

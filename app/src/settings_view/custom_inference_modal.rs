@@ -31,8 +31,6 @@ use crate::view_components::{Dropdown, DropdownItem};
 const LABEL_FONT_SIZE: f32 = 12.;
 const INPUT_WIDTH: f32 = 480.;
 const EFFORT_DROPDOWN_WIDTH: f32 = 200.;
-/// How many of an inspected model's notes get a **Try again** button.
-const MAX_TRY_AGAIN: usize = 8;
 /// The hint under the send-style control.
 const EFFORT_STYLE_NOTE: &str = "Most servers take reasoning_effort, OpenRouter takes a \
      reasoning object, and Anthropic takes output_config. Choose Never send for an endpoint that \
@@ -112,7 +110,7 @@ pub enum CustomEndpointModalAction {
         dont_send: bool,
     },
     /// **Try again** on the inspected model's `n`th rejection.
-    TryAgain(usize),
+    TryAgain(String),
     /// Take a **Don't send** suggestion for the inspected model.
     ApplySuggestion(EffortSubject),
 }
@@ -389,7 +387,7 @@ impl CustomEndpointModal {
             reasoning_control_dropdown,
             inspected_model: None,
             inspected: ModelEffortView::default(),
-            try_again_mouse_states: (0..MAX_TRY_AGAIN).map(|_| Default::default()).collect(),
+            try_again_mouse_states: Vec::new(),
             suggestion_mouse_states: (0..2).map(|_| Default::default()).collect(),
         }
     }
@@ -657,6 +655,18 @@ impl CustomEndpointModal {
             .unwrap_or(active);
         self.inspected = crate::uncaged::model_effort(&id, &model);
         self.inspected.model = model.clone();
+        // One **Try again** button per rejection shown, each with a handle kept across
+        // renders.
+        let rejections = self
+            .inspected
+            .notes
+            .iter()
+            .filter(|note| note.try_again.is_some())
+            .count();
+        if self.try_again_mouse_states.len() < rejections {
+            self.try_again_mouse_states
+                .resize_with(rejections, Default::default);
+        }
         if rebuild_selector {
             let selected = models.iter().position(|m| *m == model).unwrap_or(0);
             let items: Vec<DropdownItem<CustomEndpointModalAction>> = models
@@ -727,12 +737,12 @@ impl CustomEndpointModal {
         self.resolve_inspector(false, !from_its_dropdown, ctx);
     }
 
-    /// **Try again** on the inspected model's `index`th rejection.
-    fn try_again(&mut self, index: usize, ctx: &mut ViewContext<Self>) {
+    /// **Try again** on the inspected model's rejection `key`.
+    fn try_again(&mut self, key: &str, ctx: &mut ViewContext<Self>) {
         let Some(id) = self.refreshable_connection().map(str::to_string) else {
             return;
         };
-        if let Err(err) = crate::uncaged::try_again(&id, &self.inspected.model, index) {
+        if let Err(err) = crate::uncaged::try_again(&id, &self.inspected.model, key) {
             log::info!("Uncaged: couldn't forget the rejection: {err}");
         }
         self.resolve_effort(false, ctx);
@@ -961,19 +971,21 @@ impl CustomEndpointModal {
                 .finish(),
         );
 
+        let mut try_again_mouse_states = self.try_again_mouse_states.iter();
         for withheld in &inspected.notes {
             let try_again = withheld
                 .try_again
-                .and_then(|index| Some((index, self.try_again_mouse_states.get(index)?.clone())));
+                .as_ref()
+                .and_then(|key| Some((key.clone(), try_again_mouse_states.next()?.clone())));
             column.add_child(note(
                 withheld.text.clone(),
                 if try_again.is_some() { 4. } else { 12. },
             ));
-            if let Some((index, mouse_state)) = try_again {
+            if let Some((key, mouse_state)) = try_again {
                 column.add_child(button(
                     "Try again".to_string(),
                     mouse_state,
-                    CustomEndpointModalAction::TryAgain(index),
+                    CustomEndpointModalAction::TryAgain(key),
                 ));
             }
         }
@@ -1930,7 +1942,7 @@ impl TypedActionView for CustomEndpointModal {
             CustomEndpointModalAction::SetModelControl { subject, dont_send } => {
                 self.set_model_control(*subject, *dont_send, true, ctx);
             }
-            CustomEndpointModalAction::TryAgain(index) => self.try_again(*index, ctx),
+            CustomEndpointModalAction::TryAgain(key) => self.try_again(key, ctx),
             CustomEndpointModalAction::ApplySuggestion(subject) => {
                 self.set_model_control(*subject, true, false, ctx);
             }

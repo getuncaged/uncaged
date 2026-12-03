@@ -1039,6 +1039,50 @@ fn a_rejection_goes_to_the_model_cache_and_never_to_the_roster() {
 }
 
 #[test]
+fn the_picker_level_is_the_one_sent_after_a_rejected_value() {
+    // GH100 #107 review: XHigh rejected, High succeeds; the picker shows High.
+    let _guard = ENV_LOCK.lock().unwrap();
+    isolate();
+    let mut edit = custom_fields("vLLM", "http://gh107-xhigh.test/v1", "");
+    edit.effort = Some("xhigh".into());
+    edit.effort_levels = vec!["low".into(), "high".into(), "xhigh".into()];
+    let added = connections::add_configured("custom", edit).unwrap();
+    let conn = connections::load().get(&added.id).unwrap().clone();
+
+    let state = crate::model_cache::load().effort_state(&conn);
+    assert_eq!(state.effective.as_deref(), Some("xhigh"));
+    assert!(!state.adjusted);
+
+    let endpoint = crate::rejections::endpoint_key("openai_compatible", &conn.base_url);
+    crate::rejections::record(
+        crate::rejections::Rejection::new(
+            crate::rejections::Target {
+                endpoint: &endpoint,
+                wire: "openai_compatible",
+                style: Some("reasoning_effort"),
+                model: &conn.model,
+            },
+            crate::rejections::RejectedItem::EffortValue {
+                path: "reasoning_effort".into(),
+                value: "xhigh".into(),
+            },
+        ),
+        false,
+    );
+
+    let cache = crate::model_cache::load();
+    assert_eq!(
+        cache.inspect(&conn, &conn.model).effective.as_deref(),
+        Some("high"),
+        "what the provider sends"
+    );
+    let state = cache.effort_state(&conn);
+    assert_eq!(state.effective.as_deref(), Some("high"));
+    assert_eq!(state.saved.as_deref(), Some("xhigh"));
+    assert!(state.adjusted, "marked as not the level chosen");
+}
+
+#[test]
 fn a_seeding_engine_json_keeps_a_style_that_differs_from_the_presets() {
     let _guard = ENV_LOCK.lock().unwrap();
     isolate();

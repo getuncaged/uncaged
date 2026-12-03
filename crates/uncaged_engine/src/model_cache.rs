@@ -459,11 +459,21 @@ impl ModelCache {
     }
 
     /// `conn`'s effort resolved for its current model, with what discovery
-    /// learned.
+    /// learned and what the model rejected: the level is the one the provider
+    /// sends, so after XHigh is rejected it's High, marked as adjusted.
     pub fn effort_state(&self, conn: &Connection) -> EffortState {
         let mut discovered = self.effort_for(&conn.id, &conn.wire, &conn.base_url, &conn.model);
-        discovered.rejected = self.inspect(conn, &conn.model).unsendable;
-        conn.effort_state(&discovered)
+        let inspected = self.inspect(conn, &conn.model);
+        discovered.rejected = inspected.unsendable;
+        let mut state = conn.effort_state(&discovered);
+        // A CLI agent takes its advertised levels and sends its own requests:
+        // nothing is recorded for it.
+        if conn.wire != "cli" && state.effective.is_some() && state.effective != inspected.effective
+        {
+            state.effective = inspected.effective;
+            state.adjusted = true;
+        }
+        state
     }
 
     /// Record a successful discovery for connection `id` on `server`: its models
