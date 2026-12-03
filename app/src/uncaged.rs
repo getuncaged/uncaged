@@ -113,6 +113,23 @@ impl EffortView {
         !self.levels.is_empty() && !self.held_back && !self.never_sent
     }
 
+    /// Whether no effort parameter goes out at all, whatever the level: the user chose
+    /// **Don't send**, or the server rejected every way of sending one (GH100 invariants
+    /// 16 and 18a). The picker then names no level as sent.
+    pub fn nothing_sent(&self) -> bool {
+        self.dont_send || self.rejected
+    }
+
+    /// How the level sent with **Send effort (Auto)** shows: the level in effect, and the
+    /// saved choice it stands in for when that one isn't sent as chosen.
+    pub fn sent_label(&self) -> String {
+        if self.adjusted {
+            format!("{} (for {})", self.effective_label, self.saved_label)
+        } else {
+            self.effective_label.clone()
+        }
+    }
+
     /// The label of a level value, or "Default" for `None`.
     pub fn label_of(&self, value: Option<&str>) -> String {
         match value {
@@ -563,7 +580,8 @@ mod imp {
         let effort_blocked = inspected
             .withheld
             .iter()
-            .any(|w| matches!(w, Withheld::NeverSend | Withheld::DontSend(Subject::Effort)));
+            .any(|w| matches!(w, Withheld::NeverSend | Withheld::DontSend(Subject::Effort)))
+            || inspected.unsendable;
         match withheld {
             Withheld::NeverSend => {
                 "This connection never sends an effort parameter (Send effort as: Never)."
@@ -753,9 +771,34 @@ mod imp {
     ) -> EffortView {
         let model = model.trim();
         let connection_id = connection_id.filter(|id| !id.is_empty());
-        let discovered = connection_id
-            .map(|id| uncaged_engine::load_model_cache().effort_for(id, wire, base_url, model))
+        let style = style.and_then(EffortStyle::from_key);
+        let cache = connection_id.map(|_| uncaged_engine::load_model_cache());
+        let discovered = cache
+            .as_ref()
+            .zip(connection_id)
+            .map(|(cache, id)| cache.effort_for(id, wire, base_url, model))
             .unwrap_or_default();
+        // Whether the server rejected every way of sending a level (GH100 invariant 18a):
+        // only a saved connection has records, and a CLI agent has none.
+        let rejected = cache
+            .as_ref()
+            .zip(connection_id)
+            .is_some_and(|(cache, id)| {
+                wire != "cli"
+                    && cache
+                        .inspect_query(&uncaged_engine::ModelQuery {
+                            id,
+                            preset,
+                            wire,
+                            base_url,
+                            model,
+                            saved,
+                            manual: manual_levels,
+                            style,
+                            controls: Default::default(),
+                        })
+                        .unsendable
+            });
         effort_view_of(uncaged_engine::resolve_known_effort(
             &uncaged_engine::EffortInputs {
                 wire,
@@ -766,8 +809,8 @@ mod imp {
                 manual: manual_levels,
                 discovered: discovered.levels.as_deref(),
                 thinking: discovered.thinking.as_ref(),
-                rejected: discovered.rejected,
-                style: style.and_then(EffortStyle::from_key),
+                rejected,
+                style,
             },
             connection_id.unwrap_or_default(),
         ))

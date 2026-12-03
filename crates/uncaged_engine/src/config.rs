@@ -17,7 +17,8 @@
 //!
 //! Effort: on the HTTP providers, `effort_choice` is the level to edit by hand.
 //! `effort` is written for earlier versions, and is read as the choice only
-//! when `effort_choice` is absent.
+//! when `effort_choice` is absent or empty. To send no effort (Default), remove
+//! both fields.
 
 use std::path::PathBuf;
 use std::sync::RwLock;

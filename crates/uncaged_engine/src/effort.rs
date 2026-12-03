@@ -440,7 +440,9 @@ pub(crate) fn deserialize_model_controls<'de, D: Deserializer<'de>>(
                 return None;
             }
             let controls = ModelControls::from_value(model, controls);
-            (!controls.is_auto()).then(|| (model.clone(), controls))
+            // Requests look a model up by its trimmed ID.
+            let model = model.trim();
+            (!controls.is_auto() && !model.is_empty()).then(|| (model.to_string(), controls))
         })
         .collect())
 }

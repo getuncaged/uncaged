@@ -32,7 +32,13 @@ pub struct ModelCache {
     pub connections: BTreeMap<String, CachedDiscovery>,
     /// What each endpoint rejected, shared by every connection to it
     /// ([`crate::rejections`]). Routed rejections are never written here.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Read leniently: a record this version can't read (one written by a later
+    /// version, or hand-edited) is dropped alone, keeping the discovery data.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "rejections::deserialize_records"
+    )]
     pub rejections: Vec<Rejection>,
 }
 
@@ -340,8 +346,20 @@ impl ModelCache {
     /// (GH100 product invariant 18a), for the picker's badge. A rejected value,
     /// shape or reasoning field alone never lists a model.
     pub fn effort_unsendable_for(&self, conn: &Connection) -> Vec<String> {
+        // A CLI agent has no records.
+        if conn.wire == "cli" {
+            return Vec::new();
+        }
+        // Only a model with an effort record can be unsendable, so the rest of a
+        // long list (a router serves hundreds) isn't inspected on every render.
+        let endpoint = rejections::endpoint_key(&conn.wire, &conn.base_url);
+        let with_records = rejections::models_with_effort_records(self, &endpoint, &conn.wire);
+        if with_records.is_empty() {
+            return Vec::new();
+        }
         self.models_for(conn)
             .into_iter()
+            .filter(|model| with_records.contains(model.trim()))
             .filter(|model| self.inspect(conn, model).unsendable)
             .collect()
     }

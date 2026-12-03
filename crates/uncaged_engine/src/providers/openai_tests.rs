@@ -1443,3 +1443,21 @@ async fn each_dont_send_control_leaves_out_only_its_own_item() {
     assert_eq!(requests[1]["reasoning_effort"], "high");
     assert_eq!(reasoning_content(&requests[1]), None);
 }
+
+#[test]
+fn an_openrouter_host_is_a_router_whatever_the_config_says() {
+    // GH100 #106 review: a hand-written config, or `UNCAGED_PROVIDER` pointed at
+    // OpenRouter, keeps its rejections for this run only (12a).
+    assert!(crate::providers::is_openrouter_host(
+        "https://openrouter.ai/api/v1"
+    ));
+    assert!(crate::providers::is_openrouter_host(
+        "https://eu.OpenRouter.ai/api/v1/"
+    ));
+    assert!(!crate::providers::is_openrouter_host(
+        "http://localhost:1234/v1"
+    ));
+    assert!(!crate::providers::is_openrouter_host(
+        "https://notopenrouter.ai/v1"
+    ));
+}

@@ -60,3 +60,36 @@ fn dont_send_unchecks_every_level() {
         "No effort sent"
     );
 }
+
+#[test]
+fn a_model_that_rejected_every_way_of_sending_effort_names_no_level() {
+    // GH100 invariant 20: the label shows the level in effect, and none is.
+    let effort = EffortView {
+        levels: levels(),
+        saved: Some("high".into()),
+        saved_label: "High".into(),
+        effective: Some("high".into()),
+        effective_label: "High".into(),
+        rejected: true,
+        ..Default::default()
+    };
+    let menu = ProfileModelSelector::effort_menu_levels(&effort);
+    assert!(menu.iter().all(|(_, _, is_sent)| !is_sent));
+    let conn = ConnectionView {
+        effort,
+        ..Default::default()
+    };
+    assert_eq!(
+        ProfileModelSelector::uncaged_effort_label(&conn),
+        "No effort sent"
+    );
+}
+
+#[test]
+fn send_effort_auto_names_the_level_it_restores() {
+    let effort = EffortView {
+        dont_send: true,
+        ..after_xhigh_was_rejected()
+    };
+    assert_eq!(effort.sent_label(), "High (for XHigh)");
+}

@@ -629,3 +629,52 @@ fn saved_records_and_dropped_blocks_start_the_request() {
     assert!(omissions.dropped_blocks.contains(&7));
     assert!(!omissions.omit_effort);
 }
+
+#[test]
+fn paths_are_named_the_same_whatever_the_error_calls_them() {
+    // GH100 #106 review: OpenAI's `messages.[N]` form, and the union tags
+    // Anthropic's validation puts after `thinking`.
+    for (name, path) in [
+        (
+            "messages.[2].reasoning_content",
+            "messages[].reasoning_content",
+        ),
+        (
+            "messages.2.reasoning_content",
+            "messages[].reasoning_content",
+        ),
+        (
+            "messages[2].reasoning_content",
+            "messages[].reasoning_content",
+        ),
+        (
+            "body.messages.[0].reasoning_details",
+            "messages[].reasoning_details",
+        ),
+        ("thinking.adaptive.display", "thinking.display"),
+        ("thinking.enabled.budget_tokens", "thinking.budget_tokens"),
+        ("thinking.type", "thinking.type"),
+    ] {
+        assert_eq!(normalize_path(name), path, "{name}");
+    }
+
+    let coded = json!({"error": {
+        "message": "Unrecognized request argument supplied: messages.[2].reasoning_content",
+        "code": "unsupported_parameter",
+        "param": "messages.[2].reasoning_content",
+    }})
+    .to_string();
+    assert_eq!(chat(&coded), field("messages[].reasoning_content"));
+
+    let tagged = json!({"detail": [{
+        "loc": ["body", "thinking", "adaptive", "display"],
+        "msg": "Extra inputs are not permitted",
+        "type": "extra_forbidden",
+    }]})
+    .to_string();
+    assert_eq!(
+        anthropic(ClaudeEffortFor::Adaptive, &tagged),
+        field("thinking.display"),
+        "the field named, not the whole `thinking` object"
+    );
+}

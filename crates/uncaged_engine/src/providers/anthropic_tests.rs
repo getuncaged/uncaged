@@ -929,6 +929,42 @@ async fn a_rejected_effort_field_is_retried_without_it_and_recorded_by_path() {
 }
 
 #[tokio::test]
+async fn a_rejected_display_keeps_adaptive_thinking_without_it() {
+    // GH100 product invariant 8 / tech §1b: `display` is optional.
+    let model = "claude-gh106-no-display";
+    let error = r#"{"type":"error","error":{"type":"invalid_request_error","message":"thinking.display: Extra inputs are not permitted"}}"#;
+    let server = FakeServer::start(vec![(400, error), (200, SAYS_DONE), (200, SAYS_DONE)]).await;
+    let provider = AnthropicProvider {
+        live_checks: ALL_PASSED,
+        ..fake_provider(&server, model)
+    };
+
+    let events: Vec<_> = provider.stream(plain_conversation()).collect().await;
+
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    let requests = server.requests();
+    assert_eq!(requests[0]["thinking"]["display"], "summarized");
+    assert_eq!(requests[1]["thinking"], json!({ "type": "adaptive" }));
+    assert_eq!(requests[1]["output_config"]["effort"], "high");
+    assert_eq!(
+        records(&server, model),
+        [RejectedItem::EffortField {
+            path: "thinking.display".into()
+        }]
+    );
+
+    // Later requests keep adaptive thinking, without `display`.
+    provider
+        .stream(plain_conversation())
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(
+        server.requests()[2]["thinking"],
+        json!({ "type": "adaptive" })
+    );
+}
+
+#[tokio::test]
 async fn a_budget_constraint_is_a_trial_that_puts_max_tokens_back() {
     let model = "claude-gh77-budget-retry";
     let error = r#"{"type":"error","error":{"type":"invalid_request_error","message":"`max_tokens` must be greater than `thinking.budget_tokens`"}}"#;

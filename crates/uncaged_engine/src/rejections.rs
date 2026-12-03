@@ -18,7 +18,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 use reqwest::Url;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 use crate::config;
 use crate::model_cache::{self, ModelCache};
@@ -156,6 +157,34 @@ pub fn routed(config_router: bool, discovered_router: bool, error_names_upstream
     config_router || discovered_router || error_names_upstream
 }
 
+/// The cache's records, keeping each one that reads and dropping, with a
+/// warning, any this version can't: a kind or shape from a later version, or a
+/// hand-edited entry (GH100 product invariant 21: a downgrade drops the newer
+/// records, never the discovered models).
+pub(crate) fn deserialize_records<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Rejection>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    let Value::Array(entries) = value else {
+        if !value.is_null() {
+            tracing::warn!("uncaged: ignoring saved rejections that aren't a list");
+        }
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| match serde_json::from_value(entry) {
+            Ok(record) => Some(record),
+            Err(err) => {
+                tracing::warn!(
+                    "uncaged: ignoring a saved rejection this version can't read: {err}"
+                );
+                None
+            }
+        })
+        .collect())
+}
+
 impl ModelCache {
     /// Keep `rejection`, replacing an earlier record of the same item.
     pub(crate) fn record(&mut self, rejection: Rejection) {
@@ -233,6 +262,31 @@ pub fn lookup_in(cache: &ModelCache, target: Target) -> Vec<Rejection> {
             .cloned(),
     );
     found
+}
+
+/// The models with an effort record, saved or from this run, at `endpoint` over
+/// `wire`, in any send style.
+pub(crate) fn models_with_effort_records(
+    cache: &ModelCache,
+    endpoint: &str,
+    wire: &str,
+) -> HashSet<String> {
+    let at = |rejection: &&Rejection| {
+        rejection.endpoint == endpoint && rejection.wire == wire && rejection.item.is_effort()
+    };
+    let mut models: HashSet<String> = cache
+        .rejections
+        .iter()
+        .filter(at)
+        .map(|rejection| rejection.model.clone())
+        .collect();
+    models.extend(
+        session()
+            .iter()
+            .filter(at)
+            .map(|rejection| rejection.model.clone()),
+    );
+    models
 }
 
 /// **Try again** on `rejection`: remove its record, saved or from this run,

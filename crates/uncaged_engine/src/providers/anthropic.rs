@@ -84,7 +84,7 @@ impl AnthropicProvider {
             "stream": true,
         });
         if let Some(effort) = effort {
-            effort.insert(&mut body);
+            effort.insert_without(&mut body, &omissions.fields);
         }
         body
     }
@@ -118,7 +118,7 @@ impl AnthropicProvider {
                     .map(|(path, level)| (path, level.to_string())),
                 shape: Some(effort.shape()),
                 thinking_type: effort.thinking_type(),
-                paths: effort.fields().to_vec(),
+                paths: effort.fields_without(&omissions.fields),
             }),
             replay_fields: Vec::new(),
             replayed_blocks: replayed_blocks_in(&body),
@@ -190,9 +190,12 @@ impl AnthropicProvider {
                 anyhow::bail!("{message}");
             }
             let classified = retry::classify(wire, &error_body, &sent, &self.model);
-            // The Anthropic wire has no router preset.
-            let routed =
-                rejections::routed(false, discovered_router, retry::names_upstream(&error_body));
+            // The Anthropic wire has no router preset, but OpenRouter serves it too.
+            let routed = rejections::routed(
+                super::is_openrouter_host(&self.base_url),
+                discovered_router,
+                retry::names_upstream(&error_body),
+            );
             let trials = match retrier.on_failure(classified, routed, &sent) {
                 Next::Retry(trials) => trials,
                 Next::Stop { note } => return Err(with_note(message, note)),

@@ -210,3 +210,36 @@ fn off_is_sent_only_where_thinking_can_be_turned_off() {
     assert!(!held_back("off", cannot, no_shape), "nothing to hold back");
     assert_eq!(candidates("off", ThinkingMode::NoThinking), Vec::new());
 }
+
+#[test]
+fn a_rejected_display_leaves_only_display_out() {
+    // GH100 tech §1b: `thinking.display` is optional, so its rejection rules
+    // out no shape; adaptive thinking goes out without it.
+    let mode = ThinkingMode::Adaptive { can_disable: false };
+    let display = strings(&["thinking.display"]);
+    let chosen = choose_excluding("high", mode, every_shape, &[], &display).unwrap();
+    assert_eq!(chosen, ClaudeEffort::Adaptive("high".into()));
+    assert!(
+        !chosen
+            .fields_without(&display)
+            .contains(&"thinking.display")
+    );
+
+    let mut body = json!({ "max_tokens": 4096 });
+    chosen.insert_without(&mut body, &display);
+    assert_eq!(
+        body,
+        json!({
+            "max_tokens": 4096,
+            "thinking": { "type": "adaptive" },
+            "output_config": { "effort": "high" },
+        })
+    );
+
+    // A rejected `thinking` still rules adaptive thinking out.
+    let thinking = strings(&["thinking"]);
+    assert_eq!(
+        choose_excluding("high", mode, every_shape, &[], &thinking),
+        Some(ClaudeEffort::OutputConfig("high".into()))
+    );
+}

@@ -245,16 +245,42 @@ impl ClaudeEffort {
         }
     }
 
-    /// Whether this shape sends a field a rejection named: the field itself, or
-    /// one under it (`thinking` covers `thinking.type`).
+    /// Whether this shape needs a field a rejection named: the field itself, or
+    /// one under it (`thinking` covers `thinking.type`). An optional field
+    /// ([`OPTIONAL_FIELDS`]) is left out instead, so it never rules a shape out
+    /// (GH100 tech §1b).
     pub fn sends_any(&self, rejected_fields: &[String]) -> bool {
         self.fields()
             .iter()
+            .filter(|path| !OPTIONAL_FIELDS.contains(path))
             .any(|path| rejected_fields.iter().any(|field| covers(field, path)))
     }
 
+    /// [`Self::fields`], without the optional ones `rejected_fields` leaves out.
+    pub fn fields_without(&self, rejected_fields: &[String]) -> Vec<&'static str> {
+        self.fields()
+            .iter()
+            .copied()
+            .filter(|path| !left_out(path, rejected_fields))
+            .collect()
+    }
+
+    /// Put this on a request body, without the optional fields
+    /// `rejected_fields` leaves out.
+    pub(crate) fn insert_without(&self, body: &mut Value, rejected_fields: &[String]) {
+        self.insert(body);
+        for path in OPTIONAL_FIELDS {
+            if left_out(path, rejected_fields)
+                && let Some((object, key)) = path.split_once('.')
+                && let Some(object) = body.get_mut(object).and_then(Value::as_object_mut)
+            {
+                object.remove(key);
+            }
+        }
+    }
+
     /// Put this on a request body.
-    pub(crate) fn insert(&self, body: &mut Value) {
+    fn insert(&self, body: &mut Value) {
         match self {
             ClaudeEffort::OutputConfig(level) => {
                 body["output_config"] = json!({ "effort": level });
@@ -300,6 +326,15 @@ pub fn candidates(level: &str, mode: ThinkingMode) -> Vec<ClaudeEffort> {
             .collect(),
         ThinkingMode::NoThinking => vec![ClaudeEffort::OutputConfig(level)],
     }
+}
+
+/// Fields a shape sends that it works without: a rejection of one leaves just
+/// that field out (`display` defaults on the server).
+const OPTIONAL_FIELDS: &[&str] = &["thinking.display"];
+
+/// Whether `path` is an optional field a rejection leaves out.
+fn left_out(path: &str, rejected_fields: &[String]) -> bool {
+    OPTIONAL_FIELDS.contains(&path) && rejected_fields.iter().any(|field| covers(field, path))
 }
 
 /// Whether a rejected `field` covers `path`: it is `path`, or an object above it.

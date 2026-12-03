@@ -356,7 +356,17 @@ fn each_withheld_item_has_a_note_with_when_it_happened() {
         Withheld::Rejected(xhigh.clone()),
     ]);
     assert_eq!(
-        super::imp::withheld_note(&Withheld::Rejected(xhigh), &blocked),
+        super::imp::withheld_note(&Withheld::Rejected(xhigh.clone()), &blocked),
+        format!("This server rejected the XHigh level for this model on {day}.")
+    );
+
+    // Nor when the server rejected every way of sending a level.
+    let unsendable = uncaged_engine::ModelEffort {
+        unsendable: true,
+        ..inspected(vec![Withheld::Rejected(xhigh.clone())])
+    };
+    assert_eq!(
+        super::imp::withheld_note(&Withheld::Rejected(xhigh), &unsendable),
         format!("This server rejected the XHigh level for this model on {day}.")
     );
 }

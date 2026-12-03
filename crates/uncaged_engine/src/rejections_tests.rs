@@ -248,3 +248,30 @@ fn a_router_found_by_discovery_is_remembered_with_the_entry() {
         }
     );
 }
+
+#[test]
+fn a_record_this_version_cant_read_is_dropped_alone() {
+    // GH100 #105 review: a later version's shape, or a hand edit, must not
+    // throw away the discovered models with it.
+    let json = r#"{
+        "connections": {"c": {"server": "http://x.test/v1", "models": [{"id": "m"}]}},
+        "rejections": [
+            {"endpoint": "http://x.test/v1", "wire": "anthropic", "model": "m", "at": 1,
+             "item": {"kind": "effort_shape", "shape": "some_later_shape"}},
+            {"endpoint": "http://x.test/v1", "wire": "openai_compatible", "model": "m", "at": "soon",
+             "item": {"kind": "replay_field", "path": "reasoning_content"}},
+            {"endpoint": "http://x.test/v1", "wire": "openai_compatible", "model": "m", "at": 1,
+             "item": {"kind": "a_later_kind"}},
+            {"endpoint": "http://x.test/v1", "wire": "openai_compatible", "model": "m", "at": 2,
+             "item": {"kind": "replay_field", "path": "reasoning_content"}}
+        ]
+    }"#;
+    let cache: ModelCache = serde_json::from_str(json).unwrap();
+    assert_eq!(cache.connections["c"].models.len(), 1);
+    assert_eq!(cache.rejections.len(), 1);
+    assert_eq!(cache.rejections[0].item, replay("reasoning_content"));
+
+    let not_a_list: ModelCache =
+        serde_json::from_str(r#"{"connections": {}, "rejections": {"oops": 1}}"#).unwrap();
+    assert!(not_a_list.rejections.is_empty());
+}

@@ -272,7 +272,7 @@ impl ProfileModelSelector {
     /// The effort section's label: the level sent ("Medium effort", or "Default effort"
     /// when none is), marked when the saved choice had to be stepped down for this model.
     fn uncaged_effort_label(c: &crate::uncaged::ConnectionView) -> String {
-        if c.effort.dont_send {
+        if c.effort.nothing_sent() {
             return "No effort sent".to_string();
         }
         let label = format!("{} effort", c.effort.effective_label);
@@ -298,7 +298,7 @@ impl ProfileModelSelector {
                     .map(|(value, label)| (Some(value.clone()), label.clone())),
             )
             .map(|(value, label)| {
-                let is_sent = !effort.dont_send && value == effort.effective;
+                let is_sent = !effort.nothing_sent() && value == effort.effective;
                 let label = if is_sent && effort.adjusted {
                     format!("{label} (for {})", effort.saved_label)
                 } else {
@@ -390,7 +390,7 @@ impl ProfileModelSelector {
         ))));
         if effort.dont_send {
             items.push(MenuItem::Item(
-                MenuItemFields::new(format!("Send effort (Auto): {}", effort.saved_label))
+                MenuItemFields::new(format!("Send effort (Auto): {}", effort.sent_label()))
                     .with_on_select_action(control(crate::uncaged::EffortSubject::Effort, false)),
             ));
         }
@@ -2181,7 +2181,25 @@ impl TypedActionView for ProfileModelSelector {
                 effort,
             } => {
                 self.set_effort_menu_visibility(false, ctx);
-                match crate::uncaged::set_effort(connection_id, effort.as_deref()) {
+                // Choosing a level is asking for it to be sent: it also takes the current
+                // model off **Don't send** (GH100 invariant 17).
+                let dont_send_model = crate::uncaged::connections()
+                    .into_iter()
+                    .find(|c| &c.id == connection_id && c.effort.dont_send)
+                    .map(|c| c.model);
+                let result =
+                    crate::uncaged::set_effort(connection_id, effort.as_deref()).and_then(|()| {
+                        match &dont_send_model {
+                            Some(model) => crate::uncaged::set_model_control(
+                                connection_id,
+                                model,
+                                crate::uncaged::EffortSubject::Effort,
+                                false,
+                            ),
+                            None => Ok(()),
+                        }
+                    });
+                match result {
                     Ok(()) => {
                         let label = crate::uncaged::connections()
                             .into_iter()
@@ -2417,6 +2435,6 @@ impl Entity for ProfileModelSelector {
     type Event = ProfileModelSelectorEvent;
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 #[path = "profile_model_selector_tests.rs"]
 mod tests;

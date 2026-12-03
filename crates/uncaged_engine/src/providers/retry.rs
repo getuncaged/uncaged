@@ -236,8 +236,16 @@ fn normalize_path(name: &str) -> String {
         if segment.is_empty() {
             continue;
         }
-        if segment.chars().all(|c| c.is_ascii_digit()) {
+        // `messages.2` and OpenAI's `messages.[2]` → `messages[]`.
+        if segment.chars().all(|c| c.is_ascii_digit())
+            || (segment.starts_with('[') && segment.ends_with(']'))
+        {
             out.push_str("[]");
+            continue;
+        }
+        // A union member's tag (`thinking.adaptive.display`, as Anthropic's and
+        // pydantic's validation name it) isn't a field of the body.
+        if out == "thinking" && matches!(segment, "adaptive" | "enabled" | "disabled") {
             continue;
         }
         if !out.is_empty() {

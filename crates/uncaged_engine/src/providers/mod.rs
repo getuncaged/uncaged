@@ -125,7 +125,9 @@ pub fn build(
                 "openai_compatible",
                 EffortStyle::openai_compatible_default(base_url),
             ),
-            router: *router,
+            // A hand-written config or `UNCAGED_PROVIDER` pointed at an OpenRouter
+            // host is a router too (GH100 product invariant 12a).
+            router: *router || is_openrouter_host(base_url),
             controls: *model_controls,
         }),
         ProviderConfig::Acp {
@@ -202,6 +204,12 @@ fn claude_effort(
         log_held_back(model);
     }
     claude_thinking::choose_excluding(&level, mode, allows, &omissions.shapes, &omissions.fields)
+}
+
+/// Whether `base_url` is an OpenRouter host, whatever the wire: what is rejected
+/// behind it lasts for this run of the app only (GH100 product invariant 12a).
+pub(crate) fn is_openrouter_host(base_url: &str) -> bool {
+    GateWire::openai_compatible(base_url) == GateWire::OpenRouter
 }
 
 /// How one request attempt ended.
