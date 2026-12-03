@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::sse::SseDecoder;
 use super::{Provider, ProviderEvent, claude_effort, effort_fallback, replay_fallback};
 use crate::claude_thinking::ClaudeEffort;
+use crate::effort::RequestEffort;
 use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg};
 use crate::reasoning::{
@@ -23,8 +24,9 @@ pub struct AnthropicProvider {
     pub model: String,
     pub base_url: String,
     pub max_tokens: u32,
-    pub effort: Option<String>,
-    /// Whether `effort` is sent (`output_config`, in the shape the model's
+    /// The saved choice and the model's levels; the level is resolved per request.
+    pub effort: RequestEffort,
+    /// Whether the effort is sent (`output_config`, in the shape the model's
     /// thinking takes; see [`crate::claude_thinking`]), or never.
     pub effort_style: EffortStyle,
     /// The replay gate's record of live checks:
@@ -67,7 +69,7 @@ impl AnthropicProvider {
     /// What this request carries for the configured level, if anything.
     fn effort(&self) -> Option<ClaudeEffort> {
         claude_effort(
-            self.effort.as_deref(),
+            self.effort.level().as_deref(),
             self.effort_style,
             &self.base_url,
             &self.model,

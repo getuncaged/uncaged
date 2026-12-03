@@ -14,6 +14,10 @@
 //!        - `UNCAGED_MODEL=...`
 //!        - `UNCAGED_BASE_URL=...`
 //!        - `UNCAGED_ACP_COMMAND=...` (space-separated argv)
+//!
+//! Effort: on the HTTP providers, `effort_choice` is the level to edit by hand.
+//! `effort` is written for earlier versions, and is read as the choice only
+//! when `effort_choice` is absent.
 
 use std::path::PathBuf;
 use std::sync::RwLock;
@@ -67,15 +71,33 @@ pub enum ProviderConfig {
         base_url: String,
         #[serde(default = "default_max_tokens")]
         max_tokens: u32,
-        /// The effort level to send, resolved for `model` from the connection's
-        /// choice ([`crate::effort`]); `None` sends nothing.
+        /// The connection's saved effort choice; `None` is Default. Resolved
+        /// against `effort_levels` each time a request is built
+        /// ([`crate::effort::RequestEffort`]). The field to edit by hand.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::effort::deserialize_effort"
+        )]
+        effort_choice: Option<String>,
+        /// The current model's effort levels, in order; empty when it has none.
+        /// Absent (an earlier version's config): the choice is sent as it is.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::effort::deserialize_optional_levels"
+        )]
+        effort_levels: Option<Vec<String>>,
+        /// The level `effort_choice` resolves to for `model`, written so an
+        /// earlier version reading this file sends the same level. Read as the
+        /// choice only when `effort_choice` is absent.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::effort::deserialize_effort"
         )]
         effort: Option<String>,
-        /// How `effort` is sent ([`crate::effort_style`]). `None`, or a style
+        /// How the effort is sent ([`crate::effort_style`]). `None`, or a style
         /// this wire can't send, uses the wire's usual one: `output_config.effort`.
         #[serde(
             default,
@@ -100,15 +122,33 @@ pub enum ProviderConfig {
         /// A human label purely for logging/telemetry ("openai", "ollama", ...).
         #[serde(default)]
         label: Option<String>,
-        /// The effort level to send, resolved for `model` from the connection's
-        /// choice ([`crate::effort`]); `None` sends nothing.
+        /// The connection's saved effort choice; `None` is Default. Resolved
+        /// against `effort_levels` each time a request is built
+        /// ([`crate::effort::RequestEffort`]). The field to edit by hand.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::effort::deserialize_effort"
+        )]
+        effort_choice: Option<String>,
+        /// The current model's effort levels, in order; empty when it has none.
+        /// Absent (an earlier version's config): the choice is sent as it is.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::effort::deserialize_optional_levels"
+        )]
+        effort_levels: Option<Vec<String>>,
+        /// The level `effort_choice` resolves to for `model`, written so an
+        /// earlier version reading this file sends the same level. Read as the
+        /// choice only when `effort_choice` is absent.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::effort::deserialize_effort"
         )]
         effort: Option<String>,
-        /// How `effort` is sent ([`crate::effort_style`]). `None`, or a style
+        /// How the effort is sent ([`crate::effort_style`]). `None`, or a style
         /// this wire can't send, uses the wire's usual one: `reasoning_effort`.
         #[serde(
             default,
@@ -314,6 +354,8 @@ fn read_env_config() -> Option<UncagedConfig> {
             model: model.unwrap_or_else(|| "claude-sonnet-4-5".to_string()),
             base_url: base_url.unwrap_or_else(anthropic_base_url),
             max_tokens: DEFAULT_MAX_TOKENS,
+            effort_choice: None,
+            effort_levels: None,
             effort: None,
             effort_style: None,
         },
@@ -331,6 +373,8 @@ fn read_env_config() -> Option<UncagedConfig> {
                 model: model.unwrap_or_else(|| "gpt-4o".to_string()),
                 max_tokens: DEFAULT_MAX_TOKENS,
                 label: Some(provider.clone()),
+                effort_choice: None,
+                effort_levels: None,
                 effort: None,
                 effort_style: None,
             }

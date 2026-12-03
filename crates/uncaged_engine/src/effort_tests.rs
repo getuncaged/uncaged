@@ -358,3 +358,35 @@ fn malformed_values_load_as_their_defaults() {
     assert_eq!(nulls.effort, None);
     assert!(nulls.effort_levels.is_empty());
 }
+
+#[test]
+fn a_request_resolves_the_choice_an_engine_json_provider_carries() {
+    // GH100 product invariant 23.
+    let levels = strings(&["low", "medium", "high"]);
+    let from = |choice, effort, levels: Option<&[String]>| {
+        RequestEffort::from_config(choice, effort, levels).level()
+    };
+    assert_eq!(from(None, Some("high"), None).as_deref(), Some("high"));
+    assert_eq!(
+        from(None, Some("high"), Some(&levels)).as_deref(),
+        Some("high")
+    );
+    assert_eq!(
+        from(Some("medium"), Some("high"), Some(&levels)).as_deref(),
+        Some("medium"),
+        "effort_choice wins"
+    );
+    assert_eq!(
+        from(Some("max"), Some("high"), Some(&levels)).as_deref(),
+        Some("high"),
+        "the choice steps down against the levels"
+    );
+    assert_eq!(from(None, Some("high"), Some(&[])), None, "no levels");
+    assert_eq!(from(Some("low"), None, None).as_deref(), Some("low"));
+    assert_eq!(from(None, None, Some(&levels)), None, "Default");
+    assert_eq!(
+        RequestEffort::exactly(Some("turbo")).level().as_deref(),
+        Some("turbo")
+    );
+    assert_eq!(RequestEffort::exactly(None).level(), None);
+}

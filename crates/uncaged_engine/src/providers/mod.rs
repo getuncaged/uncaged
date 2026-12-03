@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::claude_thinking::{self, ClaudeEffort, ThinkingMode};
 use crate::config::{ProviderConfig, UncagedConfig};
+use crate::effort::RequestEffort;
 use crate::effort_style::EffortStyle;
 use crate::model::Conversation;
 use crate::model_cache;
@@ -70,6 +71,8 @@ pub fn build(
             model,
             base_url,
             max_tokens,
+            effort_choice,
+            effort_levels,
             effort,
             effort_style,
         } => Box::new(anthropic::AnthropicProvider {
@@ -77,7 +80,11 @@ pub fn build(
             model: model.clone(),
             base_url: base_url.clone(),
             max_tokens: *max_tokens,
-            effort: effort.clone(),
+            effort: RequestEffort::from_config(
+                effort_choice.as_deref(),
+                effort.as_deref(),
+                effort_levels.as_deref(),
+            ),
             effort_style: EffortStyle::for_request(
                 *effort_style,
                 "anthropic",
@@ -90,6 +97,8 @@ pub fn build(
             api_key,
             model,
             max_tokens,
+            effort_choice,
+            effort_levels,
             effort,
             effort_style,
             ..
@@ -98,7 +107,11 @@ pub fn build(
             api_key: api_key.clone(),
             model: model.clone(),
             max_tokens: *max_tokens,
-            effort: effort.clone(),
+            effort: RequestEffort::from_config(
+                effort_choice.as_deref(),
+                effort.as_deref(),
+                effort_levels.as_deref(),
+            ),
             effort_style: EffortStyle::for_request(
                 *effort_style,
                 "openai_compatible",
