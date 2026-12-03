@@ -801,8 +801,22 @@ fn lmstudio_models_carry_their_reasoning_options() {
         spec(&["off", "on"], Some("on")),
         "LM Studio's own names, Off first"
     );
-    assert_eq!(models[2].effort, None, "no reasoning field: unknown");
+    assert_eq!(
+        models[2].effort, None,
+        "vision and tools but no reasoning field: unknown, not no levels"
+    );
     assert_eq!(parse_lmstudio_models(&json!({"data": []})), None);
+
+    let says_none = json!({"models": [{
+        "type": "llm",
+        "key": "plain",
+        "capabilities": {"reasoning": {"allowed_options": []}}
+    }]});
+    assert_eq!(
+        parse_lmstudio_models(&says_none).unwrap()[0].effort,
+        spec(&[], None),
+        "an empty list is a report of no levels"
+    );
 }
 
 /// Shaped like llama.cpp's `GET /props` (tools/server/README.md).

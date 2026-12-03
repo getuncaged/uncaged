@@ -72,15 +72,36 @@ fn an_unsupported_choice_steps_down_to_the_next_lower_supported_level() {
     // Gaps are skipped: the highest level below wins, not the nearest name.
     let sparse = strings(&["low", "high"]);
     assert_eq!(effective(Some("medium"), &sparse).as_deref(), Some("low"));
-    // `minimal` steps down to the model's own "off" name.
-    let with_none = strings(&["none", "low", "medium", "high"]);
-    assert_eq!(
-        effective(Some("minimal"), &with_none).as_deref(),
-        Some("none")
-    );
     // `none` and `off` are the same level; the model's own spelling is sent.
     let with_off = strings(&["off", "low"]);
     assert_eq!(effective(Some("none"), &with_off).as_deref(), Some("off"));
+}
+
+#[test]
+fn a_level_that_asks_for_reasoning_never_turns_it_off() {
+    // GH100 success 1b.
+    let on_off = strings(&["off", "on"]);
+    assert_eq!(effective(Some("high"), &on_off).as_deref(), Some("on"));
+    assert_eq!(effective(Some("minimal"), &on_off).as_deref(), Some("on"));
+    assert_eq!(
+        effective(Some("high"), &strings(&["on"])).as_deref(),
+        Some("on")
+    );
+    let with_none = strings(&["none", "low", "medium", "high"]);
+    assert_eq!(effective(Some("low"), &with_none).as_deref(), Some("low"));
+    // With `low` rejected, nothing at or below Low asks for reasoning.
+    let low_rejected = strings(&["none", "medium", "high"]);
+    assert_eq!(effective(Some("low"), &low_rejected), None);
+    assert_eq!(effective(Some("minimal"), &with_none), None);
+    // Off still resolves to the model's own Off.
+    assert_eq!(effective(Some("off"), &on_off).as_deref(), Some("off"));
+    assert_eq!(effective(Some("off"), &with_none).as_deref(), Some("none"));
+    assert_eq!(effective(Some("off"), &strings(&["on"])), None);
+    // `on` stands in only when it's the model's only level that asks for
+    // reasoning: otherwise the ranked levels decide.
+    let low_and_on = strings(&["off", "low", "on"]);
+    assert_eq!(effective(Some("high"), &low_and_on).as_deref(), Some("low"));
+    assert_eq!(effective(Some("minimal"), &low_and_on), None);
 }
 
 #[test]
@@ -135,6 +156,18 @@ fn levels_come_from_the_manual_field_then_discovery_then_the_built_in_table() {
     // A provider that reports no levels for the model isn't overridden by the table.
     from.discovered = Some(&[]);
     assert_eq!(levels(&from), (Vec::new(), None));
+
+    // ...but the manual field still overrides that report (GH100 invariant 1c).
+    from.manual = &manual;
+    assert_eq!(
+        levels(&from),
+        (strings(&["low", "high"]), Some(LevelSource::Manual))
+    );
+
+    // Nothing reported is unknown, not "no levels": the table applies.
+    from.manual = &[];
+    from.discovered = None;
+    assert_eq!(levels(&from).1, Some(LevelSource::BuiltIn));
 }
 
 #[test]
