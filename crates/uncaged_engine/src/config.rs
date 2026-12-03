@@ -122,6 +122,11 @@ pub enum ProviderConfig {
         /// A human label purely for logging/telemetry ("openai", "ollama", ...).
         #[serde(default)]
         label: Option<String>,
+        /// The endpoint routes each request to an upstream it picks: the
+        /// `openrouter` preset or an OpenRouter host. What it rejects is kept
+        /// for this run of the app only ([`crate::rejections`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        router: bool,
         /// The connection's saved effort choice; `None` is Default. Resolved
         /// against `effort_levels` each time a request is built
         /// ([`crate::effort::RequestEffort`]). The field to edit by hand.
@@ -373,6 +378,7 @@ fn read_env_config() -> Option<UncagedConfig> {
                 model: model.unwrap_or_else(|| "gpt-4o".to_string()),
                 max_tokens: DEFAULT_MAX_TOKENS,
                 label: Some(provider.clone()),
+                router: provider == "openrouter",
                 effort_choice: None,
                 effort_levels: None,
                 effort: None,

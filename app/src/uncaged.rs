@@ -631,6 +631,13 @@ mod imp {
         uncaged_engine::discover_models(id).map_err(|e| e.to_string())
     }
 
+    /// [`discover_models`], for the connection editor's **Refresh models** only: when
+    /// it succeeds, what the connection's endpoint rejected is cleared too, so requests
+    /// try those again. Blocking: run it off the UI thread.
+    pub fn refresh_models(id: &str) -> Result<(), String> {
+        uncaged_engine::refresh_models(id).map_err(|e| e.to_string())
+    }
+
     /// Model discovery's state for connection `id`.
     pub fn discovery(id: &str) -> DiscoveryView {
         connections()
@@ -714,6 +721,9 @@ mod imp {
     pub fn discover_models(_id: &str) -> Result<(), String> {
         Err("The local engine is not available on this build.".to_string())
     }
+    pub fn refresh_models(_id: &str) -> Result<(), String> {
+        Err("The local engine is not available on this build.".to_string())
+    }
     pub fn discovery(_id: &str) -> DiscoveryView {
         DiscoveryView::default()
     }
@@ -722,7 +732,7 @@ mod imp {
 pub use imp::{
     activate, add_configured, catalog_sections, connect, connections, discover_models, discovery,
     effort_styles, effort_view, engine_active, format_effort_levels, parse_effort_levels,
-    preset_allows_multiple, preset_seed, remove, set_effort, set_model, update,
+    preset_allows_multiple, preset_seed, refresh_models, remove, set_effort, set_model, update,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]

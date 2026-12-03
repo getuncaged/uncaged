@@ -45,6 +45,7 @@ use crate::claude_thinking::ThinkingCaps;
 use crate::connections::{self, Connection};
 use crate::effort;
 use crate::model_cache::{self, CachedDiscovery, EffortSpec, ModelInfo};
+use crate::rejections;
 use crate::replay_gate::GateWire;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -93,6 +94,8 @@ pub(crate) struct Found {
     /// Models whose levels a probe couldn't fetch this time (it failed, or the
     /// model was past the [`Limits`]). They keep what an earlier refresh found.
     pub unresolved: Vec<String>,
+    /// The server is a router (LiteLLM answered `/model_group/info`).
+    pub router: bool,
 }
 
 impl Found {
@@ -100,6 +103,7 @@ impl Found {
         Self {
             models,
             unresolved: Vec::new(),
+            router: false,
         }
     }
 }
@@ -112,6 +116,24 @@ impl Found {
 ///
 /// Blocking: call it off the UI thread, and outside a tokio runtime.
 pub fn discover(id: &str) -> anyhow::Result<()> {
+    discover_with(id, refresh)
+}
+
+/// [`discover`], for the editor's **Refresh models** only: when discovery
+/// succeeds, it also clears what the connection's endpoint rejected, so the
+/// next request tries those items again (GH100 product invariant 13).
+/// Background discovery and the picker's first open use [`discover`], which
+/// keeps them.
+///
+/// Blocking: call it off the UI thread, and outside a tokio runtime.
+pub fn refresh_models(id: &str) -> anyhow::Result<()> {
+    discover_with(id, refresh_and_clear)
+}
+
+fn discover_with(
+    id: &str,
+    run: impl FnOnce(&Connection, &std::path::Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let roster = connections::load_or_seed();
     let Some(conn) = roster.get(id) else {
         anyhow::bail!("no connection {id}");
@@ -119,11 +141,23 @@ pub fn discover(id: &str) -> anyhow::Result<()> {
     if conn.wire == "cli" {
         return Ok(());
     }
-    refresh(conn, &model_cache::cache_path())?;
+    run(conn, &model_cache::cache_path())?;
     if let Err(err) = connections::reproject_if_active(id) {
         tracing::warn!("uncaged: couldn't apply the discovered models: {err}");
     }
     Ok(())
+}
+
+/// [`refresh`], then, if it succeeded, clear `conn`'s endpoint's rejections.
+pub(crate) fn refresh_and_clear(
+    conn: &Connection,
+    cache_path: &std::path::Path,
+) -> anyhow::Result<()> {
+    refresh(conn, cache_path)?;
+    rejections::clear_endpoint(
+        cache_path,
+        &rejections::endpoint_key(&conn.wire, &conn.base_url),
+    )
 }
 
 /// Discover `conn`'s models and record the outcome in the cache at `cache_path`.
@@ -141,9 +175,11 @@ pub(crate) fn refresh_with(
     let now = model_cache::now();
     match discover_for(conn, limits) {
         Ok(found) => {
+            let router = found.router;
             model_cache::modify_at(cache_path, |cache| {
                 let models = keep_earlier_levels(found, cache.entry(&conn.id, &server));
-                cache.record_success(&conn.id, &server, models, now)
+                cache.record_success(&conn.id, &server, models, now);
+                cache.set_router(&conn.id, &server, router);
             })?;
             Ok(())
         }
@@ -168,6 +204,7 @@ pub(crate) fn keep_earlier_levels(
     let Found {
         mut models,
         unresolved,
+        ..
     } = found;
     let Some(earlier) = earlier else {
         return models;
@@ -365,7 +402,11 @@ fn ids_after_failed_native_list(fetcher: &Fetcher, native: anyhow::Error) -> any
     tracing::debug!("uncaged: the server's own model list failed ({native}); reading /models");
     let models = model_ids(fetcher).map_err(|_| native)?;
     let unresolved = models.iter().map(|model| model.id.clone()).collect();
-    Ok(Found { models, unresolved })
+    Ok(Found {
+        models,
+        unresolved,
+        router: false,
+    })
 }
 
 /// Ollama: `GET /api/tags` for the models, then `POST /api/show` for each one
@@ -441,8 +482,11 @@ fn custom_models(fetcher: &Fetcher) -> anyhow::Result<Found> {
     }
 
     // LiteLLM describes each model group. It fills only what llama.cpp left.
+    // Answering at all makes the server a router (GH100 product invariant 12a).
+    let mut router = false;
     match litellm_model_groups(fetcher) {
         Ok(groups) => {
+            router = true;
             for model in models.iter_mut().filter(|model| model.effort.is_none()) {
                 if let Some((_, levels)) = groups.iter().find(|(group, _)| *group == model.id) {
                     model.effort = Some(EffortSpec {
@@ -467,7 +511,11 @@ fn custom_models(fetcher: &Fetcher) -> anyhow::Result<Found> {
     } else {
         Vec::new()
     };
-    Ok(Found { models, unresolved })
+    Ok(Found {
+        models,
+        unresolved,
+        router,
+    })
 }
 
 /// LiteLLM's `GET {base}/model_group/info`, at the base URL as it is. LiteLLM
