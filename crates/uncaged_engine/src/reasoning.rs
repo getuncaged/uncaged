@@ -147,49 +147,6 @@ impl Reasoning {
     }
 }
 
-/// The reasoning formats this engine reads from the stream and sends back
-/// unchanged, to the model that produced them, on every later turn.
-///
-/// This is the replay gate's hook (#74, [`crate::replay_gate`]). The gate
-/// holds back effort from models that need their reasoning replayed in tool
-/// loops unless replay exists for the format their family sends on that wire
-/// ([`crate::replay_gate::replay_format`], checked with [`is_replayed`]) and a
-/// tool loop has passed live for that family, wire and effort shape.
-///
-/// Which format a (model family, wire) pair uses: the Anthropic wire sends
-/// `thinking` / `redacted_thinking`; OpenRouter sends `reasoning_details`;
-/// DeepSeek and Kimi send `reasoning_content`; Ollama and LM Studio send
-/// `reasoning`.
-pub const REPLAYED_FORMATS: &[ReasoningFormat] = &[
-    ReasoningFormat::AnthropicThinking,
-    ReasoningFormat::AnthropicRedactedThinking,
-    ReasoningFormat::ReasoningContent,
-    ReasoningFormat::Reasoning,
-    ReasoningFormat::ReasoningDetails,
-];
-
-/// A reasoning output format, as it arrives in a stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReasoningFormat {
-    /// Anthropic `thinking` blocks, with their `signature`.
-    AnthropicThinking,
-    /// Anthropic `redacted_thinking` blocks.
-    AnthropicRedactedThinking,
-    /// Chat Completions `reasoning_content` (DeepSeek, Kimi).
-    ReasoningContent,
-    /// Chat Completions `reasoning` (OpenRouter, Ollama).
-    Reasoning,
-    /// OpenRouter's `reasoning_details`.
-    ReasoningDetails,
-}
-
-/// Whether reasoning in `format` is replayed on later turns. The replay gate
-/// asks this before it lets a model that needs replay be sent effort; it
-/// still requires that model family and wire to pass a tool loop first.
-pub fn is_replayed(format: ReasoningFormat) -> bool {
-    REPLAYED_FORMATS.contains(&format)
-}
-
 /// Adds one streamed `reasoning_details` entry to `details`. OpenRouter
 /// streams a detail in fragments that share its `index` and `type`; they are
 /// joined into one entry (string fields concatenated, other fields taken from

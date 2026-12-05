@@ -123,16 +123,3 @@ fn details_text_shows_text_and_summaries_only() {
     ];
     assert_eq!(details_text(&fragments), "Plan: look first.");
 }
-
-#[test]
-fn every_format_the_engine_reads_is_replayed() {
-    for format in [
-        ReasoningFormat::AnthropicThinking,
-        ReasoningFormat::AnthropicRedactedThinking,
-        ReasoningFormat::ReasoningContent,
-        ReasoningFormat::Reasoning,
-        ReasoningFormat::ReasoningDetails,
-    ] {
-        assert!(is_replayed(format), "{format:?}");
-    }
-}

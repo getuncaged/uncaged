@@ -17,15 +17,13 @@
 //! - **Off** is offered only when the model can turn thinking off
 //!   (`thinking.types.disabled`), and sends `thinking: {type: "disabled"}`.
 //!   Where disabling is a 400 (Opus 5.5, Sonnet 5.5, Fable), Off sends nothing.
-//!   Turning thinking off produces no reasoning to replay, so the replay gate
-//!   doesn't hold it back.
 //!
-//! The adaptive and budget shapes are new request shapes, so the
-//! [replay gate](crate::replay_gate) decides whether they go out. Until one has
-//! passed, a model keeps what it was sent before this part: an adaptive model
-//! (and a budget-only one that takes `output_config.effort`, like Opus 4.5)
-//! gets `output_config.effort` alone, which has a recorded pass; any other
-//! budget-only model gets nothing.
+//! The adaptive and budget shapes wait behind one switch,
+//! [`ANTHROPIC_THINKING_SHAPES`], until the Claude tool-loop check passes (GH100
+//! product invariant 20, #110). While it's off, every model on the wire keeps
+//! what it was sent before this part, whatever its ID: an adaptive model (and a
+//! budget-only one that takes `output_config.effort`, like Opus 4.5) gets
+//! `output_config.effort` alone, and any other budget-only model gets nothing.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -47,11 +45,18 @@ pub enum EffortShape {
     /// Anthropic's `thinking: {type: "enabled", budget_tokens}`, for
     /// budget-only Claude models (#77).
     BudgetThinking,
-    /// Anthropic's `thinking: {type: "disabled"}`, for Off. Only ever recorded,
-    /// when a model refuses it: it turns reasoning off, so the replay gate
-    /// never judges it.
+    /// Anthropic's `thinking: {type: "disabled"}`, for Off.
     DisabledThinking,
 }
+
+/// Whether requests on the Anthropic wire may use the adaptive and budget
+/// thinking shapes (GH100 product invariant 20, maintainer decision on #101).
+/// While it's off, those shapes are skipped for every model on the wire,
+/// whatever its ID. It's turned on by #110, after the Claude tool-loop check
+/// and after #109 stops [`ThinkingMode::of`] from reading the ID when
+/// capabilities are unknown; until #109, turning it on would send adaptive
+/// thinking only to unknown models whose ID contains `claude`.
+pub const ANTHROPIC_THINKING_SHAPES: bool = false;
 
 /// How far `max_tokens` must stay above a thinking budget, so the reply still
 /// has room after the thinking.
@@ -197,14 +202,12 @@ impl ClaudeEffort {
         }
     }
 
-    /// The shape the replay gate judges; `None` for [`ClaudeEffort::Disabled`],
-    /// which turns reasoning off and so has nothing to replay.
-    pub fn gated_shape(&self) -> Option<EffortShape> {
+    /// Whether this is one of the thinking shapes [`ANTHROPIC_THINKING_SHAPES`]
+    /// holds back.
+    fn is_thinking_shape(&self) -> bool {
         match self {
-            ClaudeEffort::Disabled => None,
-            ClaudeEffort::OutputConfig(_) | ClaudeEffort::Adaptive(_) | ClaudeEffort::Budget(_) => {
-                Some(self.shape())
-            }
+            ClaudeEffort::Adaptive(_) | ClaudeEffort::Budget(_) => true,
+            ClaudeEffort::OutputConfig(_) | ClaudeEffort::Disabled => false,
         }
     }
 
@@ -302,9 +305,9 @@ impl ClaudeEffort {
     }
 }
 
-/// The ways `level` can go out for a model in `mode`, best first, before the
-/// replay gate: a model's own thinking shape, then what it was sent before
-/// #77. Empty when nothing is sent for the level.
+/// The ways `level` can go out for a model in `mode`, best first: a model's
+/// own thinking shape, then what it was sent before #77. Empty when nothing is
+/// sent for the level.
 pub fn candidates(level: &str, mode: ThinkingMode) -> Vec<ClaudeEffort> {
     if is_off(level) {
         return if mode.can_disable() {
@@ -345,36 +348,96 @@ pub fn covers(field: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('.'))
 }
 
-/// What a request carries for `level` on a model in `mode`: the first of its
-/// [`candidates`] whose shape `allows` (the replay gate) lets through.
-pub fn choose(
-    level: &str,
-    mode: ThinkingMode,
-    allows: impl Fn(EffortShape) -> bool,
-) -> Option<ClaudeEffort> {
-    choose_excluding(level, mode, allows, &[], &[])
+/// What a request carries for `level` on a model in `mode`, with nothing
+/// refused: [`to_send`] with no rejections.
+#[cfg(test)]
+pub fn choose(level: &str, mode: ThinkingMode, thinking_shapes: bool) -> Option<ClaudeEffort> {
+    to_send(level, mode, thinking_shapes, &[], &[])
 }
 
-/// [`choose`], skipping the shapes a server refused and the shapes that send
-/// a field it rejected (GH100 product invariants 3 and 8).
-pub fn choose_excluding(
+/// What a request carries for `level` on a model in `mode`: what the model
+/// can take ([`choose_excluding`]), less the thinking shapes unless
+/// `thinking_shapes` ([`ANTHROPIC_THINKING_SHAPES`] outside tests). The request
+/// builder and the editor both ask this, so they never disagree.
+pub fn to_send(
     level: &str,
     mode: ThinkingMode,
-    allows: impl Fn(EffortShape) -> bool,
+    thinking_shapes: bool,
     rejected_shapes: &[EffortShape],
     rejected_fields: &[String],
 ) -> Option<ClaudeEffort> {
-    candidates(level, mode).into_iter().find(|effort| {
-        effort.gated_shape().is_none_or(&allows)
-            && !rejected_shapes.contains(&effort.shape())
-            && !effort.sends_any(rejected_fields)
+    first_candidate(level, mode, rejected_shapes, rejected_fields, |effort| {
+        thinking_shapes || !effort.is_thinking_shape()
     })
 }
 
-/// Whether the replay gate keeps `level` off the request for a model in
-/// `mode`: something would be sent for it, but no shape has passed.
-pub fn held_back(level: &str, mode: ThinkingMode, allows: impl Fn(EffortShape) -> bool) -> bool {
-    !candidates(level, mode).is_empty() && choose(level, mode, allows).is_none()
+/// What the model can take for `level` in `mode`: the first of its
+/// [`candidates`] a server hasn't refused, skipping the shapes it refused and
+/// the shapes that send a field it rejected (GH100 product invariants 3 and 8).
+/// The switch isn't applied: that's [`to_send`].
+pub fn choose_excluding(
+    level: &str,
+    mode: ThinkingMode,
+    rejected_shapes: &[EffortShape],
+    rejected_fields: &[String],
+) -> Option<ClaudeEffort> {
+    first_candidate(level, mode, rejected_shapes, rejected_fields, |_| true)
+}
+
+/// Whether the switch alone keeps `level` off the request: the model can take
+/// it, but only in a thinking shape `thinking_shapes` (the switch,
+/// [`ANTHROPIC_THINKING_SHAPES`], outside tests) holds back. For example, a
+/// budget-only model that doesn't take `output_config.effort`, such as Haiku 4.5.
+pub fn held_by_switch(
+    level: &str,
+    mode: ThinkingMode,
+    thinking_shapes: bool,
+    rejected_shapes: &[EffortShape],
+    rejected_fields: &[String],
+) -> bool {
+    choose_excluding(level, mode, rejected_shapes, rejected_fields).is_some()
+        && to_send(
+            level,
+            mode,
+            thinking_shapes,
+            rejected_shapes,
+            rejected_fields,
+        )
+        .is_none()
+}
+
+/// Whether rejections alone keep `level` off the request: the model has a way
+/// to send it, and the server refused every one (a refused `thinking.type:
+/// disabled` for Off, say), though other levels may still go out.
+pub fn rejected_out(
+    level: &str,
+    mode: ThinkingMode,
+    rejected_shapes: &[EffortShape],
+    rejected_fields: &[String],
+) -> bool {
+    !candidates(level, mode).is_empty()
+        && choose_excluding(level, mode, rejected_shapes, rejected_fields).is_none()
+}
+
+/// Whether the model has no way at all to take `level`, rejections aside: Off
+/// for a model that can't disable thinking, or a hand-added level a budget-only
+/// model has no budget for and no `output_config.effort` to carry.
+pub fn not_taken(level: &str, mode: ThinkingMode) -> bool {
+    candidates(level, mode).is_empty()
+}
+
+fn first_candidate(
+    level: &str,
+    mode: ThinkingMode,
+    rejected_shapes: &[EffortShape],
+    rejected_fields: &[String],
+    allowed: impl Fn(&ClaudeEffort) -> bool,
+) -> Option<ClaudeEffort> {
+    candidates(level, mode).into_iter().find(|effort| {
+        allowed(effort)
+            && !rejected_shapes.contains(&effort.shape())
+            && !effort.sends_any(rejected_fields)
+    })
 }
 
 #[cfg(test)]

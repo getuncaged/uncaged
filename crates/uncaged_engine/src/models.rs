@@ -44,7 +44,6 @@ use tokio::time::Instant;
 use crate::claude_thinking::ThinkingCaps;
 use crate::connections::{self, Connection};
 use crate::model_cache::{self, CachedDiscovery, EffortSpec, ModelInfo};
-use crate::replay_gate::GateWire;
 use crate::{effort, rejections};
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -342,13 +341,6 @@ fn client() -> anyhow::Result<Client> {
         .build()?)
 }
 
-/// Whether discovery reads OpenRouter's model fields for this connection: the
-/// OpenRouter preset, or any connection to its host.
-fn is_openrouter(conn: &Connection) -> bool {
-    conn.preset == "openrouter"
-        || GateWire::openai_compatible(&conn.base_url) == GateWire::OpenRouter
-}
-
 fn discover_for(conn: &Connection, limits: Limits) -> anyhow::Result<Found> {
     let server = model_cache::server_key(&conn.wire, &conn.base_url);
     if server.is_empty() {
@@ -368,7 +360,7 @@ fn discover_for(conn: &Connection, limits: Limits) -> anyhow::Result<Found> {
     };
     if anthropic {
         anthropic_models(&fetcher, endpoint(&server, "/v1/models")?).map(Found::complete)
-    } else if is_openrouter(conn) {
+    } else if conn.is_router() {
         openrouter_models(&fetcher, endpoint(&server, "/models")?).map(Found::complete)
     } else {
         match conn.preset.as_str() {

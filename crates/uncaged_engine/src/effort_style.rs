@@ -7,8 +7,7 @@
 //! - **`reasoning: {effort}`**: OpenRouter.
 //! - **`output_config: {effort}`**: Anthropic.
 //! - **Never send**: for a proxy or custom endpoint that rejects unknown
-//!   parameters. It takes precedence over everything else, the replay gate
-//!   included.
+//!   parameters. It takes precedence over everything else.
 //!
 //! A connection stores a style only when it differs from its preset's
 //! ([`EffortStyle::preset_default`]), so a connection follows its preset until
@@ -17,7 +16,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
-use crate::replay_gate::EffortShape;
+use crate::claude_thinking::EffortShape;
 
 /// How a connection sends its effort level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,7 +71,7 @@ impl EffortStyle {
         }
     }
 
-    /// The request shape the replay gate judges; `None` for [`EffortStyle::Never`],
+    /// The request shape this style sends; `None` for [`EffortStyle::Never`],
     /// which sends nothing.
     pub fn shape(self) -> Option<EffortShape> {
         match self {

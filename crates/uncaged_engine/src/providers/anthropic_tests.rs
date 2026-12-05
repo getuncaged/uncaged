@@ -2,7 +2,9 @@ use futures::StreamExt as _;
 use serde_json::{Value, json};
 
 use super::{AnthropicProvider, StreamState, build_messages};
-use crate::claude_thinking::{self, ClaudeEffort, ThinkingCaps, ThinkingMode};
+use crate::claude_thinking::{
+    self, ANTHROPIC_THINKING_SHAPES, ClaudeEffort, EffortShape, ThinkingCaps, ThinkingMode,
+};
 use crate::effort::RequestEffort;
 use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg, ToolResult, ToolSpec, ToolUse};
@@ -15,7 +17,6 @@ use crate::reasoning::{
     Reasoning, ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire,
 };
 use crate::rejections::{self, RejectedItem, Target};
-use crate::replay_gate::{self, EffortShape, GateWire, LiveCheck, ReplayFamily, Verdict};
 
 fn provider(model: &str, effort: Option<&str>) -> AnthropicProvider {
     AnthropicProvider {
@@ -25,7 +26,7 @@ fn provider(model: &str, effort: Option<&str>) -> AnthropicProvider {
         max_tokens: 4096,
         effort: RequestEffort::exactly(effort),
         effort_style: EffortStyle::OutputConfig,
-        live_checks: replay_gate::LIVE_CHECKS,
+        thinking_shapes: ANTHROPIC_THINKING_SHAPES,
         conversation_id: format!("conversation-{model}"),
         controls: Default::default(),
     }
@@ -43,23 +44,6 @@ fn conversation() -> Conversation {
     }
 }
 
-const fn claude_check(shape: EffortShape, verdict: Verdict) -> LiveCheck {
-    LiveCheck {
-        family: ReplayFamily::Claude,
-        wire: GateWire::Anthropic,
-        shape,
-        verdict,
-        host: "test",
-    }
-}
-
-/// The gate once a maintainer has recorded passes for #77's shapes.
-const ALL_PASSED: &[LiveCheck] = &[
-    claude_check(EffortShape::OutputConfigEffort, Verdict::Passed),
-    claude_check(EffortShape::AdaptiveThinking, Verdict::Passed),
-    claude_check(EffortShape::BudgetThinking, Verdict::Passed),
-];
-
 fn caps(types: &[&str], takes_effort: bool) -> ThinkingCaps {
     ThinkingCaps {
         types: types.iter().map(|t| t.to_string()).collect(),
@@ -67,23 +51,29 @@ fn caps(types: &[&str], takes_effort: bool) -> ThinkingCaps {
     }
 }
 
-/// What `provider` sends for its level on a model in `mode`, with the gate's
-/// record `checks`.
+/// What `provider` sends for its level on a model in `mode`, with the
+/// thinking shapes switched on or off.
 fn effort_in(
     provider: &AnthropicProvider,
     mode: ThinkingMode,
-    checks: &[LiveCheck],
+    thinking_shapes: bool,
 ) -> Option<ClaudeEffort> {
     let level = provider.effort.level()?;
-    claude_thinking::choose(&level, mode, |shape| {
-        replay_gate::allows_with(checks, GateWire::Anthropic, &provider.model, shape)
-    })
+    claude_thinking::choose(&level, mode, thinking_shapes)
 }
 
 /// The request body `provider` builds for its level on a model in `mode`.
-fn body_in(provider: &AnthropicProvider, mode: ThinkingMode, checks: &[LiveCheck]) -> Value {
-    provider.request_body(&conversation(), effort_in(provider, mode, checks).as_ref())
+fn body_in(provider: &AnthropicProvider, mode: ThinkingMode, thinking_shapes: bool) -> Value {
+    provider.request_body(
+        &conversation(),
+        effort_in(provider, mode, thinking_shapes).as_ref(),
+    )
 }
+
+/// The thinking shapes switched on, as they will be once #110's check passes.
+const SHAPES_ON: bool = true;
+/// The thinking shapes switched off, as they ship until then.
+const SHAPES_OFF: bool = false;
 
 const ADAPTIVE: ThinkingMode = ThinkingMode::Adaptive { can_disable: false };
 const ADAPTIVE_CAN_DISABLE: ThinkingMode = ThinkingMode::Adaptive { can_disable: true };
@@ -93,16 +83,15 @@ const BUDGET: ThinkingMode = ThinkingMode::Budget {
 };
 
 #[test]
-fn never_send_sends_nothing_even_where_the_shape_passed() {
-    // Claude on the Anthropic wire has passed the replay gate, but a connection
-    // set to never send effort gets none.
+fn never_send_sends_nothing_whatever_the_switch() {
+    // A connection set to never send effort gets none, thinking shapes or not.
     let mut claude = provider("claude-sonnet-4-5", Some("high"));
     assert_eq!(
         claude.effort(),
         Some(ClaudeEffort::OutputConfig("high".into()))
     );
     claude.effort_style = EffortStyle::Never;
-    claude.live_checks = ALL_PASSED;
+    claude.thinking_shapes = SHAPES_ON;
     assert_eq!(claude.effort(), None);
     let body = claude.request_body(&conversation(), claude.effort().as_ref());
     assert!(body.get("output_config").is_none());
@@ -112,7 +101,7 @@ fn never_send_sends_nothing_even_where_the_shape_passed() {
 #[test]
 fn with_default_the_body_is_unchanged() {
     let mut provider = provider("claude-sonnet-4-5", None);
-    provider.live_checks = ALL_PASSED;
+    provider.thinking_shapes = SHAPES_ON;
     let conversation = conversation();
     let body = provider.request_body(&conversation, provider.effort().as_ref());
     assert_eq!(
@@ -134,9 +123,8 @@ fn with_default_the_body_is_unchanged() {
 
 #[test]
 fn claude_keeps_getting_output_config_effort() {
-    // `output_config.effort` is recorded as passed for Claude on this wire, and
-    // the adaptive shape isn't yet, so the level goes out as before, in the
-    // provider's own name, without `thinking`.
+    // The thinking shapes are switched off, so the level goes out as before, in
+    // the provider's own name, without `thinking`.
     let claude = provider("claude-opus-4-8", Some("xhigh"));
     assert_eq!(
         claude.effort(),
@@ -149,60 +137,38 @@ fn claude_keeps_getting_output_config_effort() {
 }
 
 #[test]
-fn without_a_pass_claude_would_be_sent_no_effort() {
-    // The gate itself: with no recorded check, or a failed one, nothing is sent.
-    let claude = provider("claude-opus-4-8", Some("high"));
-    assert!(!replay_gate::allows_with(
-        &[],
-        GateWire::Anthropic,
-        &claude.model,
-        EffortShape::OutputConfigEffort
-    ));
-    let failed = [claude_check(
-        EffortShape::OutputConfigEffort,
-        Verdict::Failed,
-    )];
-    assert!(!replay_gate::allows_with(
-        &failed,
-        GateWire::Anthropic,
-        &claude.model,
-        EffortShape::OutputConfigEffort
-    ));
-    assert_eq!(effort_in(&claude, ADAPTIVE, &failed), None);
-}
-
-#[test]
-fn deepseek_and_kimi_on_the_anthropic_wire_stay_held_back() {
-    for model in ["deepseek-chat", "kimi-k2-thinking"] {
-        let mut provider = provider(model, Some("high"));
-        assert_eq!(provider.effort(), None, "{model}");
-        // Claude's passes don't cover them.
-        provider.live_checks = ALL_PASSED;
-        assert_eq!(provider.effort(), None, "{model}");
+fn deepseek_kimi_and_other_ids_get_the_level_like_claude() {
+    // No family is held back: with no known capabilities, every ID gets
+    // `output_config.effort` while the thinking shapes are off.
+    for model in [
+        "claude-opus-4-8",
+        "deepseek-chat",
+        "kimi-k2-thinking",
+        "MiniMax-M2",
+        "acme-x1",
+    ] {
+        let provider = provider(model, Some("high"));
+        assert_eq!(
+            provider.effort(),
+            Some(ClaudeEffort::OutputConfig("high".into())),
+            "{model}"
+        );
+        let body = provider.request_body(&conversation(), provider.effort().as_ref());
+        assert_eq!(
+            body["output_config"],
+            json!({ "effort": "high" }),
+            "{model}"
+        );
+        assert!(body.get("thinking").is_none(), "{model}");
     }
-}
-
-#[test]
-fn a_model_that_needs_no_replay_is_sent_its_level() {
-    // Not Claude and no known capabilities: no thinking, `output_config.effort`
-    // as before #77, even once every Claude shape has passed.
-    let mut minimax = provider("MiniMax-M2", Some("low"));
-    assert_eq!(
-        minimax.effort(),
-        Some(ClaudeEffort::OutputConfig("low".into()))
-    );
-    minimax.live_checks = ALL_PASSED;
-    let body = minimax.request_body(&conversation(), minimax.effort().as_ref());
-    assert_eq!(body["output_config"], json!({ "effort": "low" }));
-    assert!(body.get("thinking").is_none());
 }
 
 // ---- thinking per model class (#77) ----
 
 #[test]
-fn an_adaptive_model_gets_summarized_adaptive_thinking_once_its_shape_passed() {
+fn an_adaptive_model_gets_summarized_adaptive_thinking_once_the_switch_is_on() {
     let claude = provider("claude-opus-4-8", Some("xhigh"));
-    let body = body_in(&claude, ADAPTIVE_CAN_DISABLE, ALL_PASSED);
+    let body = body_in(&claude, ADAPTIVE_CAN_DISABLE, SHAPES_ON);
     assert_eq!(
         body["thinking"],
         json!({ "type": "adaptive", "display": "summarized" })
@@ -215,24 +181,14 @@ fn an_adaptive_model_gets_summarized_adaptive_thinking_once_its_shape_passed() {
 }
 
 #[test]
-fn until_the_adaptive_shape_passes_an_adaptive_model_keeps_output_config_effort() {
+fn while_the_switch_is_off_an_adaptive_model_keeps_output_config_effort() {
     let claude = provider("claude-sonnet-5", Some("medium"));
-    // Today's record: `output_config.effort` passed, the adaptive shape untested.
-    let today = body_in(&claude, ADAPTIVE_CAN_DISABLE, replay_gate::LIVE_CHECKS);
+    let today = body_in(&claude, ADAPTIVE_CAN_DISABLE, SHAPES_OFF);
     assert_eq!(today["output_config"], json!({ "effort": "medium" }));
     assert!(today.get("thinking").is_none());
-    // A failed adaptive check never moves it, and it keeps what it had.
-    let adaptive_failed = [
-        claude_check(EffortShape::OutputConfigEffort, Verdict::Passed),
-        claude_check(EffortShape::AdaptiveThinking, Verdict::Failed),
-    ];
-    assert_eq!(
-        body_in(&claude, ADAPTIVE_CAN_DISABLE, &adaptive_failed),
-        today
-    );
-    // Once the adaptive shape passes, it's sent.
-    let passed = body_in(&claude, ADAPTIVE_CAN_DISABLE, ALL_PASSED);
-    assert_eq!(passed["thinking"]["type"], "adaptive");
+    // Once the switch is on, adaptive thinking is sent.
+    let on = body_in(&claude, ADAPTIVE_CAN_DISABLE, SHAPES_ON);
+    assert_eq!(on["thinking"]["type"], "adaptive");
 }
 
 #[test]
@@ -243,7 +199,7 @@ fn a_budget_only_model_gets_a_thinking_budget_and_room_for_it() {
         ("high", 4096, 8192),
     ] {
         let haiku = provider("claude-haiku-4-5", Some(level));
-        let body = body_in(&haiku, BUDGET, ALL_PASSED);
+        let body = body_in(&haiku, BUDGET, SHAPES_ON);
         assert_eq!(
             body["thinking"],
             json!({ "type": "enabled", "budget_tokens": budget }),
@@ -255,25 +211,22 @@ fn a_budget_only_model_gets_a_thinking_budget_and_room_for_it() {
     // A `max_tokens` already above the budget plus headroom stays.
     let mut haiku = provider("claude-haiku-4-5", Some("high"));
     haiku.max_tokens = 16000;
-    assert_eq!(body_in(&haiku, BUDGET, ALL_PASSED)["max_tokens"], 16000);
+    assert_eq!(body_in(&haiku, BUDGET, SHAPES_ON)["max_tokens"], 16000);
 }
 
 #[test]
-fn until_the_budget_shape_passes_a_budget_only_model_gets_nothing() {
+fn while_the_switch_is_off_a_budget_only_model_gets_nothing() {
     let haiku = provider("claude-haiku-4-5", Some("high"));
-    let body = body_in(&haiku, BUDGET, replay_gate::LIVE_CHECKS);
+    let body = body_in(&haiku, BUDGET, SHAPES_OFF);
     assert_eq!(body, haiku.request_body(&conversation(), None));
-    assert!(claude_thinking::held_back("high", BUDGET, |shape| {
-        replay_gate::allows(GateWire::Anthropic, &haiku.model, shape)
-    }));
     // A budget-only model that takes `output_config.effort` (Opus 4.5) keeps it.
     let opus = provider("claude-opus-4-5", Some("high"));
     let takes_effort = ThinkingMode::of(&opus.model, Some(&caps(&["enabled"], true)));
-    let body = body_in(&opus, takes_effort, replay_gate::LIVE_CHECKS);
+    let body = body_in(&opus, takes_effort, SHAPES_OFF);
     assert_eq!(body["output_config"], json!({ "effort": "high" }));
     assert!(body.get("thinking").is_none());
-    // Once the budget shape passes, both get the budget.
-    let body = body_in(&opus, takes_effort, ALL_PASSED);
+    // Once the switch is on, both get the budget.
+    let body = body_in(&opus, takes_effort, SHAPES_ON);
     assert_eq!(body["thinking"]["budget_tokens"], 4096);
     assert!(body.get("output_config").is_none());
 }
@@ -285,7 +238,7 @@ fn a_claude_model_with_unknown_capabilities_is_assumed_adaptive() {
     assert_eq!(mode, ADAPTIVE);
     let claude = provider("claude-sonnet-5-5", Some("low"));
     assert_eq!(
-        body_in(&claude, mode, ALL_PASSED)["thinking"]["type"],
+        body_in(&claude, mode, SHAPES_ON)["thinking"]["type"],
         "adaptive"
     );
     // Known capabilities win, so a model known to be budget-only stays so.
@@ -297,7 +250,7 @@ fn a_claude_model_with_unknown_capabilities_is_assumed_adaptive() {
         Some(ClaudeEffort::OutputConfig("low".into()))
     );
     let mut claude = claude;
-    claude.live_checks = ALL_PASSED;
+    claude.thinking_shapes = SHAPES_ON;
     assert_eq!(claude.effort(), Some(ClaudeEffort::Adaptive("low".into())));
 }
 
@@ -305,22 +258,22 @@ fn a_claude_model_with_unknown_capabilities_is_assumed_adaptive() {
 fn off_disables_thinking_only_where_the_model_can() {
     let off = |model: &str| provider(model, Some("off"));
     // Adaptive and can turn thinking off (Opus 4.8): `thinking: disabled`, no
-    // effort. It turns reasoning off, so the gate doesn't hold it back.
-    for checks in [replay_gate::LIVE_CHECKS, ALL_PASSED] {
-        let body = body_in(&off("claude-opus-4-8"), ADAPTIVE_CAN_DISABLE, checks);
+    // effort, whether the switch is on or off.
+    for shapes in [SHAPES_OFF, SHAPES_ON] {
+        let body = body_in(&off("claude-opus-4-8"), ADAPTIVE_CAN_DISABLE, shapes);
         assert_eq!(body["thinking"], json!({ "type": "disabled" }));
         assert!(body.get("output_config").is_none());
     }
     // Adaptive where disabling is a 400 (Opus 5.5): nothing.
     let opus = off("claude-opus-5-5");
     assert_eq!(
-        body_in(&opus, ADAPTIVE, ALL_PASSED),
+        body_in(&opus, ADAPTIVE, SHAPES_ON),
         opus.request_body(&conversation(), None)
     );
     // Budget-only that can turn it off: `thinking: disabled`.
     let haiku = off("claude-haiku-4-5");
     assert_eq!(
-        body_in(&haiku, BUDGET, replay_gate::LIVE_CHECKS)["thinking"],
+        body_in(&haiku, BUDGET, SHAPES_OFF)["thinking"],
         json!({ "type": "disabled" })
     );
     // Budget-only that can't: nothing.
@@ -329,7 +282,7 @@ fn off_disables_thinking_only_where_the_model_can() {
         takes_effort: false,
     };
     assert_eq!(
-        body_in(&haiku, cannot, ALL_PASSED),
+        body_in(&haiku, cannot, SHAPES_ON),
         haiku.request_body(&conversation(), None)
     );
 }
@@ -686,7 +639,7 @@ fn fake_provider(server: &FakeServer, model: &str) -> AnthropicProvider {
         max_tokens: 1024,
         effort: RequestEffort::exactly(Some("high")),
         effort_style: EffortStyle::OutputConfig,
-        live_checks: replay_gate::LIVE_CHECKS,
+        thinking_shapes: ANTHROPIC_THINKING_SHAPES,
         conversation_id: format!("conversation-{model}"),
         controls: Default::default(),
     }
@@ -875,9 +828,9 @@ async fn a_refused_thinking_type_moves_on_to_the_next_shape_and_records_only_it(
         (200, SAYS_DONE),
     ])
     .await;
-    // Never discovered, so assumed adaptive; the adaptive shape has passed here.
+    // Never discovered, so assumed adaptive; the thinking shapes are on here.
     let provider = AnthropicProvider {
-        live_checks: ALL_PASSED,
+        thinking_shapes: SHAPES_ON,
         ..fake_provider(&server, "claude-gh77-adaptive-retry")
     };
 
@@ -935,7 +888,7 @@ async fn a_rejected_display_keeps_adaptive_thinking_without_it() {
     let error = r#"{"type":"error","error":{"type":"invalid_request_error","message":"thinking.display: Extra inputs are not permitted"}}"#;
     let server = FakeServer::start(vec![(400, error), (200, SAYS_DONE), (200, SAYS_DONE)]).await;
     let provider = AnthropicProvider {
-        live_checks: ALL_PASSED,
+        thinking_shapes: SHAPES_ON,
         ..fake_provider(&server, model)
     };
 
@@ -971,7 +924,7 @@ async fn a_budget_constraint_is_a_trial_that_puts_max_tokens_back() {
     let server = FakeServer::start(vec![(400, error), (200, SAYS_DONE)]).await;
     discovered(&server, model, &["enabled"], false);
     let provider = AnthropicProvider {
-        live_checks: ALL_PASSED,
+        thinking_shapes: SHAPES_ON,
         ..fake_provider(&server, model)
     };
 
@@ -996,7 +949,7 @@ async fn a_budget_constraint_is_a_trial_that_puts_max_tokens_back() {
 
 #[tokio::test]
 async fn a_refused_disabled_thinking_is_recorded_and_high_still_goes_out() {
-    // GH100 product invariant 9, with the replay gate still in place.
+    // GH100 product invariant 9, with the thinking shapes switched off.
     let model = "claude-gh106-disabled";
     let error = r#"{"type":"error","error":{"type":"invalid_request_error","message":"thinking.type: disabled is not supported for this model"}}"#;
     let server = FakeServer::start(vec![(400, error), (200, SAYS_DONE), (200, SAYS_DONE)]).await;
@@ -1021,7 +974,7 @@ async fn a_refused_disabled_thinking_is_recorded_and_high_still_goes_out() {
             shape: EffortShape::DisabledThinking
         }]
     );
-    // High isn't affected: the gate still keeps it to `output_config.effort`.
+    // High isn't affected: the switch still keeps it to `output_config.effort`.
     let high = fake_provider(&server, model);
     high.stream(plain_conversation()).collect::<Vec<_>>().await;
     let requests = server.requests();
