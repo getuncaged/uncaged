@@ -3,7 +3,7 @@ use serde_json::json;
 
 use super::{EffortStyle, checked};
 use crate::catalog::{PRESETS, Wire};
-use crate::replay_gate::EffortShape;
+use crate::claude_thinking::EffortShape;
 
 #[test]
 fn each_preset_has_its_backends_style() {

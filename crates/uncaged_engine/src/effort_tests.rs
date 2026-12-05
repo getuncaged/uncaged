@@ -4,11 +4,10 @@ fn strings(levels: &[&str]) -> Vec<String> {
     levels.iter().map(|level| level.to_string()).collect()
 }
 
-fn inputs<'a>(wire: &'a str, preset: &'a str, model: &'a str) -> EffortInputs<'a> {
+fn inputs<'a>(wire: &'a str, preset: &'a str) -> EffortInputs<'a> {
     EffortInputs {
         wire,
         preset,
-        model,
         ..Default::default()
     }
 }
@@ -127,11 +126,11 @@ fn levels_come_from_the_manual_field_then_discovery_then_the_built_in_table() {
     let manual = strings(&["high", "low"]);
     let discovered = strings(&["minimal", "low"]);
 
-    let mut from = inputs("openai_compatible", "openai", "gpt-5");
+    let mut from = inputs("openai_compatible", "openai");
     assert_eq!(
         levels(&from),
         (
-            strings(&["minimal", "low", "medium", "high"]),
+            strings(&["none", "minimal", "low", "medium", "high", "xhigh"]),
             Some(LevelSource::BuiltIn)
         )
     );
@@ -172,65 +171,86 @@ fn levels_come_from_the_manual_field_then_discovery_then_the_built_in_table() {
 
 #[test]
 fn built_in_tables_start_from_the_old_per_wire_lists() {
-    let builtin = |wire, preset, model| levels(&inputs(wire, preset, model)).0;
+    let builtin = |wire, preset| levels(&inputs(wire, preset)).0;
     assert_eq!(
-        builtin("anthropic", "anthropic", "claude-sonnet-4-5"),
-        strings(&["low", "medium", "high", "xhigh", "max"])
-    );
-    assert_eq!(
-        builtin("cli", "claude-code", "sonnet"),
+        builtin("cli", "claude-code"),
         strings(&["low", "medium", "high", "max"])
     );
-    assert!(builtin("cli", "gemini-cli", "gemini-2.5-pro").is_empty());
-    assert!(builtin("cli", "codex", "").is_empty());
-    assert_eq!(
-        builtin("openai_compatible", "lmstudio", "local-model"),
-        strings(&["low", "medium", "high"])
-    );
+    assert!(builtin("cli", "gemini-cli").is_empty());
+    assert!(builtin("cli", "codex").is_empty());
 }
 
 #[test]
-fn built_in_tables_are_keyed_by_model_id_prefix() {
-    let builtin = |preset, model| levels(&inputs("openai_compatible", preset, model)).0;
-    assert!(
-        builtin("openai", "gpt-4o").is_empty(),
-        "not a reasoning model"
-    );
-    assert_eq!(
-        builtin("openai", "gpt-5-mini"),
-        strings(&["minimal", "low", "medium", "high"])
-    );
-    assert_eq!(
-        builtin("openai", "gpt-5.1"),
-        strings(&["none", "low", "medium", "high"])
-    );
-    assert_eq!(
-        builtin("openai", "gpt-5.2"),
-        strings(&["none", "low", "medium", "high", "xhigh"])
-    );
-    assert_eq!(
-        builtin("openai", "o3-mini"),
-        strings(&["low", "medium", "high"])
-    );
-    assert_eq!(builtin("xai", "grok-3-mini"), strings(&["low", "high"]));
-    assert!(builtin("xai", "grok-4").is_empty());
+fn each_preset_has_one_set() {
+    // GH100 product invariant 1b: no entries keyed on ID prefixes, so the model
+    // ID isn't an input at all.
+    let menus = [
+        (
+            "openai_compatible",
+            "openai",
+            strings(&["none", "minimal", "low", "medium", "high", "xhigh"]),
+        ),
+        (
+            "openai_compatible",
+            "xai",
+            strings(&["low", "medium", "high"]),
+        ),
+        (
+            "openai_compatible",
+            "custom",
+            strings(&["low", "medium", "high"]),
+        ),
+        (
+            "openai_compatible",
+            "openrouter",
+            strings(&["low", "medium", "high"]),
+        ),
+        (
+            "anthropic",
+            "anthropic",
+            strings(&["low", "medium", "high", "xhigh", "max"]),
+        ),
+    ];
+    for (wire, preset, menu) in menus {
+        assert_eq!(
+            levels(&inputs(wire, preset)),
+            (menu, Some(LevelSource::BuiltIn)),
+            "{preset}"
+        );
+    }
 }
 
 #[test]
-fn a_model_switch_keeps_the_saved_choice_and_marks_the_step_down() {
-    let mut from = inputs("openai_compatible", "openai", "gpt-5.2");
+fn saved_openai_levels_survive_id_only_discovery() {
+    // GH100 product invariant 20a / success 5t: a saved Off, Minimal or XHigh
+    // resolves unchanged with nothing discovered.
+    for saved in ["none", "minimal", "xhigh"] {
+        let mut from = inputs("openai_compatible", "openai");
+        from.saved = Some(saved);
+        let state = resolve(&from);
+        assert_eq!(state.effective.as_deref(), Some(saved), "{saved}");
+        assert!(!state.adjusted, "{saved}");
+    }
+}
+
+#[test]
+fn other_levels_keep_the_saved_choice_and_mark_the_step_down() {
+    let with_xhigh = strings(&["none", "low", "medium", "high", "xhigh"]);
+    let without = strings(&["minimal", "low", "medium", "high"]);
+    let mut from = inputs("openai_compatible", "openai");
+    from.discovered = Some(&with_xhigh);
     from.saved = Some("xhigh");
     let state = resolve(&from);
     assert_eq!(state.effective.as_deref(), Some("xhigh"));
     assert!(!state.adjusted);
 
-    from.model = "gpt-5";
+    from.discovered = Some(&without);
     let state = resolve(&from);
     assert_eq!(state.saved.as_deref(), Some("xhigh"), "the choice is kept");
     assert_eq!(state.effective.as_deref(), Some("high"));
     assert!(state.adjusted);
 
-    from.model = "gpt-4o";
+    from.discovered = Some(&[]);
     let state = resolve(&from);
     assert_eq!(state.effective, None, "no levels: nothing is sent");
     assert!(state.adjusted);
@@ -245,86 +265,42 @@ fn a_model_switch_keeps_the_saved_choice_and_marks_the_step_down() {
 #[test]
 fn a_saved_claude_code_level_still_resolves_to_the_same_level() {
     for level in ["low", "medium", "high", "max"] {
-        let mut from = inputs("cli", "claude-code", "sonnet");
+        let mut from = inputs("cli", "claude-code");
         from.saved = Some(level);
         let state = resolve(&from);
         assert_eq!(state.effective.as_deref(), Some(level));
         assert!(!state.adjusted);
-        assert!(!state.held_back, "the replay gate doesn't cover CLI agents");
     }
     // The old "Extra high" was sent to Claude Code as `high`, and still is.
-    let mut from = inputs("cli", "claude-code", "sonnet");
+    let mut from = inputs("cli", "claude-code");
     from.saved = Some("xhigh");
     assert_eq!(resolve(&from).effective.as_deref(), Some("high"));
 }
 
 #[test]
-fn models_that_need_replay_are_held_back_whatever_the_levels_source() {
-    // Claude on the Anthropic wire has passed with `output_config.effort`.
-    let mut from = inputs("anthropic", "anthropic", "claude-sonnet-4-5");
-    from.saved = Some("high");
-    let state = resolve(&from);
-    assert_eq!(state.effective.as_deref(), Some("high"));
-    assert!(!state.held_back);
-
-    // Claude on OpenRouter hasn't: a pass covers only the wire tested.
-    let mut from = inputs(
-        "openai_compatible",
-        "openrouter",
-        "anthropic/claude-sonnet-4-5",
-    );
-    from.base_url = "https://openrouter.ai/api/v1";
-    from.saved = Some("high");
-    assert!(resolve(&from).held_back);
-
-    // DeepSeek on a custom connection, from the manual field, matched by its ID.
+fn levels_come_from_the_manual_field_then_a_report_then_the_preset() {
+    // GH100 product invariant 1a.
     let manual = strings(&["low", "high"]);
-    let mut from = inputs("openai_compatible", "custom", "deepseek-reasoner");
-    from.base_url = "https://gpu.example.com/v1";
-    from.manual = &manual;
+    let reported = strings(&["low", "medium"]);
+    let mut from = inputs("openai_compatible", "custom");
     from.saved = Some("high");
-    assert!(resolve(&from).held_back);
-
-    // A model that doesn't need replay is sent its level.
-    let mut from = inputs("openai_compatible", "openai", "gpt-5");
-    from.base_url = "https://api.openai.com/v1";
-    from.saved = Some("low");
-    assert!(!resolve(&from).held_back);
-
-    // Default has nothing to hold back.
-    let from = inputs("anthropic", "anthropic", "claude-sonnet-4-5");
-    assert!(!resolve(&from).held_back);
-}
-
-#[test]
-fn on_the_anthropic_wire_the_gate_judges_the_shape_the_model_thinks_in() {
-    let caps = |types: &[&str], takes_effort| ThinkingCaps {
-        types: strings(types),
-        takes_effort,
-    };
-    let levels = strings(&["off", "low", "medium", "high"]);
-    let resolved = |model, thinking: &ThinkingCaps, saved| {
-        let mut from = inputs("anthropic", "anthropic", model);
-        from.discovered = Some(&levels);
-        from.thinking = Some(thinking);
-        from.saved = Some(saved);
-        resolve(&from)
-    };
-
-    // Adaptive: falls back to `output_config.effort`, which has passed.
-    let adaptive = caps(&["adaptive", "disabled"], true);
-    assert!(!resolved("claude-opus-4-8", &adaptive, "high").held_back);
-    // Budget-only: the budget shape hasn't passed, and there's nothing to fall
-    // back to, so the menu says effort isn't sent yet.
-    let budget = caps(&["disabled", "enabled"], false);
-    let state = resolved("claude-haiku-4-5", &budget, "high");
+    // Unknown support on a generic connection: the default set, never nothing.
+    let state = resolve(&from);
+    assert_eq!(state.levels, strings(&["low", "medium", "high"]));
+    assert_eq!(state.source, Some(LevelSource::BuiltIn));
     assert_eq!(state.effective.as_deref(), Some("high"));
-    assert!(state.held_back);
-    // Unless the model takes `output_config.effort` (Opus 4.5).
-    let budget_with_effort = caps(&["enabled"], true);
-    assert!(!resolved("claude-opus-4-5", &budget_with_effort, "high").held_back);
-    // Off turns reasoning off, which the gate doesn't hold back.
-    assert!(!resolved("claude-haiku-4-5", &budget, "off").held_back);
+
+    // A report overrides the preset's set.
+    from.discovered = Some(&reported);
+    let state = resolve(&from);
+    assert_eq!(state.levels, reported);
+    assert_eq!(state.effective.as_deref(), Some("medium"));
+
+    // The manual field overrides a report.
+    from.manual = &manual;
+    let state = resolve(&from);
+    assert_eq!(state.source, Some(LevelSource::Manual));
+    assert_eq!(state.effective.as_deref(), Some("high"));
 }
 
 #[test]
