@@ -467,3 +467,31 @@ fn a_cli_agent_gets_no_dont_send_control_even_if_one_is_saved() {
     assert!(!view.effort.dont_send);
     assert!(view.effort.suggestions.is_empty());
 }
+
+#[test]
+fn a_stepped_down_level_that_isnt_sent_either_isnt_called_sent() {
+    // GH100 #109 review: XHigh rejected steps down to High, whose only shape
+    // left is a thinking budget the switch holds back.
+    use uncaged_engine::{RejectedItem, Withheld};
+    let xhigh = rejection(
+        RejectedItem::EffortValue {
+            path: "reasoning_effort".into(),
+            value: "xhigh".into(),
+        },
+        false,
+    );
+    let held = uncaged_engine::ModelEffort {
+        held_by_switch: true,
+        ..inspected(vec![Withheld::Rejected(xhigh.clone())])
+    };
+    let note = super::imp::withheld_note(&Withheld::Rejected(xhigh.clone()), &held);
+    assert!(note.ends_with("so no level is sent."), "{note}");
+    assert!(!note.contains("is sent instead"), "{note}");
+
+    let refused = uncaged_engine::ModelEffort {
+        level_rejected: true,
+        ..inspected(vec![Withheld::Rejected(xhigh.clone())])
+    };
+    let note = super::imp::withheld_note(&Withheld::Rejected(xhigh), &refused);
+    assert!(note.ends_with("No lower level is sent."), "{note}");
+}

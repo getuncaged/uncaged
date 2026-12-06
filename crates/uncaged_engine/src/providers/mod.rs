@@ -185,10 +185,7 @@ fn claude_effort(
         return None;
     }
     let level = effort.level_without(&omissions.values)?;
-    let mode = ThinkingMode::of(
-        model,
-        model_cache::claude_thinking(base_url, model).as_ref(),
-    );
+    let mode = ThinkingMode::of(model_cache::claude_thinking(base_url, model).as_ref());
     let chosen = claude_thinking::to_send(
         &level,
         mode,

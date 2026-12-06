@@ -678,3 +678,81 @@ fn paths_are_named_the_same_whatever_the_error_calls_them() {
         "the field named, not the whole `thinking` object"
     );
 }
+
+#[test]
+fn a_refused_thinking_type_is_read_from_the_error_never_the_model_id() {
+    // GH100 #109 review: "must be 'enabled' or 'disabled'" refuses the type…
+    assert_eq!(
+        anthropic(
+            ClaudeEffortFor::Adaptive,
+            &anthropic_error("thinking.type must be 'enabled' or 'disabled'")
+        ),
+        Classified::ShapeRejected(EffortShape::AdaptiveThinking)
+    );
+    // …but a model ID with "adaptive" in it doesn't name the type.
+    let coded = json!({"error": {
+        "message": "output_config is not supported by acme-adaptive",
+        "code": "unsupported_parameter",
+        "param": "output_config",
+    }})
+    .to_string();
+    assert_eq!(
+        classify(
+            Wire::Anthropic,
+            &coded,
+            &anthropic_sent(ClaudeEffortFor::Adaptive),
+            "acme-adaptive"
+        ),
+        field("output_config")
+    );
+}
+
+#[test]
+fn only_the_whole_model_id_is_left_out_of_the_error_text() {
+    assert_eq!(
+        without_model(
+            "adaptive is not supported by acme-adaptive.",
+            "acme-adaptive"
+        ),
+        "adaptive is not supported by  ."
+    );
+    // Not inside a word or a longer ID.
+    assert_eq!(
+        without_model("unrecognized argument: m-2 for model m", "m"),
+        "unrecognized argument: m-2 for model  "
+    );
+    assert_eq!(
+        without_model("acme-adaptive-2 refuses adaptive", "acme-adaptive"),
+        "acme-adaptive-2 refuses adaptive"
+    );
+    assert_eq!(without_model("anything", ""), "anything");
+}
+
+#[test]
+fn the_model_id_is_left_out_only_when_reading_a_thinking_type() {
+    // GH100 #109 re-review: a model named like a word in the error doesn't
+    // hide what the error is about.
+    let mut sent = anthropic_sent(ClaudeEffortFor::Adaptive);
+    sent.replayed_blocks = vec![block(1, 0, 0)];
+    let binding = anthropic_error("messages.1.content.0: Invalid `signature` in `thinking` block");
+    assert!(matches!(
+        classify(Wire::Anthropic, &binding, &sent, "thinking"),
+        Classified::Binding { .. }
+    ));
+    // "must be either" about another field isn't a refused thinking type.
+    let other = json!({"detail": [{
+        "loc": ["body", "tool_choice", "type"],
+        "msg": "must be either 'auto' or 'none' when thinking.type is 'adaptive'",
+        "type": "value_error",
+    }]})
+    .to_string();
+    assert_ne!(
+        classify(
+            Wire::Anthropic,
+            &other,
+            &anthropic_sent(ClaudeEffortFor::Adaptive),
+            "claude-x"
+        ),
+        Classified::ShapeRejected(EffortShape::AdaptiveThinking)
+    );
+}

@@ -8,8 +8,7 @@
 //!   Fable): `thinking: {type: "adaptive", display: "summarized"}` with
 //!   `output_config: {effort}`. `display` defaults to `"omitted"` on current
 //!   models, which streams thinking with empty text; summarized is what the
-//!   reasoning view (#80) shows. A model is assumed adaptive only when its
-//!   capabilities were never obtained, and only if its ID names Claude.
+//!   reasoning view (#80) shows.
 //! - **Budget-only models** (Haiku 4.5, Sonnet 4.5, Opus 4.5 and older):
 //!   `thinking: {type: "enabled", budget_tokens}`, Low/Medium/High mapped to
 //!   1024/2048/4096 (agreed on #49), with `max_tokens` raised to at least
@@ -17,6 +16,10 @@
 //! - **Off** is offered only when the model can turn thinking off
 //!   (`thinking.types.disabled`), and sends `thinking: {type: "disabled"}`.
 //!   Where disabling is a 400 (Opus 5.5, Sonnet 5.5, Fable), Off sends nothing.
+//! - **Unknown capabilities** (never reported): every ID is treated the same
+//!   (GH100 product invariant 3). Adaptive thinking is tried first, then
+//!   `output_config.effort` alone, then a budget, each ruled out by what the
+//!   server rejected; Off sends `thinking: {type: "disabled"}`.
 //!
 //! The adaptive and budget shapes wait behind one switch,
 //! [`ANTHROPIC_THINKING_SHAPES`], until the Claude tool-loop check passes (GH100
@@ -52,10 +55,7 @@ pub enum EffortShape {
 /// Whether requests on the Anthropic wire may use the adaptive and budget
 /// thinking shapes (GH100 product invariant 20, maintainer decision on #101).
 /// While it's off, those shapes are skipped for every model on the wire,
-/// whatever its ID. It's turned on by #110, after the Claude tool-loop check
-/// and after #109 stops [`ThinkingMode::of`] from reading the ID when
-/// capabilities are unknown; until #109, turning it on would send adaptive
-/// thinking only to unknown models whose ID contains `claude`.
+/// whatever its ID. It's turned on by #110, after the Claude tool-loop check.
 pub const ANTHROPIC_THINKING_SHAPES: bool = false;
 
 /// How far `max_tokens` must stay above a thinking budget, so the reply still
@@ -87,14 +87,17 @@ impl ThinkingCaps {
     /// - otherwise the reported levels;
     ///
     /// plus Off where thinking can be turned off and it's sent (adaptive and
-    /// budget-only models). `None` leaves the levels to the built-in table.
+    /// budget-only models). `None` leaves the levels to the built-in table,
+    /// while the thinking types still decide the shapes (GH100 invariant 3).
     pub fn offered_levels(&self, reported: Option<Vec<String>>) -> Option<Vec<String>> {
-        let mode = ThinkingMode::of("", Some(self));
+        let mode = ThinkingMode::of(Some(self));
         let mut levels = match mode {
             ThinkingMode::Budget { .. } => {
                 Some(BUDGETS.iter().map(|(level, _)| level.to_string()).collect())
             }
-            ThinkingMode::Adaptive { .. } | ThinkingMode::NoThinking => reported,
+            ThinkingMode::Adaptive { .. } | ThinkingMode::NoThinking | ThinkingMode::Unknown => {
+                reported
+            }
         }?;
         if mode.can_disable() {
             levels.push("off".to_string());
@@ -115,21 +118,19 @@ pub enum ThinkingMode {
         takes_effort: bool,
     },
     /// No thinking is sent: `output_config.effort` alone, as before #77. For a
-    /// model that doesn't think, and for other models on the wire (an
-    /// Anthropic-compatible server's own) whose capabilities aren't known.
+    /// model whose report says it doesn't think.
     NoThinking,
+    /// Never reported, whatever the ID (GH100 product invariant 3): every shape
+    /// is tried in order, adaptive thinking first, until one isn't rejected.
+    Unknown,
 }
 
 impl ThinkingMode {
-    /// The mode of `model`, from its last known capabilities. Never obtained
-    /// (`None`): adaptive for a Claude model, else no thinking.
-    pub fn of(model: &str, caps: Option<&ThinkingCaps>) -> Self {
+    /// The mode a model's last known capabilities give. Never obtained
+    /// (`None`): [`ThinkingMode::Unknown`], whatever the model's ID.
+    pub fn of(caps: Option<&ThinkingCaps>) -> Self {
         let Some(caps) = caps else {
-            return if model.to_ascii_lowercase().contains("claude") {
-                ThinkingMode::Adaptive { can_disable: false }
-            } else {
-                ThinkingMode::NoThinking
-            };
+            return ThinkingMode::Unknown;
         };
         let can_disable = caps.supports("disabled");
         if caps.supports("adaptive") {
@@ -144,12 +145,15 @@ impl ThinkingMode {
         }
     }
 
+    /// Whether Off has a shape: the report lists `disabled`, or there's no
+    /// report, so it's tried (and a refusal recorded, invariant 9).
     fn can_disable(self) -> bool {
         match self {
             ThinkingMode::Adaptive { can_disable } | ThinkingMode::Budget { can_disable, .. } => {
                 can_disable
             }
             ThinkingMode::NoThinking => false,
+            ThinkingMode::Unknown => true,
         }
     }
 }
@@ -328,6 +332,18 @@ pub fn candidates(level: &str, mode: ThinkingMode) -> Vec<ClaudeEffort> {
             .chain(takes_effort.then_some(ClaudeEffort::OutputConfig(level)))
             .collect(),
         ThinkingMode::NoThinking => vec![ClaudeEffort::OutputConfig(level)],
+        // Invariant 3's order: what the server rejects rules out the shapes
+        // that send it ([`ClaudeEffort::sends_any`]), which picks the next.
+        ThinkingMode::Unknown => {
+            let budget = budget_tokens(&level).map(ClaudeEffort::Budget);
+            [
+                ClaudeEffort::Adaptive(level.clone()),
+                ClaudeEffort::OutputConfig(level),
+            ]
+            .into_iter()
+            .chain(budget)
+            .collect()
+        }
     }
 }
 
