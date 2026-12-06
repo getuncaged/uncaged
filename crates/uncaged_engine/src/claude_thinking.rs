@@ -21,12 +21,14 @@
 //!   `output_config.effort` alone, then a budget, each ruled out by what the
 //!   server rejected; Off sends `thinking: {type: "disabled"}`.
 //!
-//! The adaptive and budget shapes wait behind one switch,
-//! [`ANTHROPIC_THINKING_SHAPES`], until the Claude tool-loop check passes (GH100
-//! product invariant 20, #110). While it's off, every model on the wire keeps
-//! what it was sent before this part, whatever its ID: an adaptive model (and a
-//! budget-only one that takes `output_config.effort`, like Opus 4.5) gets
-//! `output_config.effort` alone, and any other budget-only model gets nothing.
+//! The adaptive and budget shapes sit behind one switch,
+//! [`ANTHROPIC_THINKING_SHAPES`], which is on: the Claude tool-loop check passed
+//! (GH100 product invariant 20, #110). Turning it off again takes the adaptive
+//! and budget shapes off the wire, whatever the model's ID: an adaptive model
+//! (and a budget-only one that takes `output_config.effort`, like Opus 4.5)
+//! gets `output_config.effort` alone, and any other budget-only model gets
+//! nothing for a positive level. Off still sends `thinking: {type: "disabled"}`
+//! where the model can take it, as since part 7.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -55,8 +57,13 @@ pub enum EffortShape {
 /// Whether requests on the Anthropic wire may use the adaptive and budget
 /// thinking shapes (GH100 product invariant 20, maintainer decision on #101).
 /// While it's off, those shapes are skipped for every model on the wire,
-/// whatever its ID. It's turned on by #110, after the Claude tool-loop check.
-pub const ANTHROPIC_THINKING_SHAPES: bool = false;
+/// whatever its ID.
+///
+/// On since #110's tool-loop check, at High on the Anthropic API with the
+/// working directory and branch changing midway: an adaptive model needed one
+/// binding retry in 20 tool requests, where the system prompt changed, and a
+/// budget-only one (Haiku 4.5) none. The threshold was at most 1 in 20.
+pub const ANTHROPIC_THINKING_SHAPES: bool = true;
 
 /// How far `max_tokens` must stay above a thinking budget, so the reply still
 /// has room after the thinking.

@@ -455,9 +455,22 @@ fn without_model(text: &str, model: &str) -> String {
     out
 }
 
-fn has_word(text: &str, word: &str) -> bool {
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .any(|part| part == word)
+/// Whether `text` names the thinking type `kind` itself: as a word, or in a
+/// path as `thinking`'s union tag, alone (`thinking.adaptive`) or on the type
+/// field (`thinking.adaptive.type`). As the tag in front of another field
+/// (`thinking.adaptive.display`), it names that field instead, and elsewhere in
+/// a path (`tools.0.input_schema.properties.adaptive`) it's someone's name.
+fn names_type(text: &str, kind: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.')))
+        .any(|part| {
+            let segments: Vec<&str> = part.trim_end_matches('.').split('.').collect();
+            match segments.as_slice() {
+                [word] => *word == kind,
+                _ => segments.windows(2).enumerate().any(|(at, pair)| {
+                    pair == ["thinking", kind] && matches!(&segments[at + 2..], [] | ["type"])
+                }),
+            }
+        })
 }
 
 fn has_any(text: &str, phrases: &[&str]) -> bool {
@@ -702,7 +715,7 @@ fn invalid_value_or_shape(
     {
         // The model's own ID says nothing about the type refused: `acme-adaptive`
         // mustn't read as adaptive thinking (GH100 invariant 1).
-        let refuses_type = has_word(&without_model(text, model), kind)
+        let refuses_type = names_type(&without_model(text, model), kind)
             && has_any(
                 text,
                 &[

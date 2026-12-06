@@ -70,9 +70,9 @@ fn body_in(provider: &AnthropicProvider, mode: ThinkingMode, thinking_shapes: bo
     )
 }
 
-/// The thinking shapes switched on, as they will be once #110's check passes.
+/// The thinking shapes switched on, as they ship since #110's check.
 const SHAPES_ON: bool = true;
-/// The thinking shapes switched off, as they ship until then.
+/// The thinking shapes switched off, as they shipped before #110.
 const SHAPES_OFF: bool = false;
 
 const ADAPTIVE: ThinkingMode = ThinkingMode::Adaptive { can_disable: false };
@@ -86,13 +86,12 @@ const BUDGET: ThinkingMode = ThinkingMode::Budget {
 fn never_send_sends_nothing_whatever_the_switch() {
     // A connection set to never send effort gets none, thinking shapes or not.
     let mut claude = provider("claude-sonnet-4-5", Some("high"));
-    assert_eq!(
-        claude.effort(),
-        Some(ClaudeEffort::OutputConfig("high".into()))
-    );
+    assert_eq!(claude.effort(), Some(ClaudeEffort::Adaptive("high".into())));
     claude.effort_style = EffortStyle::Never;
-    claude.thinking_shapes = SHAPES_ON;
-    assert_eq!(claude.effort(), None);
+    for shapes in [SHAPES_ON, SHAPES_OFF] {
+        claude.thinking_shapes = shapes;
+        assert_eq!(claude.effort(), None);
+    }
     let body = claude.request_body(&conversation(), claude.effort().as_ref());
     assert!(body.get("output_config").is_none());
     assert!(body.get("thinking").is_none());
@@ -122,10 +121,11 @@ fn with_default_the_body_is_unchanged() {
 }
 
 #[test]
-fn claude_keeps_getting_output_config_effort() {
-    // The thinking shapes are switched off, so the level goes out as before, in
-    // the provider's own name, without `thinking`.
-    let claude = provider("claude-opus-4-8", Some("xhigh"));
+fn with_the_switch_off_claude_keeps_getting_output_config_effort() {
+    // With the thinking shapes switched off, the level goes out as before #110,
+    // in the provider's own name, without `thinking`.
+    let mut claude = provider("claude-opus-4-8", Some("xhigh"));
+    claude.thinking_shapes = SHAPES_OFF;
     assert_eq!(
         claude.effort(),
         Some(ClaudeEffort::OutputConfig("xhigh".into()))
@@ -139,7 +139,7 @@ fn claude_keeps_getting_output_config_effort() {
 #[test]
 fn deepseek_kimi_and_other_ids_get_the_level_like_claude() {
     // No family is held back: with no known capabilities, every ID gets
-    // `output_config.effort` while the thinking shapes are off.
+    // adaptive thinking at the level first.
     for model in [
         "claude-opus-4-8",
         "deepseek-chat",
@@ -150,7 +150,7 @@ fn deepseek_kimi_and_other_ids_get_the_level_like_claude() {
         let provider = provider(model, Some("high"));
         assert_eq!(
             provider.effort(),
-            Some(ClaudeEffort::OutputConfig("high".into())),
+            Some(ClaudeEffort::Adaptive("high".into())),
             "{model}"
         );
         let body = provider.request_body(&conversation(), provider.effort().as_ref());
@@ -159,7 +159,7 @@ fn deepseek_kimi_and_other_ids_get_the_level_like_claude() {
             json!({ "effort": "high" }),
             "{model}"
         );
-        assert!(body.get("thinking").is_none(), "{model}");
+        assert_eq!(body["thinking"]["type"], "adaptive", "{model}");
     }
 }
 
@@ -238,7 +238,14 @@ fn with_no_capability_report_claude_and_opaque_ids_are_sent_the_same() {
     // nothing is known for these models.
     for model in ["claude-sonnet-5-5", "acme-x1"] {
         let mut high = provider(model, Some("high"));
-        // While the switch is off: `output_config.effort` alone…
+        // Adaptive thinking is tried first…
+        assert_eq!(
+            high.effort(),
+            Some(ClaudeEffort::Adaptive("high".into())),
+            "{model}"
+        );
+        // …or with the switch off, `output_config.effort` alone.
+        high.thinking_shapes = SHAPES_OFF;
         let body = high.request_body(&conversation(), high.effort().as_ref());
         assert_eq!(
             body["output_config"],
@@ -246,18 +253,14 @@ fn with_no_capability_report_claude_and_opaque_ids_are_sent_the_same() {
             "{model}"
         );
         assert!(body.get("thinking").is_none(), "{model}");
-        // …and Off sends the disabled shape, which the switch doesn't hold.
-        let off = provider(model, Some("off"));
-        let body = off.request_body(&conversation(), off.effort().as_ref());
-        assert_eq!(body["thinking"], json!({ "type": "disabled" }), "{model}");
-        assert!(body.get("output_config").is_none(), "{model}");
-        // Once the switch is on, adaptive thinking is tried first.
-        high.thinking_shapes = SHAPES_ON;
-        assert_eq!(
-            high.effort(),
-            Some(ClaudeEffort::Adaptive("high".into())),
-            "{model}"
-        );
+        // Off sends the disabled shape, which the switch doesn't hold.
+        for shapes in [SHAPES_ON, SHAPES_OFF] {
+            let mut off = provider(model, Some("off"));
+            off.thinking_shapes = shapes;
+            let body = off.request_body(&conversation(), off.effort().as_ref());
+            assert_eq!(body["thinking"], json!({ "type": "disabled" }), "{model}");
+            assert!(body.get("output_config").is_none(), "{model}");
+        }
     }
     // Known capabilities win, so a model known to be budget-only stays so.
     let known = ThinkingMode::of(Some(&caps(&["enabled"], false)));
@@ -979,6 +982,7 @@ async fn a_refused_disabled_thinking_is_recorded_and_high_still_goes_out() {
     discovered(&server, model, &["adaptive", "disabled"], true);
     let off = AnthropicProvider {
         effort: RequestEffort::exactly(Some("off")),
+        thinking_shapes: SHAPES_OFF,
         ..fake_provider(&server, model)
     };
 
@@ -998,10 +1002,14 @@ async fn a_refused_disabled_thinking_is_recorded_and_high_still_goes_out() {
         }]
     );
     // High isn't affected: the switch still keeps it to `output_config.effort`.
-    let high = fake_provider(&server, model);
+    let high = AnthropicProvider {
+        thinking_shapes: SHAPES_OFF,
+        ..fake_provider(&server, model)
+    };
     high.stream(plain_conversation()).collect::<Vec<_>>().await;
     let requests = server.requests();
     assert_eq!(requests[2]["output_config"]["effort"], "high");
+    assert!(requests[2].get("thinking").is_none());
 }
 
 #[tokio::test]

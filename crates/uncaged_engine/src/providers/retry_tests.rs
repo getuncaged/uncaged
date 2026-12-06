@@ -756,3 +756,39 @@ fn the_model_id_is_left_out_only_when_reading_a_thinking_type() {
         Classified::ShapeRejected(EffortShape::AdaptiveThinking)
     );
 }
+
+#[test]
+fn a_field_under_the_adaptive_tag_is_that_field_not_a_refused_type() {
+    // #110 review: with the shapes on, a server that says `display` under its
+    // union tag is unsupported has rejected `display`, not adaptive thinking.
+    for message in [
+        "thinking.adaptive.display: Extra inputs are not permitted",
+        "thinking.adaptive.display: unsupported field",
+        "thinking.adaptive.display is not supported",
+    ] {
+        assert_eq!(
+            anthropic(ClaudeEffortFor::Adaptive, &anthropic_error(message)),
+            field("thinking.display"),
+            "{message}"
+        );
+    }
+    // The tag on its own or on the type field, or the type as a word, still
+    // names the type.
+    for message in [
+        "thinking.adaptive: not supported for this model",
+        "thinking.adaptive.type: unsupported value for this model",
+        "thinking type adaptive is not supported for this model.",
+    ] {
+        assert_eq!(
+            anthropic(ClaudeEffortFor::Adaptive, &anthropic_error(message)),
+            Classified::ShapeRejected(EffortShape::AdaptiveThinking),
+            "{message}"
+        );
+    }
+    // Elsewhere in a path, the word is a name, such as a tool's property.
+    let tool = "tools.0.input_schema.properties.adaptive.type: unsupported value 'integer64'";
+    assert_ne!(
+        anthropic(ClaudeEffortFor::Adaptive, &anthropic_error(tool)),
+        Classified::ShapeRejected(EffortShape::AdaptiveThinking)
+    );
+}
