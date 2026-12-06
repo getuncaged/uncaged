@@ -88,9 +88,13 @@ pub struct ModelInfo {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffortSpec {
     /// The levels it takes, in the provider's names and the fixed order. Empty
-    /// when the provider says it takes none.
-    #[serde(default)]
-    pub levels: Vec<String>,
+    /// when the provider says it takes none; `None` when it doesn't say, as in
+    /// a capability report with thinking types but no effort (GH100 invariant
+    /// 3), so the built-in table applies. Left off the file when `None`: an
+    /// older build reads a missing key as no levels, but `null` as a broken
+    /// cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub levels: Option<Vec<String>>,
     /// The level the provider uses when none is sent (OpenRouter's
     /// `default_effort`, Ollama's `thinking.default`, LM Studio's
     /// `capabilities.reasoning.default`).
@@ -100,9 +104,20 @@ pub struct EffortSpec {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mandatory: bool,
     /// How the model thinks, from Anthropic's `capabilities` (#77). `None`
-    /// when the provider didn't say; a Claude model is then assumed adaptive.
+    /// when the provider didn't say: every shape is then tried in order
+    /// ([`ThinkingMode::Unknown`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingCaps>,
+}
+
+impl EffortSpec {
+    /// A model the provider says takes no effort levels.
+    pub fn no_levels() -> Self {
+        EffortSpec {
+            levels: Some(Vec::new()),
+            ..Default::default()
+        }
+    }
 }
 
 /// Discovery's state for one connection, for the editor.
@@ -350,7 +365,7 @@ impl ModelCache {
             .and_then(|entry| entry.models.iter().find(|info| info.id == model))
             .and_then(|info| info.effort.as_ref());
         DiscoveredEffort {
-            levels: spec.map(|spec| spec.levels.clone()),
+            levels: spec.and_then(|spec| spec.levels.clone()),
             thinking: spec.and_then(|spec| spec.thinking.clone()),
             // Set where the levels are known ([`Self::inspect`]).
             rejected: false,
@@ -358,15 +373,26 @@ impl ModelCache {
     }
 
     /// How `model` on `server` thinks, as the last discovery that reported it
-    /// said (#77). `None` when no discovery for that server did.
+    /// said (#77). `None` when no discovery for that server did. Connections
+    /// on one server can hold reports of different ages, a partial one among
+    /// them (GH100 invariant 3): the newest wins.
     pub fn thinking_on(&self, server: &str, model: &str) -> Option<ThinkingCaps> {
         let model = model.trim();
         self.connections
             .values()
             .filter(|entry| entry.server == server)
-            .flat_map(|entry| &entry.models)
-            .filter(|info| info.id == model)
-            .find_map(|info| info.effort.as_ref()?.thinking.clone())
+            .filter_map(|entry| {
+                // Any row for the model that carries a report, not just the
+                // first: a listing can repeat an ID.
+                let thinking = entry
+                    .models
+                    .iter()
+                    .filter(|info| info.id == model)
+                    .find_map(|info| info.effort.as_ref()?.thinking.clone())?;
+                Some((entry.fetched_at, thinking))
+            })
+            .max_by_key(|(fetched_at, _)| *fetched_at)
+            .map(|(_, thinking)| thinking)
     }
 
     /// The models the picker offers for `conn`: the preset's list, then the
@@ -460,7 +486,7 @@ impl ModelCache {
         // The request reads how the model thinks from any discovery on its server
         // ([`claude_thinking`]), not just this connection's: read it the same way.
         let thinking = self.thinking_on(&server_key(query.wire, query.base_url), model);
-        let mode = ThinkingMode::of(model, thinking.as_ref());
+        let mode = ThinkingMode::of(thinking.as_ref());
         let unsendable = unsendable(query.wire, style, &levels, &records, mode);
         // Only the Anthropic wire has more than one shape per level, and only a
         // style that sends anything can keep a level out.

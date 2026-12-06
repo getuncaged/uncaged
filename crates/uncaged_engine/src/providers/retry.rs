@@ -418,6 +418,43 @@ fn named_fields<'a>(tokens: &[String], fields: &'a [SentField]) -> Vec<&'a SentF
 }
 
 /// Whether the text has a word, standing alone.
+/// `text` with every mention of `model` blanked out, where it stands as a
+/// whole ID: not inside a longer one or another word (a model `m` leaves
+/// "argument" alone).
+fn without_model(text: &str, model: &str) -> String {
+    let model = model.trim().to_ascii_lowercase();
+    if model.is_empty() {
+        return text.to_string();
+    }
+    let part_of_id =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(&model) {
+        let end = at + model.len();
+        let before = rest[..at].chars().next_back();
+        let after = rest[end..].chars().next();
+        // A trailing `.` or `:` ends a sentence or a label, not the ID.
+        let after_is_id = after.is_some_and(|c| {
+            part_of_id(c)
+                && !(matches!(c, '.' | ':')
+                    && rest[end + 1..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !part_of_id(c)))
+        });
+        if before.is_some_and(part_of_id) || after_is_id {
+            out.push_str(&rest[..end]);
+        } else {
+            out.push_str(&rest[..at]);
+            out.push(' ');
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn has_word(text: &str, word: &str) -> bool {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .any(|part| part == word)
@@ -549,7 +586,9 @@ pub(crate) fn classify(wire: Wire, body: &str, sent: &SentRequest, model: &str) 
     }
 
     // 5. A refused value, or a refused Anthropic thinking type.
-    if let Some(classified) = invalid_value_or_shape(wire, &doc, &text, &tokens, &named, sent) {
+    if let Some(classified) =
+        invalid_value_or_shape(wire, &doc, &text, &tokens, &named, sent, model)
+    {
         return classified;
     }
 
@@ -617,6 +656,7 @@ fn invalid_value_or_shape(
     tokens: &[String],
     named: &[&SentField],
     sent: &SentRequest,
+    model: &str,
 ) -> Option<Classified> {
     let effort = sent.effort.as_ref()?;
     let level_path = effort.level.as_ref().map(|(path, _)| *path);
@@ -660,7 +700,9 @@ fn invalid_value_or_shape(
         && (wire == Wire::Anthropic || !doc.details.is_empty())
         && !has_any(text, &["extra", "unknown", "unrecognized", "not permitted"])
     {
-        let refuses_type = has_word(text, kind)
+        // The model's own ID says nothing about the type refused: `acme-adaptive`
+        // mustn't read as adaptive thinking (GH100 invariant 1).
+        let refuses_type = has_word(&without_model(text, model), kind)
             && has_any(
                 text,
                 &[
@@ -677,6 +719,9 @@ fn invalid_value_or_shape(
                     "input should be",
                     "not one of",
                     "must be one of",
+                    "must be 'enabled'",
+                    "must be \"enabled\"",
+                    "must be `enabled`",
                     "invalid value",
                 ],
             );

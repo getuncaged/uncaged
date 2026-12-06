@@ -1256,7 +1256,7 @@ fn discovered_levels_are_projected_without_rewriting_the_roster() {
             vec![crate::model_cache::ModelInfo {
                 id: "claude-new".into(),
                 effort: Some(crate::model_cache::EffortSpec {
-                    levels: vec!["low".into(), "medium".into(), "high".into()],
+                    levels: Some(vec!["low".into(), "medium".into(), "high".into()]),
                     ..Default::default()
                 }),
             }],

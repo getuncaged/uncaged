@@ -431,7 +431,7 @@ fn ollama_models(fetcher: &Fetcher) -> anyhow::Result<Found> {
     for tag in tags {
         let effort = if tag.thinks == Some(false) {
             // Its capabilities say it doesn't think: no levels, no need to ask.
-            Some(EffortSpec::default())
+            Some(EffortSpec::no_levels())
         } else if asked >= fetcher.limits.max_model_probes
             || started.elapsed() >= fetcher.limits.model_probe_budget
         {
@@ -491,7 +491,7 @@ fn custom_models(fetcher: &Fetcher) -> anyhow::Result<Found> {
             for model in models.iter_mut().filter(|model| model.effort.is_none()) {
                 if let Some((_, levels)) = groups.iter().find(|(group, _)| *group == model.id) {
                     model.effort = Some(EffortSpec {
-                        levels: levels.clone(),
+                        levels: Some(levels.clone()),
                         ..Default::default()
                     });
                 }
@@ -578,7 +578,7 @@ fn apply_llamacpp_props(models: &mut [ModelInfo], body: &Value) {
         .or_else(|| (models.len() == 1).then_some(0));
     if let Some(model) = index.and_then(|index| models.get_mut(index)) {
         model.effort = Some(EffortSpec {
-            levels,
+            levels: Some(levels),
             ..Default::default()
         });
     }
@@ -683,9 +683,12 @@ fn anthropic_effort(capabilities: &Value) -> Option<EffortSpec> {
     let reported = anthropic_effort_levels(&capabilities["effort"]);
     let takes_effort = reported.as_ref().is_some_and(|levels| !levels.is_empty());
     let thinking = anthropic_thinking(&capabilities["thinking"], takes_effort);
+    // A partial report is kept (GH100 invariant 3): thinking types without
+    // effort levels still decide the shapes, and the levels come from the
+    // built-in table.
     let levels = match &thinking {
-        Some(caps) => caps.offered_levels(reported)?,
-        None => reported?,
+        Some(caps) => caps.offered_levels(reported),
+        None => Some(reported?),
     };
     Some(EffortSpec {
         levels,
@@ -709,7 +712,8 @@ fn anthropic_effort_levels(capability: &Value) -> Option<Vec<String>> {
 
 /// How a Claude model thinks, from `capabilities.thinking`: the supported
 /// `types`, or none when thinking isn't supported. `None` when it doesn't say
-/// (missing or `null`), so a Claude model is assumed adaptive.
+/// (missing or `null`), so every shape is tried
+/// ([`ThinkingMode::Unknown`](crate::claude_thinking::ThinkingMode::Unknown)).
 fn anthropic_thinking(capability: &Value, takes_effort: bool) -> Option<ThinkingCaps> {
     let types = if capability["types"].is_object() {
         let mut types = supported_keys(&capability["types"]);
@@ -766,17 +770,19 @@ fn openrouter_effort(model: &Value) -> Option<EffortSpec> {
                     "reasoning" | "reasoning_effort" | "include_reasoning"
                 )
             });
-        return (!reasons).then(EffortSpec::default);
+        return (!reasons).then(EffortSpec::no_levels);
     }
     let mandatory = reasoning["mandatory"].as_bool() == Some(true);
     let listed: Vec<&str> = match reasoning["supported_efforts"].as_array() {
         Some(levels) => levels.iter().filter_map(Value::as_str).collect(),
         None => OPENROUTER_EFFORTS.to_vec(),
     };
-    let levels = effort::ordered(&listed)
-        .into_iter()
-        .filter(|level| !(mandatory && matches!(level.as_str(), "none" | "off")))
-        .collect();
+    let levels = Some(
+        effort::ordered(&listed)
+            .into_iter()
+            .filter(|level| !(mandatory && matches!(level.as_str(), "none" | "off")))
+            .collect(),
+    );
     Some(EffortSpec {
         levels,
         default: reasoning["default_effort"]
@@ -858,14 +864,14 @@ pub(crate) fn ollama_effort(show: &Value) -> Option<EffortSpec> {
             let default = ollama_level(&thinking["default"], named)
                 .filter(|default| levels.contains(default));
             return Some(EffortSpec {
-                levels,
+                levels: Some(levels),
                 default,
                 ..Default::default()
             });
         }
     }
     match show["capabilities"].as_array() {
-        Some(capabilities) if !has_thinking(capabilities) => Some(EffortSpec::default()),
+        Some(capabilities) if !has_thinking(capabilities) => Some(EffortSpec::no_levels()),
         Some(_) | None => None,
     }
 }
@@ -908,7 +914,7 @@ fn lmstudio_effort(reasoning: &Value) -> Option<EffortSpec> {
         .and_then(effort::normalize)
         .filter(|default| levels.contains(default));
     Some(EffortSpec {
-        levels,
+        levels: Some(levels),
         default,
         ..Default::default()
     })

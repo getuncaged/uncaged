@@ -660,12 +660,22 @@ mod imp {
                             "This server rejected the {level} level for this model {when}."
                         );
                         if inspected.saved.as_deref() == Some(value.as_str()) && !effort_blocked {
-                            match &inspected.effective {
-                                Some(sent) => note.push_str(&format!(
+                            // The lower level may have no shape that goes out
+                            // either (GH100 #109 review).
+                            match (&inspected.effective, unsent_of(inspected)) {
+                                (Some(_), Some(Unsent::HeldBySwitch(level))) => {
+                                    note.push_str(&format!(
+                                        " This model takes {} only with thinking, which isn't \
+                                         sent yet, so no level is sent.",
+                                        uncaged_engine::effort_label(&level)
+                                    ))
+                                }
+                                (Some(sent), None) => note.push_str(&format!(
                                     " {} is sent instead.",
                                     uncaged_engine::effort_label(sent)
                                 )),
-                                None => note.push_str(" No lower level is sent."),
+                                (Some(_), Some(Unsent::Rejected(_) | Unsent::NotTaken(_)))
+                                | (None, _) => note.push_str(" No lower level is sent."),
                             }
                         }
                         note

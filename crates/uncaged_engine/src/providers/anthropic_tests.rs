@@ -221,7 +221,7 @@ fn while_the_switch_is_off_a_budget_only_model_gets_nothing() {
     assert_eq!(body, haiku.request_body(&conversation(), None));
     // A budget-only model that takes `output_config.effort` (Opus 4.5) keeps it.
     let opus = provider("claude-opus-4-5", Some("high"));
-    let takes_effort = ThinkingMode::of(&opus.model, Some(&caps(&["enabled"], true)));
+    let takes_effort = ThinkingMode::of(Some(&caps(&["enabled"], true)));
     let body = body_in(&opus, takes_effort, SHAPES_OFF);
     assert_eq!(body["output_config"], json!({ "effort": "high" }));
     assert!(body.get("thinking").is_none());
@@ -232,26 +232,36 @@ fn while_the_switch_is_off_a_budget_only_model_gets_nothing() {
 }
 
 #[test]
-fn a_claude_model_with_unknown_capabilities_is_assumed_adaptive() {
-    // Never discovered, or discovered without capabilities.
-    let mode = ThinkingMode::of("claude-sonnet-5-5", None);
-    assert_eq!(mode, ADAPTIVE);
-    let claude = provider("claude-sonnet-5-5", Some("low"));
-    assert_eq!(
-        body_in(&claude, mode, SHAPES_ON)["thinking"]["type"],
-        "adaptive"
-    );
+fn with_no_capability_report_claude_and_opaque_ids_are_sent_the_same() {
+    // GH100 product invariant 3 and success 5p: never discovered, or
+    // discovered without capabilities. The provider reads the model cache, and
+    // nothing is known for these models.
+    for model in ["claude-sonnet-5-5", "acme-x1"] {
+        let mut high = provider(model, Some("high"));
+        // While the switch is off: `output_config.effort` alone…
+        let body = high.request_body(&conversation(), high.effort().as_ref());
+        assert_eq!(
+            body["output_config"],
+            json!({ "effort": "high" }),
+            "{model}"
+        );
+        assert!(body.get("thinking").is_none(), "{model}");
+        // …and Off sends the disabled shape, which the switch doesn't hold.
+        let off = provider(model, Some("off"));
+        let body = off.request_body(&conversation(), off.effort().as_ref());
+        assert_eq!(body["thinking"], json!({ "type": "disabled" }), "{model}");
+        assert!(body.get("output_config").is_none(), "{model}");
+        // Once the switch is on, adaptive thinking is tried first.
+        high.thinking_shapes = SHAPES_ON;
+        assert_eq!(
+            high.effort(),
+            Some(ClaudeEffort::Adaptive("high".into())),
+            "{model}"
+        );
+    }
     // Known capabilities win, so a model known to be budget-only stays so.
-    let known = ThinkingMode::of("claude-haiku-4-5", Some(&caps(&["enabled"], false)));
+    let known = ThinkingMode::of(Some(&caps(&["enabled"], false)));
     assert!(matches!(known, ThinkingMode::Budget { .. }));
-    // The provider reads the model cache: nothing is known for this model.
-    assert_eq!(
-        claude.effort(),
-        Some(ClaudeEffort::OutputConfig("low".into()))
-    );
-    let mut claude = claude;
-    claude.thinking_shapes = SHAPES_ON;
-    assert_eq!(claude.effort(), Some(ClaudeEffort::Adaptive("low".into())));
 }
 
 #[test]
@@ -809,7 +819,7 @@ fn discovered(server: &FakeServer, model: &str, types: &[&str], takes_effort: bo
             vec![ModelInfo {
                 id: model.into(),
                 effort: Some(EffortSpec {
-                    levels: vec!["low".into(), "medium".into(), "high".into()],
+                    levels: Some(vec!["low".into(), "medium".into(), "high".into()]),
                     thinking: Some(caps(types, takes_effort)),
                     ..Default::default()
                 }),
@@ -828,7 +838,8 @@ async fn a_refused_thinking_type_moves_on_to_the_next_shape_and_records_only_it(
         (200, SAYS_DONE),
     ])
     .await;
-    // Never discovered, so assumed adaptive; the thinking shapes are on here.
+    // Never discovered, so adaptive thinking is tried first; the thinking
+    // shapes are on here.
     let provider = AnthropicProvider {
         thinking_shapes: SHAPES_ON,
         ..fake_provider(&server, "claude-gh77-adaptive-retry")
@@ -921,7 +932,7 @@ async fn a_rejected_display_keeps_adaptive_thinking_without_it() {
 async fn a_budget_constraint_is_a_trial_that_puts_max_tokens_back() {
     let model = "claude-gh77-budget-retry";
     let error = r#"{"type":"error","error":{"type":"invalid_request_error","message":"`max_tokens` must be greater than `thinking.budget_tokens`"}}"#;
-    let server = FakeServer::start(vec![(400, error), (200, SAYS_DONE)]).await;
+    let server = FakeServer::start(vec![(400, error), (200, SAYS_DONE), (200, SAYS_DONE)]).await;
     discovered(&server, model, &["enabled"], false);
     let provider = AnthropicProvider {
         thinking_shapes: SHAPES_ON,
@@ -944,6 +955,18 @@ async fn a_budget_constraint_is_a_trial_that_puts_max_tokens_back() {
     assert!(
         records(&server, model).is_empty(),
         "a trial records nothing"
+    );
+    // Low still sends its budget (GH100 success 5j).
+    AnthropicProvider {
+        effort: RequestEffort::exactly(Some("low")),
+        ..provider
+    }
+    .stream(plain_conversation())
+    .collect::<Vec<_>>()
+    .await;
+    assert_eq!(
+        server.requests()[2]["thinking"],
+        json!({ "type": "enabled", "budget_tokens": 1024 })
     );
 }
 
@@ -1016,4 +1039,305 @@ async fn an_in_stream_error_is_retried_only_when_it_is_a_validation_failure() {
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
     assert!(requests[1].get("output_config").is_none());
+}
+
+// ---- no capability report: every ID alike (#109, GH100 invariant 3) ----
+
+/// A Claude ID and an opaque one: with no capability report, each is sent the
+/// same (GH100 success 5p).
+const UNREPORTED: [&str; 2] = ["claude-gh109-x", "acme-gh109-x1"];
+
+fn anthropic_error(message: &str) -> String {
+    json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}})
+        .to_string()
+}
+
+fn field(path: &str) -> RejectedItem {
+    RejectedItem::EffortField { path: path.into() }
+}
+
+fn shape(shape: EffortShape) -> RejectedItem {
+    RejectedItem::EffortShape { shape }
+}
+
+/// `model` on `server` at `level`, with the thinking shapes switched on.
+fn unreported(server: &FakeServer, model: &str, level: &str) -> AnthropicProvider {
+    AnthropicProvider {
+        effort: RequestEffort::exactly(Some(level)),
+        thinking_shapes: SHAPES_ON,
+        ..fake_provider(server, model)
+    }
+}
+
+/// `request`'s `key`, or `null` when it's not there.
+fn at(request: &Value, key: &str) -> Value {
+    request.get(key).cloned().unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn with_no_capability_report_each_rejection_leads_to_the_next_shape() {
+    // GH100 product invariant 3's table, success 4 and 5p.
+    let extra_thinking = json!({"detail": [{
+        "loc": ["body", "thinking"],
+        "msg": "Extra inputs are not permitted",
+        "type": "extra_forbidden",
+    }]})
+    .to_string();
+    let effort_alone = (Value::Null, json!({ "effort": "high" }));
+    let budget = (
+        json!({ "type": "enabled", "budget_tokens": 4096 }),
+        Value::Null,
+    );
+    let cases = [
+        (
+            400,
+            anthropic_error("Unrecognized request argument supplied: thinking"),
+            effort_alone.clone(),
+            field("thinking"),
+        ),
+        (422, extra_thinking, effort_alone.clone(), field("thinking")),
+        (
+            400,
+            THINKING_ERROR.to_string(),
+            effort_alone.clone(),
+            shape(EffortShape::AdaptiveThinking),
+        ),
+        (
+            400,
+            anthropic_error("thinking.type: Input should be 'enabled' or 'disabled'"),
+            effort_alone.clone(),
+            shape(EffortShape::AdaptiveThinking),
+        ),
+        (
+            400,
+            anthropic_error("output_config: Extra inputs are not permitted"),
+            budget,
+            field("output_config"),
+        ),
+        (
+            400,
+            anthropic_error("thinking.display: Extra inputs are not permitted"),
+            (json!({ "type": "adaptive" }), json!({ "effort": "high" })),
+            field("thinking.display"),
+        ),
+    ];
+    for model in UNREPORTED {
+        for (status, error, (thinking, output_config), recorded) in &cases {
+            let server =
+                FakeServer::start(vec![(*status, error), (200, SAYS_DONE), (200, SAYS_DONE)]).await;
+            let provider = unreported(&server, model, "high");
+
+            let events: Vec<_> = provider.stream(plain_conversation()).collect().await;
+
+            assert_eq!(
+                events.last(),
+                Some(&ProviderEvent::Done),
+                "{model}, {error}: {events:?}"
+            );
+            let requests = server.requests();
+            assert_eq!(requests.len(), 2, "{model}, {error}");
+            assert_eq!(
+                requests[0]["thinking"],
+                json!({ "type": "adaptive", "display": "summarized" }),
+                "adaptive first"
+            );
+            assert_eq!(at(&requests[1], "thinking"), *thinking, "{model}, {error}");
+            assert_eq!(
+                at(&requests[1], "output_config"),
+                *output_config,
+                "{model}, {error}"
+            );
+            assert_eq!(
+                records(&server, model),
+                std::slice::from_ref(recorded),
+                "{model}, {error}"
+            );
+
+            // Later turns start from that shape, so the level keeps reaching
+            // the server.
+            provider
+                .stream(plain_conversation())
+                .collect::<Vec<_>>()
+                .await;
+            let next = &server.requests()[2];
+            assert_eq!(at(next, "thinking"), *thinking, "{model}, {error}");
+            assert_eq!(
+                at(next, "output_config"),
+                *output_config,
+                "{model}, {error}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn with_no_capability_report_a_rejected_output_config_effort_leaves_a_budget_and_off() {
+    // GH100 success 5o.
+    let error =
+        anthropic_error("output_config.effort: This model does not support the effort parameter.");
+    for model in UNREPORTED {
+        let server =
+            FakeServer::start(vec![(400, &error), (200, SAYS_DONE), (200, SAYS_DONE)]).await;
+
+        let events: Vec<_> = unreported(&server, model, "high")
+            .stream(plain_conversation())
+            .collect()
+            .await;
+
+        assert_eq!(
+            events.last(),
+            Some(&ProviderEvent::Done),
+            "{model}: {events:?}"
+        );
+        let requests = server.requests();
+        assert_eq!(requests[0]["thinking"]["type"], "adaptive");
+        assert_eq!(
+            requests[1]["thinking"],
+            json!({ "type": "enabled", "budget_tokens": 4096 })
+        );
+        assert!(requests[1].get("output_config").is_none(), "{model}");
+        assert_eq!(records(&server, model), [field("output_config.effort")]);
+
+        unreported(&server, model, "off")
+            .stream(plain_conversation())
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(
+            server.requests()[2]["thinking"],
+            json!({ "type": "disabled" }),
+            "{model}: Off can still disable"
+        );
+    }
+}
+
+#[tokio::test]
+async fn with_no_capability_report_a_refused_off_leaves_high_its_adaptive_thinking() {
+    // GH100 success 5f, with the thinking shapes on.
+    let error = anthropic_error("thinking.type: disabled is not supported for this model");
+    for model in UNREPORTED {
+        let server =
+            FakeServer::start(vec![(400, &error), (200, SAYS_DONE), (200, SAYS_DONE)]).await;
+
+        let events: Vec<_> = unreported(&server, model, "off")
+            .stream(plain_conversation())
+            .collect()
+            .await;
+
+        assert_eq!(
+            events.last(),
+            Some(&ProviderEvent::Done),
+            "{model}: {events:?}"
+        );
+        let requests = server.requests();
+        assert_eq!(requests[0]["thinking"], json!({ "type": "disabled" }));
+        assert!(requests[1].get("thinking").is_none(), "{model}");
+        assert_eq!(
+            records(&server, model),
+            [shape(EffortShape::DisabledThinking)]
+        );
+
+        unreported(&server, model, "high")
+            .stream(plain_conversation())
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(
+            server.requests()[2]["thinking"]["type"],
+            "adaptive",
+            "{model}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn after_a_signature_retry_adaptive_thinking_is_still_sent() {
+    // GH100 success 5u: a refused block is the history's, not `thinking`'s.
+    for model in UNREPORTED {
+        let server = FakeServer::start(vec![
+            (400, BINDING_ERROR),
+            (200, SAYS_DONE),
+            (200, SAYS_DONE),
+        ])
+        .await;
+        let provider = unreported(&server, model, "high");
+
+        let events: Vec<_> = provider
+            .stream(replaying_conversation(&provider))
+            .collect()
+            .await;
+
+        assert_eq!(
+            events.last(),
+            Some(&ProviderEvent::Done),
+            "{model}: {events:?}"
+        );
+        let requests = server.requests();
+        assert_eq!(thinking_blocks(&requests[0]), 1);
+        assert_eq!(
+            thinking_blocks(&requests[1]),
+            0,
+            "the refused block is left out"
+        );
+        assert_eq!(requests[1]["thinking"]["type"], "adaptive", "{model}");
+        assert!(records(&server, model).is_empty(), "{model}");
+
+        provider
+            .stream(replaying_conversation(&provider))
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(
+            server.requests()[2]["thinking"]["type"],
+            "adaptive",
+            "{model}: the next turn too"
+        );
+    }
+}
+
+#[tokio::test]
+async fn renaming_a_model_changes_nothing_on_the_anthropic_wire_without_capabilities() {
+    // GH100 success 0, third setup: the same menu, request shape and reasoning
+    // sent back for a familiar-looking ID and an opaque one.
+    let menu = |model: &str| {
+        let mut conn = crate::connections::Connection::from_preset(
+            crate::catalog::preset_by_id("anthropic"),
+            "gh109-rename".into(),
+        );
+        conn.model = model.into();
+        conn.effort = Some("high".into());
+        model_cache::ModelCache::default()
+            .inspect(&conn, model)
+            .levels
+    };
+    assert_eq!(menu("claude-x"), menu("acme-x1"));
+    assert_eq!(menu("acme-x1"), ["low", "medium", "high", "xhigh", "max"]);
+
+    for thinking_shapes in [SHAPES_OFF, SHAPES_ON] {
+        let mut sent = Vec::new();
+        for model in ["claude-x", "acme-x1"] {
+            let server = FakeServer::start(vec![(200, SAYS_DONE), (200, SAYS_DONE)]).await;
+            let high = AnthropicProvider {
+                thinking_shapes,
+                ..fake_provider(&server, model)
+            };
+            let default = AnthropicProvider {
+                effort: RequestEffort::exactly(None),
+                ..high.clone()
+            };
+            for provider in [&high, &default] {
+                provider
+                    .stream(replaying_conversation(provider))
+                    .collect::<Vec<_>>()
+                    .await;
+            }
+            let mut requests = server.requests();
+            for request in &mut requests {
+                request["model"] = json!("renamed");
+            }
+            sent.push(requests);
+        }
+        assert_eq!(sent[0], sent[1], "switch on: {thinking_shapes}");
+        assert_eq!(thinking_blocks(&sent[0][0]), 1, "the reasoning goes back");
+        // Default carries neither field.
+        assert!(sent[0][1].get("thinking").is_none());
+        assert!(sent[0][1].get("output_config").is_none());
+    }
 }

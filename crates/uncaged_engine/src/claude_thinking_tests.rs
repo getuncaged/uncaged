@@ -18,21 +18,15 @@ const ALL_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 #[test]
 fn the_mode_follows_the_last_known_capabilities() {
     assert_eq!(
-        ThinkingMode::of(
-            "claude-opus-4-8",
-            Some(&caps(&["adaptive", "disabled"], true))
-        ),
+        ThinkingMode::of(Some(&caps(&["adaptive", "disabled"], true))),
         ThinkingMode::Adaptive { can_disable: true }
     );
     assert_eq!(
-        ThinkingMode::of("claude-opus-5-5", Some(&caps(&["adaptive"], true))),
+        ThinkingMode::of(Some(&caps(&["adaptive"], true))),
         ThinkingMode::Adaptive { can_disable: false }
     );
     assert_eq!(
-        ThinkingMode::of(
-            "claude-haiku-4-5",
-            Some(&caps(&["disabled", "enabled"], false))
-        ),
+        ThinkingMode::of(Some(&caps(&["disabled", "enabled"], false))),
         ThinkingMode::Budget {
             can_disable: true,
             takes_effort: false
@@ -40,21 +34,97 @@ fn the_mode_follows_the_last_known_capabilities() {
     );
     // A model that doesn't think: effort alone, as before.
     assert_eq!(
-        ThinkingMode::of("claude-old", Some(&caps(&[], false))),
+        ThinkingMode::of(Some(&caps(&[], false))),
         ThinkingMode::NoThinking
     );
 }
 
 #[test]
-fn only_a_claude_model_never_discovered_is_assumed_adaptive() {
+fn with_no_report_every_shape_is_tried_in_order_whatever_the_id() {
+    // GH100 product invariant 3: the mode no longer takes an ID at all.
+    let unknown = ThinkingMode::of(None);
+    assert_eq!(unknown, ThinkingMode::Unknown);
     assert_eq!(
-        ThinkingMode::of("Claude-Sonnet-5", None),
-        ThinkingMode::Adaptive { can_disable: false }
+        candidates("high", unknown),
+        [
+            ClaudeEffort::Adaptive("high".into()),
+            ClaudeEffort::OutputConfig("high".into()),
+            ClaudeEffort::Budget(4096),
+        ]
     );
-    // Another model on an Anthropic-compatible server keeps what it had.
+    assert_eq!(candidates("off", unknown), [ClaudeEffort::Disabled]);
+    // A level with no budget still has the other two.
     assert_eq!(
-        ThinkingMode::of("MiniMax-M2", None),
-        ThinkingMode::NoThinking
+        candidates("turbo", unknown),
+        [
+            ClaudeEffort::Adaptive("turbo".into()),
+            ClaudeEffort::OutputConfig("turbo".into()),
+        ]
+    );
+    // While the switch is off: `output_config.effort` alone, and Off disables.
+    assert_eq!(
+        choose("high", unknown, false),
+        Some(ClaudeEffort::OutputConfig("high".into()))
+    );
+    assert_eq!(choose("off", unknown, false), Some(ClaudeEffort::Disabled));
+}
+
+#[test]
+fn with_no_report_what_was_rejected_picks_the_next_shape() {
+    // GH100 product invariant 3's table, with the switch on.
+    let unknown = ThinkingMode::Unknown;
+    let next = |shapes: &[EffortShape], fields: &[&str], level: &str| {
+        to_send(level, unknown, true, shapes, &strings(fields))
+    };
+    let high = |shape: ClaudeEffort| Some(shape);
+    // Nothing rejected: adaptive first.
+    assert_eq!(
+        next(&[], &[], "high"),
+        high(ClaudeEffort::Adaptive("high".into()))
+    );
+    // `thinking` unknown or extra: `output_config.effort` alone; Off has none.
+    for field in ["thinking", "thinking.type"] {
+        assert_eq!(
+            next(&[], &[field], "high"),
+            high(ClaudeEffort::OutputConfig("high".into())),
+            "{field}"
+        );
+        assert_eq!(next(&[], &[field], "off"), None, "{field}");
+    }
+    // The adaptive type refused: `output_config.effort`, then a budget.
+    assert_eq!(
+        next(&[EffortShape::AdaptiveThinking], &[], "high"),
+        high(ClaudeEffort::OutputConfig("high".into()))
+    );
+    assert_eq!(
+        next(
+            &[
+                EffortShape::AdaptiveThinking,
+                EffortShape::OutputConfigEffort
+            ],
+            &[],
+            "high"
+        ),
+        high(ClaudeEffort::Budget(4096))
+    );
+    // `output_config` or `output_config.effort` unsupported: a budget, and
+    // Off still disables.
+    for field in ["output_config", "output_config.effort"] {
+        assert_eq!(
+            next(&[], &[field], "high"),
+            high(ClaudeEffort::Budget(4096)),
+            "{field}"
+        );
+        assert_eq!(next(&[], &[field], "off"), Some(ClaudeEffort::Disabled));
+    }
+    // `thinking.display` unsupported: adaptive, without `display`.
+    let display = strings(&["thinking.display"]);
+    let adaptive = next(&[], &["thinking.display"], "high").unwrap();
+    assert_eq!(adaptive, ClaudeEffort::Adaptive("high".into()));
+    assert!(
+        !adaptive
+            .fields_without(&display)
+            .contains(&"thinking.display")
     );
 }
 
@@ -194,7 +264,7 @@ fn the_switch_doesnt_look_at_the_model_id() {
     let caps = caps(&["adaptive"], true);
     for model in ["claude-opus-4-8", "acme-x1"] {
         assert_eq!(
-            choose("high", ThinkingMode::of(model, Some(&caps)), false),
+            choose("high", ThinkingMode::of(Some(&caps)), false),
             Some(ClaudeEffort::OutputConfig("high".into())),
             "{model}"
         );
