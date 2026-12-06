@@ -70,6 +70,31 @@ pub struct ConnectionView {
     pub is_active: bool,
 }
 
+/// Why nothing goes out for the level in effect, though the model has levels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unsent {
+    /// The model takes the level only as thinking, which isn't sent yet (the Anthropic
+    /// thinking-shapes switch, GH100 invariant 20).
+    HeldBySwitch(String),
+    /// The server refused every way of sending the level, though other levels still go
+    /// out.
+    Rejected(String),
+    /// The model has no way to take the level, such as a hand-added Off for a model
+    /// that can't disable thinking.
+    NotTaken(String),
+}
+
+impl Unsent {
+    /// The level that isn't sent.
+    pub fn level(&self) -> &str {
+        match self {
+            Unsent::HeldBySwitch(level) | Unsent::Rejected(level) | Unsent::NotTaken(level) => {
+                level
+            }
+        }
+    }
+}
+
 /// A connection's effort for its current model, as the picker and editor show it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EffortView {
@@ -89,9 +114,6 @@ pub struct EffortView {
     pub effective_label: String,
     /// The saved choice isn't supported by the current model, so `effective` is lower.
     pub adjusted: bool,
-    /// Effort isn't sent to this model yet: it needs its reasoning replayed in tool loops,
-    /// and its request shape hasn't passed a tool loop (the replay gate, #74).
-    pub held_back: bool,
     /// The connection is set to never send effort (#75).
     pub never_sent: bool,
     /// No level can be sent to this model in the connection's send style: the server
@@ -100,29 +122,45 @@ pub struct EffortView {
     /// The user chose **Don't send an effort parameter** for this model (GH100 invariant
     /// 17).
     pub dont_send: bool,
+    /// The level in effect, when nothing goes out for it though other levels may, and
+    /// why. Rejected values are already taken off, so the level can be lower than
+    /// `effective`.
+    pub unsent: Option<Unsent>,
     /// **Don't send** suggestions for this model (GH100 invariant 14b).
     pub suggestions: Vec<EffortSuggestion>,
 }
 
 impl EffortView {
     /// Whether the picker offers an effort menu: the model has known levels, and the
-    /// connection sends effort (not held back by the replay gate, and not **Never
-    /// send**). Choosing a level, **Don't send** or a saved rejection never hides it
-    /// (GH100 invariant 17).
+    /// connection isn't **Never send**. Choosing a level, **Don't send** or a saved
+    /// rejection never hides it (GH100 invariant 17).
     pub fn offered(&self) -> bool {
-        !self.levels.is_empty() && !self.held_back && !self.never_sent
+        !self.levels.is_empty() && !self.never_sent
     }
 
-    /// Whether no effort parameter goes out at all, whatever the level: the user chose
-    /// **Don't send**, or the server rejected every way of sending one (GH100 invariants
-    /// 16 and 18a). The picker then names no level as sent.
+    /// Whether no effort parameter goes out for the chosen level: the user chose **Don't
+    /// send**, the server rejected every way of sending one (GH100 invariants 16 and
+    /// 18a), or the model takes it only as thinking, which isn't sent yet. The picker then
+    /// names no level as sent.
     pub fn nothing_sent(&self) -> bool {
-        self.dont_send || self.rejected
+        self.dont_send || self.rejected || self.unsent.is_some()
     }
 
     /// How the level sent with **Send effort (Auto)** shows: the level in effect, and the
     /// saved choice it stands in for when that one isn't sent as chosen.
     pub fn sent_label(&self) -> String {
+        match &self.unsent {
+            Some(Unsent::HeldBySwitch(level)) => {
+                return format!("No effort yet (for {})", self.label_of(Some(level)));
+            }
+            Some(Unsent::Rejected(level) | Unsent::NotTaken(level)) => {
+                return format!("No effort (for {})", self.label_of(Some(level)));
+            }
+            None => {}
+        }
+        if self.rejected && self.saved.is_some() {
+            return format!("No effort (for {})", self.saved_label);
+        }
         if self.adjusted {
             format!("{} (for {})", self.effective_label, self.saved_label)
         } else {
@@ -381,8 +419,8 @@ mod imp {
 
     use super::{
         CatalogSection, ConnectionEdit, ConnectionView, DiscoveryView, EffortStyleOption,
-        EffortSubject, EffortSuggestion, EffortView, ModelEffortView, PresetView, WithheldNote,
-        DONT_SEND_EFFORT_LABEL, DONT_SEND_REASONING_LABEL,
+        EffortSubject, EffortSuggestion, EffortView, ModelEffortView, PresetView, Unsent,
+        WithheldNote, DONT_SEND_EFFORT_LABEL, DONT_SEND_REASONING_LABEL,
     };
 
     /// Connections whose models are being discovered in the background, so a burst of
@@ -478,6 +516,7 @@ mod imp {
                     let inspected = cache.inspect(c, &c.model);
                     EffortView {
                         dont_send: inspected.controls.effort == Control::DontSend,
+                        unsent: unsent_of(&inspected),
                         suggestions: suggestions_of(&inspected),
                         ..view
                     }
@@ -495,6 +534,20 @@ mod imp {
             status: c.status().to_string(),
             usable: c.usable(),
             is_active: active_id == Some(c.id.as_str()),
+        }
+    }
+
+    /// The level in effect that nothing goes out for, for an inspected model, if any.
+    fn unsent_of(inspected: &ModelEffort) -> Option<Unsent> {
+        let level = inspected.effective.clone()?;
+        if inspected.held_by_switch {
+            Some(Unsent::HeldBySwitch(level))
+        } else if inspected.level_rejected {
+            Some(Unsent::Rejected(level))
+        } else if inspected.level_not_taken {
+            Some(Unsent::NotTaken(level))
+        } else {
+            None
         }
     }
 
@@ -517,10 +570,10 @@ mod imp {
             saved: state.saved,
             effective: state.effective,
             adjusted: state.adjusted,
-            held_back: state.held_back,
             never_sent: state.style == Some(EffortStyle::Never),
             rejected: state.rejected,
             dont_send: false,
+            unsent: None,
             suggestions: Vec::new(),
         }
     }
@@ -607,12 +660,22 @@ mod imp {
                             "This server rejected the {level} level for this model {when}."
                         );
                         if inspected.saved.as_deref() == Some(value.as_str()) && !effort_blocked {
-                            match &inspected.effective {
-                                Some(sent) => note.push_str(&format!(
+                            // The lower level may have no shape that goes out
+                            // either (GH100 #109 review).
+                            match (&inspected.effective, unsent_of(inspected)) {
+                                (Some(_), Some(Unsent::HeldBySwitch(level))) => {
+                                    note.push_str(&format!(
+                                        " This model takes {} only with thinking, which isn't \
+                                         sent yet, so no level is sent.",
+                                        uncaged_engine::effort_label(&level)
+                                    ))
+                                }
+                                (Some(sent), None) => note.push_str(&format!(
                                     " {} is sent instead.",
                                     uncaged_engine::effort_label(sent)
                                 )),
-                                None => note.push_str(" No lower level is sent."),
+                                (Some(_), Some(Unsent::Rejected(_) | Unsent::NotTaken(_)))
+                                | (None, _) => note.push_str(" No lower level is sent."),
                             }
                         }
                         note
@@ -778,42 +841,64 @@ mod imp {
             .zip(connection_id)
             .map(|(cache, id)| cache.effort_for(id, wire, base_url, model))
             .unwrap_or_default();
-        // Whether the server rejected every way of sending a level (GH100 invariant 18a):
-        // only a saved connection has records, and a CLI agent has none.
-        let rejected = cache
+        // What the request builder would make of the model: whether the server rejected
+        // every way of sending a level (GH100 invariant 18a), the level left once rejected
+        // values are taken off, whether nothing goes out for it, and the model's **Don't
+        // send**. Only a saved connection has records and controls, and a CLI agent sends
+        // its own requests.
+        let controls = connection_id
+            .and_then(|id| {
+                uncaged_engine::roster()
+                    .connections
+                    .iter()
+                    .find(|conn| conn.id == id)
+                    .map(|conn| conn.controls_for(model))
+            })
+            .unwrap_or_default();
+        let inspected = cache
             .as_ref()
             .zip(connection_id)
-            .is_some_and(|(cache, id)| {
-                wire != "cli"
-                    && cache
-                        .inspect_query(&uncaged_engine::ModelQuery {
-                            id,
-                            preset,
-                            wire,
-                            base_url,
-                            model,
-                            saved,
-                            manual: manual_levels,
-                            style,
-                            controls: Default::default(),
-                        })
-                        .unsendable
+            .filter(|_| wire != "cli")
+            .map(|(cache, id)| {
+                cache.inspect_query(&uncaged_engine::ModelQuery {
+                    id,
+                    preset,
+                    wire,
+                    base_url,
+                    model,
+                    saved,
+                    manual: manual_levels,
+                    style,
+                    controls,
+                })
             });
-        effort_view_of(uncaged_engine::resolve_known_effort(
+        let rejected = inspected
+            .as_ref()
+            .is_some_and(|inspected| inspected.unsendable);
+        let unsent = inspected.as_ref().and_then(unsent_of);
+        let mut view = effort_view_of(uncaged_engine::resolve_known_effort(
             &uncaged_engine::EffortInputs {
                 wire,
                 preset,
-                base_url,
-                model,
                 saved,
                 manual: manual_levels,
                 discovered: discovered.levels.as_deref(),
-                thinking: discovered.thinking.as_ref(),
                 rejected,
                 style,
             },
             connection_id.unwrap_or_default(),
-        ))
+        ));
+        // As the picker's `effort_state` does: the request takes rejected values off
+        // before stepping down, so the level sent can be lower still.
+        if let Some(inspected) = &inspected {
+            if view.effective.is_some() && view.effective != inspected.effective {
+                view.effective_label = effort_label(inspected.effective.as_deref());
+                view.effective = inspected.effective.clone();
+                view.adjusted = true;
+            }
+            view.dont_send = inspected.controls.effort == Control::DontSend;
+        }
+        EffortView { unsent, ..view }
     }
 
     /// The ways a connection from `preset` over `wire` can send effort, with the

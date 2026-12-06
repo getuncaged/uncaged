@@ -373,64 +373,38 @@ pub fn presets_in(group: Group) -> impl Iterator<Item = &'static Preset> {
 
 // ── built-in effort levels ──────────────────────────────────────────────────
 
-/// Model-ID prefixes and the effort levels models starting with them take. The
-/// longest matching prefix wins; `""` covers every other model, and an empty
-/// list means the model takes none.
-type EffortTable = &'static [(&'static str, &'static [&'static str])];
+/// The levels every model on a preset is offered when nothing better is known:
+/// one set per preset, whatever the model ID (GH100 product invariant 1b).
+type EffortSet = &'static [&'static str];
 
-const LOW_MEDIUM_HIGH: &[&str] = &["low", "medium", "high"];
+/// The default set: what every connection got before levels were per model,
+/// and what a preset without a documented vocabulary of its own offers.
+const LOW_MEDIUM_HIGH: EffortSet = &["low", "medium", "high"];
 
 /// Anthropic's `output_config.effort`.
-const ANTHROPIC_EFFORT: EffortTable = &[("", &["low", "medium", "high", "xhigh", "max"])];
+const ANTHROPIC_EFFORT: EffortSet = &["low", "medium", "high", "xhigh", "max"];
 
 /// Claude Code's Agent SDK `effort` option, which has no `xhigh`.
-const CLAUDE_CODE_EFFORT: EffortTable = &[("", &["low", "medium", "high", "max"])];
+const CLAUDE_CODE_EFFORT: EffortSet = &["low", "medium", "high", "max"];
 
-/// OpenAI's `reasoning_effort`, which non-reasoning models reject.
-const OPENAI_EFFORT: EffortTable = &[
-    ("", LOW_MEDIUM_HIGH),
-    ("gpt-4", &[]),
-    ("gpt-5", &["minimal", "low", "medium", "high"]),
-    ("gpt-5-codex", LOW_MEDIUM_HIGH),
-    ("gpt-5.1", &["none", "low", "medium", "high"]),
-    ("gpt-5.2", &["none", "low", "medium", "high", "xhigh"]),
-];
+/// OpenAI's `reasoning_effort`: every value it documents, so a saved Off,
+/// Minimal or XHigh reaches the request whatever the model ID (GH100 product
+/// invariant 20a). A value a model doesn't take is learned from its first
+/// rejection.
+const OPENAI_EFFORT: EffortSet = &["none", "minimal", "low", "medium", "high", "xhigh"];
 
-/// xAI takes `reasoning_effort` on Grok 3 Mini only.
-const XAI_EFFORT: EffortTable = &[
-    ("", LOW_MEDIUM_HIGH),
-    ("grok-3", &[]),
-    ("grok-3-mini", &["low", "high"]),
-    ("grok-4", &[]),
-];
-
-/// Every other OpenAI-compatible server: the Low/Medium/High list every
-/// connection got before levels were per model.
-const OPENAI_COMPATIBLE_EFFORT: EffortTable = &[("", LOW_MEDIUM_HIGH)];
-
-/// The built-in effort levels for `model` on a connection from `preset` over
-/// `wire` ("anthropic" | "openai_compatible" | "cli"). Empty when none are
-/// known. These tables are the last source of levels: a connection's manual
-/// list and discovered levels come first ([`crate::effort::levels`]). Of the CLI
-/// agents only Claude Code has a table; the others advertise their own (#79).
-pub fn builtin_effort_levels(wire: &str, preset: &str, model: &str) -> &'static [&'static str] {
-    let table = match wire {
+/// The built-in effort levels on a connection from `preset` over `wire`
+/// ("anthropic" | "openai_compatible" | "cli"), the same for every model.
+/// Empty when none are known. This is the last source of levels: a
+/// connection's manual list and discovered levels come first
+/// ([`crate::effort::levels`]). Of the CLI agents only Claude Code has a set;
+/// the others advertise their own (#79).
+pub fn builtin_effort_levels(wire: &str, preset: &str) -> EffortSet {
+    match wire {
         "anthropic" => ANTHROPIC_EFFORT,
         "cli" if preset == "claude-code" => CLAUDE_CODE_EFFORT,
-        "cli" => return &[],
-        _ => match preset {
-            "openai" => OPENAI_EFFORT,
-            "xai" => XAI_EFFORT,
-            _ => OPENAI_COMPATIBLE_EFFORT,
-        },
-    };
-    // Match the model's own name, so `openai/gpt-5` on a router reads as `gpt-5`.
-    let model = model.trim().to_ascii_lowercase();
-    let model = model.rsplit('/').next().unwrap_or_default();
-    table
-        .iter()
-        .filter(|(prefix, _)| model.starts_with(prefix))
-        .max_by_key(|(prefix, _)| prefix.len())
-        .map(|(_, levels)| *levels)
-        .unwrap_or_default()
+        "cli" => &[],
+        _ if preset == "openai" => OPENAI_EFFORT,
+        _ => LOW_MEDIUM_HIGH,
+    }
 }

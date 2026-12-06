@@ -324,6 +324,15 @@ fn setting_a_model_control_saves_it_without_updating_its_dropdown_mid_click() {
         editor.read(&app, |editor, _| {
             assert!(editor.inspected.dont_send_effort);
             assert!(editor.inspected.dont_send_reasoning);
+            // The effort note says so too (GH100 #108 review).
+            assert!(editor.effort.dont_send);
+            assert!(
+                editor
+                    .effort_note()
+                    .starts_with("Don't send an effort parameter is set for this model"),
+                "{}",
+                editor.effort_note()
+            );
             assert!(
                 editor
                     .inspected
@@ -361,6 +370,43 @@ fn setting_a_model_control_saves_it_without_updating_its_dropdown_mid_click() {
             .unwrap();
         assert!(!view.effort.dont_send);
         assert_eq!(view.effort.effective.as_deref(), Some("high"));
+        editor.read(&app, |editor, _| assert!(!editor.effort.dont_send));
+    });
+}
+
+/// GH100 #108 review: the request takes a rejected value off before stepping
+/// down, so the editor names the level it actually sends.
+#[test]
+fn a_rejected_value_steps_the_editor_down_as_the_request_does() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, _) = editor_on_saved_connection(&mut app);
+        let cache = std::env::var("UNCAGED_MODEL_CACHE").unwrap();
+        let rejection = serde_json::json!({
+            "endpoint": "https://api.openai.com/v1",
+            "wire": "openai_compatible",
+            "style": "reasoning_effort",
+            "model": "gpt-5",
+            "item": {"kind": "effort_value", "path": "reasoning_effort", "value": "high"},
+            "at": 1,
+        });
+        std::fs::write(
+            &cache,
+            serde_json::json!({ "rejections": [rejection] }).to_string(),
+        )
+        .unwrap();
+        editor.update(&mut app, |editor, ctx| editor.resolve_effort(true, ctx));
+        editor.read(&app, |editor, _| {
+            assert_eq!(editor.effort.effective.as_deref(), Some("medium"));
+            assert!(editor.effort.adjusted);
+            assert!(
+                editor.effort_note().contains("Medium is sent instead"),
+                "{}",
+                editor.effort_note()
+            );
+        });
+        // Leave nothing for the other tests sharing this cache.
+        std::fs::write(&cache, "{}").unwrap();
     });
 }
 

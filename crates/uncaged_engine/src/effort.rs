@@ -15,7 +15,7 @@
 //!
 //! How a level is sent is the connection's [send style](crate::effort_style).
 //! Whether it's actually sent is decided later, where the request is built, by
-//! that style and the [replay gate](crate::replay_gate).
+//! that style, the user's per-model controls and recorded rejections (GH100).
 
 use std::collections::BTreeMap;
 
@@ -23,10 +23,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::catalog;
-use crate::claude_thinking::{self, ThinkingCaps, ThinkingMode};
 use crate::effort_style::EffortStyle;
 use crate::rejections::Rejection;
-use crate::replay_gate::{self, GateWire};
 
 /// The rank of a known level name, low to high. `none` and `off` both mean
 /// "reasoning off" and share a rank. Unknown names have none.
@@ -185,8 +183,8 @@ impl RequestEffort {
         Self::from_config(level, None, None)
     }
 
-    /// The level this request carries before the send style, recorded
-    /// rejections and the replay gate are applied.
+    /// The level this request carries before the send style and recorded
+    /// rejections are applied.
     #[cfg(test)]
     pub fn level(&self) -> Option<String> {
         self.level_without(&[])
@@ -223,9 +221,6 @@ pub struct EffortInputs<'a> {
     /// "anthropic" | "openai_compatible" | "cli".
     pub wire: &'a str,
     pub preset: &'a str,
-    /// The connection's base URL; tells OpenRouter apart for the replay gate.
-    pub base_url: &'a str,
-    pub model: &'a str,
     /// The saved choice; `None` is Default.
     pub saved: Option<&'a str>,
     /// The manual **Effort levels** field. Non-empty overrides everything else.
@@ -233,10 +228,6 @@ pub struct EffortInputs<'a> {
     /// Levels discovered from the provider for `model`. `None` when nothing was
     /// discovered; `Some(&[])` when the provider said the model has none.
     pub discovered: Option<&'a [String]>,
-    /// How `model` thinks, when discovery learned it (Anthropic, #77). Decides
-    /// the shape a level goes out in on the Anthropic wire, and so whether the
-    /// replay gate holds it back.
-    pub thinking: Option<&'a ThinkingCaps>,
     /// The connection's own send style; `None` uses the preset's
     /// ([`EffortStyle::preset_default`]).
     pub style: Option<EffortStyle>,
@@ -254,13 +245,11 @@ pub struct EffortState {
     pub source: Option<LevelSource>,
     /// The saved choice, kept across model switches.
     pub saved: Option<String>,
-    /// The level the request carries, before the replay gate.
+    /// The level the request carries, before recorded rejections.
     pub effective: Option<String>,
     /// The saved choice isn't supported by the current model, so `effective` is
     /// a lower level, or nothing.
     pub adjusted: bool,
-    /// The replay gate keeps `effective` out of the request for this model.
-    pub held_back: bool,
     /// How the level is sent; `None` for CLI agents. With
     /// [`EffortStyle::Never`], nothing is sent whatever the level.
     pub style: Option<EffortStyle>,
@@ -283,11 +272,7 @@ pub fn levels(inputs: &EffortInputs) -> (Vec<String>, Option<LevelSource>) {
         let source = (!levels.is_empty()).then_some(LevelSource::Discovered);
         return (levels, source);
     }
-    let levels = ordered(catalog::builtin_effort_levels(
-        inputs.wire,
-        inputs.preset,
-        inputs.model,
-    ));
+    let levels = ordered(catalog::builtin_effort_levels(inputs.wire, inputs.preset));
     let source = (!levels.is_empty()).then_some(LevelSource::BuiltIn);
     (levels, source)
 }
@@ -299,42 +284,14 @@ pub fn resolve(inputs: &EffortInputs) -> EffortState {
     let effective = effective(saved.as_deref(), &levels);
     let adjusted = saved.is_some() && effective != saved;
     let style = EffortStyle::resolve(inputs.style, inputs.preset, inputs.wire);
-    // "Never send" isn't the gate holding effort back: nothing is sent either way.
-    let shape = style.and_then(EffortStyle::shape);
-    let held_back = match (
-        effective.as_deref(),
-        gate_wire(inputs.wire, inputs.base_url),
-        shape,
-    ) {
-        // On the Anthropic wire the shape follows how the model thinks, and
-        // falls back to what it was sent before #77 (`claude_thinking`).
-        (Some(level), Some(GateWire::Anthropic), Some(_)) => claude_thinking::held_back(
-            level,
-            ThinkingMode::of(inputs.model, inputs.thinking),
-            |shape| replay_gate::allows(GateWire::Anthropic, inputs.model, shape),
-        ),
-        (Some(_), Some(wire), Some(shape)) => !replay_gate::allows(wire, inputs.model, shape),
-        (None, _, _) | (_, None, _) | (_, _, None) => false,
-    };
     EffortState {
         levels,
         source,
         saved,
         effective,
         adjusted,
-        held_back,
         style,
         rejected: inputs.rejected,
-    }
-}
-
-/// The wire a connection's requests go out on, as the replay gate sees it.
-/// `None` for CLI agents, which the gate doesn't cover.
-fn gate_wire(wire: &str, base_url: &str) -> Option<GateWire> {
-    match wire {
-        "anthropic" => Some(GateWire::Anthropic),
-        "cli" => None,
-        _ => Some(GateWire::openai_compatible(base_url)),
     }
 }
 

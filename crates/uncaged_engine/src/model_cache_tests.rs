@@ -29,7 +29,7 @@ fn model(id: &str, levels: Option<&[&str]>) -> ModelInfo {
     ModelInfo {
         id: id.to_string(),
         effort: levels.map(|levels| EffortSpec {
-            levels: levels.iter().map(|level| level.to_string()).collect(),
+            levels: Some(levels.iter().map(|level| level.to_string()).collect()),
             ..Default::default()
         }),
     }
@@ -452,8 +452,293 @@ fn on_anthropic_a_model_is_unsendable_only_when_no_shape_is_left() {
             path: "output_config.effort".into(),
         },
     );
+    assert!(
+        !cache.inspect(&conn, "claude-x").unsendable,
+        "with no capability report, a thinking budget is still left (GH100 5o)"
+    );
+    record_for(
+        &mut cache,
+        &conn,
+        "output_config",
+        RejectedItem::EffortShape {
+            shape: crate::claude_thinking::EffortShape::BudgetThinking,
+        },
+    );
     assert!(cache.inspect(&conn, "claude-x").unsendable);
     assert_eq!(cache.effort_unsendable_for(&conn), ["claude-x"]);
+}
+
+#[test]
+fn a_level_only_a_switched_off_thinking_shape_carries_is_held_not_unsendable() {
+    // GH100 #108 review: with the thinking shapes off, a budget-only model that
+    // doesn't take `output_config.effort` (Haiku 4.5) is sent nothing for
+    // High. The editor says so, and the badge stays for rejections only.
+    let thinking = |types: &[&str], takes_effort| {
+        Some(EffortSpec {
+            levels: Some(vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "off".into(),
+            ]),
+            thinking: Some(crate::claude_thinking::ThinkingCaps {
+                types: types.iter().map(|t| t.to_string()).collect(),
+                takes_effort,
+            }),
+            ..Default::default()
+        })
+    };
+    let mut cache = ModelCache::default();
+    cache.record_success(
+        "anthropic",
+        ANTHROPIC,
+        vec![
+            ModelInfo {
+                id: "claude-budget".into(),
+                effort: thinking(&["enabled", "disabled"], false),
+            },
+            ModelInfo {
+                id: "claude-budget-effort".into(),
+                effort: thinking(&["enabled"], true),
+            },
+            ModelInfo {
+                id: "claude-adaptive".into(),
+                effort: thinking(&["adaptive"], true),
+            },
+        ],
+        1,
+    );
+    let mut conn = connection("anthropic", "anthropic", ANTHROPIC, "claude-budget");
+    conn.effort = Some("high".into());
+
+    let held = cache.inspect(&conn, "claude-budget");
+    assert_eq!(held.effective.as_deref(), Some("high"));
+    assert!(held.held_by_switch);
+    assert!(!held.unsendable);
+    assert!(cache.effort_unsendable_for(&conn).is_empty());
+
+    // With High rejected, the level held is the one stepped down to.
+    let mut stepped = cache.clone();
+    let budget = connection("anthropic", "anthropic", ANTHROPIC, "claude-budget");
+    record_for(
+        &mut stepped,
+        &budget,
+        "output_config",
+        RejectedItem::EffortValue {
+            path: "output_config.effort".into(),
+            value: "high".into(),
+        },
+    );
+    let held = stepped.inspect(&conn, "claude-budget");
+    assert_eq!(held.effective.as_deref(), Some("medium"));
+    assert!(held.held_by_switch);
+
+    assert!(!cache.inspect(&conn, "claude-budget-effort").held_by_switch);
+    assert!(!cache.inspect(&conn, "claude-adaptive").held_by_switch);
+
+    // Off still goes out as `thinking: disabled`.
+    conn.effort = Some("off".into());
+    assert!(!cache.inspect(&conn, "claude-budget").held_by_switch);
+    // Never send isn't the switch.
+    conn.effort = Some("high".into());
+    conn.effort_style = Some(EffortStyle::Never);
+    assert!(!cache.inspect(&conn, "claude-budget").held_by_switch);
+}
+
+#[test]
+fn a_level_whose_only_shape_was_refused_is_not_sent_but_earns_no_badge() {
+    // GH100 #108 review: a refused `thinking.type: disabled` leaves Off with no
+    // shape, while High still goes out.
+    let mut cache = ModelCache::default();
+    cache.record_success(
+        "anthropic",
+        ANTHROPIC,
+        vec![ModelInfo {
+            id: "claude-can-disable".into(),
+            effort: Some(EffortSpec {
+                levels: Some(vec!["off".into(), "low".into(), "high".into()]),
+                thinking: Some(crate::claude_thinking::ThinkingCaps {
+                    types: vec!["adaptive".into(), "disabled".into()],
+                    takes_effort: true,
+                }),
+                ..Default::default()
+            }),
+        }],
+        1,
+    );
+    let mut conn = connection("anthropic", "anthropic", ANTHROPIC, "claude-can-disable");
+    conn.effort = Some("off".into());
+    assert!(!cache.inspect(&conn, "claude-can-disable").level_rejected);
+    record_for(
+        &mut cache,
+        &conn,
+        "output_config",
+        RejectedItem::EffortShape {
+            shape: crate::claude_thinking::EffortShape::DisabledThinking,
+        },
+    );
+    let off = cache.inspect(&conn, "claude-can-disable");
+    assert_eq!(off.effective.as_deref(), Some("off"));
+    assert!(off.level_rejected);
+    assert!(!off.held_by_switch);
+    assert!(!off.unsendable, "High still goes out");
+
+    conn.effort = Some("high".into());
+    assert!(!cache.inspect(&conn, "claude-can-disable").level_rejected);
+}
+
+#[test]
+fn a_hand_added_level_the_model_cant_take_is_not_sent_and_earns_no_badge() {
+    // GH100 #108 review: a model reported adaptive without `disabled` can't
+    // turn thinking off, so a hand-added Off has no shape at all.
+    let mut cache = ModelCache::default();
+    cache.record_success(
+        "anthropic",
+        ANTHROPIC,
+        vec![ModelInfo {
+            id: "claude-sonnet-4-5".into(),
+            effort: Some(EffortSpec {
+                thinking: Some(crate::claude_thinking::ThinkingCaps {
+                    types: vec!["adaptive".into()],
+                    takes_effort: true,
+                }),
+                ..Default::default()
+            }),
+        }],
+        1,
+    );
+    let mut conn = connection("anthropic", "anthropic", ANTHROPIC, "claude-sonnet-4-5");
+    conn.effort_levels = vec!["off".into(), "low".into(), "high".into()];
+    conn.effort = Some("off".into());
+    let off = cache.inspect(&conn, "claude-sonnet-4-5");
+    assert_eq!(off.effective.as_deref(), Some("off"));
+    assert!(off.level_not_taken);
+    assert!(!off.level_rejected);
+    assert!(!off.held_by_switch);
+    assert!(!off.unsendable, "High still goes out");
+
+    conn.effort = Some("high".into());
+    assert!(!cache.inspect(&conn, "claude-sonnet-4-5").level_not_taken);
+
+    // Nor when it's the only level: with nothing rejected, the server isn't to
+    // blame.
+    conn.effort_levels = vec!["off".into()];
+    conn.effort = Some("off".into());
+    let only_off = cache.inspect(&conn, "claude-sonnet-4-5");
+    assert!(only_off.level_not_taken);
+    assert!(!only_off.unsendable);
+}
+
+#[test]
+fn the_inspector_reads_thinking_from_any_discovery_on_the_server_as_requests_do() {
+    // GH100 #108 review: connection A discovered a budget-only model; B, on the
+    // same server, hasn't. B's requests read A's report (`claude_thinking`), so
+    // High is held by the switch for B too.
+    let mut cache = ModelCache::default();
+    cache.record_success(
+        "a",
+        ANTHROPIC,
+        vec![ModelInfo {
+            id: "claude-budget-only".into(),
+            effort: Some(EffortSpec {
+                levels: Some(vec!["low".into(), "high".into()]),
+                thinking: Some(crate::claude_thinking::ThinkingCaps {
+                    types: vec!["enabled".into()],
+                    takes_effort: false,
+                }),
+                ..Default::default()
+            }),
+        }],
+        1,
+    );
+    let mut b = connection("b", "anthropic", ANTHROPIC, "claude-budget-only");
+    b.effort = Some("high".into());
+    assert!(cache.inspect(&b, "claude-budget-only").held_by_switch);
+}
+
+#[test]
+fn a_partial_report_offers_the_tables_levels_and_keeps_its_thinking() {
+    // GH100 product invariant 3: an adaptive report without effort levels.
+    let mut cache = ModelCache::default();
+    cache.record_success(
+        "anthropic",
+        ANTHROPIC,
+        vec![ModelInfo {
+            id: "claude-partial".into(),
+            effort: Some(EffortSpec {
+                thinking: Some(crate::claude_thinking::ThinkingCaps {
+                    types: vec!["adaptive".into(), "disabled".into()],
+                    takes_effort: false,
+                }),
+                ..Default::default()
+            }),
+        }],
+        1,
+    );
+    let conn = connection("anthropic", "anthropic", ANTHROPIC, "claude-partial");
+    assert_eq!(
+        cache.inspect(&conn, "claude-partial").levels,
+        ["low", "medium", "high", "xhigh", "max"]
+    );
+    let server = server_key("anthropic", ANTHROPIC);
+    assert!(cache.thinking_on(&server, "claude-partial").is_some());
+}
+
+#[test]
+fn the_newest_report_on_a_server_decides_how_a_model_thinks() {
+    // GH100 #109 review: an older partial report from one connection mustn't
+    // shadow a newer full one from another on the same server.
+    let report = |types: &[&str]| {
+        vec![ModelInfo {
+            id: "claude-shared".into(),
+            effort: Some(EffortSpec {
+                thinking: Some(crate::claude_thinking::ThinkingCaps {
+                    types: types.iter().map(|t| t.to_string()).collect(),
+                    takes_effort: false,
+                }),
+                ..Default::default()
+            }),
+        }]
+    };
+    let server = server_key("anthropic", ANTHROPIC);
+    for (adaptive_at, budget_at, newest) in [(1, 2, "enabled"), (2, 1, "adaptive")] {
+        let mut cache = ModelCache::default();
+        cache.record_success("a", ANTHROPIC, report(&["adaptive"]), adaptive_at);
+        cache.record_success("b", ANTHROPIC, report(&["enabled"]), budget_at);
+        assert_eq!(
+            cache.thinking_on(&server, "claude-shared").unwrap().types,
+            [newest]
+        );
+    }
+}
+
+#[test]
+fn a_repeated_id_without_a_report_doesnt_hide_the_one_with_it() {
+    // GH100 #109 re-review: one listing names `m` twice, the report second.
+    let mut cache = ModelCache::default();
+    cache.record_success(
+        "a",
+        ANTHROPIC,
+        vec![
+            ModelInfo {
+                id: "m".into(),
+                effort: None,
+            },
+            ModelInfo {
+                id: "m".into(),
+                effort: Some(EffortSpec {
+                    thinking: Some(crate::claude_thinking::ThinkingCaps {
+                        types: vec!["enabled".into()],
+                        takes_effort: false,
+                    }),
+                    ..Default::default()
+                }),
+            },
+        ],
+        1,
+    );
+    let server = server_key("anthropic", ANTHROPIC);
+    assert_eq!(cache.thinking_on(&server, "m").unwrap().types, ["enabled"]);
 }
 
 #[test]

@@ -49,6 +49,7 @@ use crate::settings_view::SettingsSection;
 use crate::terminal::input::{MenuPositioning, MenuPositioningProvider};
 use crate::terminal::TerminalModel;
 use crate::ui_components::icons::Icon;
+use crate::uncaged::Unsent;
 use crate::view_components::action_button::{ActionButton, ActionButtonTheme, ButtonSize};
 
 const MENU_WIDTH: f32 = 280.;
@@ -259,7 +260,7 @@ impl ProfileModelSelector {
     }
 
     /// The active Uncaged connection, if the engine is on and its current model takes an
-    /// effort that is sent (it has known levels, and the replay gate doesn't hold it back).
+    /// effort that is sent (it has known levels, and the connection isn't **Never send**).
     fn uncaged_effort_connection() -> Option<crate::uncaged::ConnectionView> {
         if !crate::uncaged::engine_active() {
             return None;
@@ -284,12 +285,14 @@ impl ProfileModelSelector {
     }
 
     /// The effort menu's levels: "Default" (`None`, sends nothing), then the ones the
-    /// current model supports, each with its label and whether it's the level sent. When
-    /// the saved choice isn't sent as chosen (the model doesn't support it, or rejected
-    /// it), the level sent in its place says so.
+    /// current model supports, each with its label, whether it's the level sent, and
+    /// whether it's the row to highlight. When the saved choice isn't sent as chosen (the
+    /// model doesn't support it, or rejected it), the level sent in its place says so. A
+    /// level the thinking-shapes switch keeps out is highlighted but not checked, so
+    /// activating the highlighted row never clears the choice.
     fn effort_menu_levels(
         effort: &crate::uncaged::EffortView,
-    ) -> Vec<(Option<String>, String, bool)> {
+    ) -> Vec<(Option<String>, String, bool, bool)> {
         std::iter::once((None, crate::uncaged::DEFAULT_EFFORT_LABEL.to_string()))
             .chain(
                 effort
@@ -299,12 +302,22 @@ impl ProfileModelSelector {
             )
             .map(|(value, label)| {
                 let is_sent = !effort.nothing_sent() && value == effort.effective;
-                let label = if is_sent && effort.adjusted {
+                let unsent = effort
+                    .unsent
+                    .as_ref()
+                    .filter(|unsent| !effort.dont_send && value.as_deref() == Some(unsent.level()));
+                let is_held = unsent.is_some();
+                let label = if let Some(unsent) = unsent {
+                    match unsent {
+                        Unsent::HeldBySwitch(_) => format!("{label} (not sent yet)"),
+                        Unsent::Rejected(_) | Unsent::NotTaken(_) => format!("{label} (not sent)"),
+                    }
+                } else if is_sent && effort.adjusted {
                     format!("{label} (for {})", effort.saved_label)
                 } else {
                     label
                 };
-                (value, label, is_sent)
+                (value, label, is_sent, is_sent || is_held)
             })
             .collect()
     }
@@ -321,10 +334,12 @@ impl ProfileModelSelector {
             Self::effort_menu_levels(&conn.effort)
                 .into_iter()
                 .enumerate()
-                .map(|(index, (value, label, is_sent))| {
+                .map(|(index, (value, label, is_sent, is_selected))| {
                     let mut fields = MenuItemFields::new(label);
                     if is_sent {
                         fields = fields.with_right_side_icon(Icon::Check);
+                    }
+                    if is_selected {
                         selected_index = index;
                     }
                     MenuItem::Item(fields.with_on_select_action(

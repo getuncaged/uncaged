@@ -17,7 +17,8 @@ use crate::model_cache::{ModelCache, load_from, modify_at};
 fn levels(info: &ModelInfo) -> Option<Vec<&str>> {
     info.effort
         .as_ref()
-        .map(|spec| spec.levels.iter().map(String::as_str).collect())
+        .and_then(|spec| spec.levels.as_ref())
+        .map(|levels| levels.iter().map(String::as_str).collect())
 }
 
 /// Shaped like Anthropic's `GET /v1/models` (specs/GH46, `shared/models.md`).
@@ -232,13 +233,16 @@ fn openrouter_models_carry_their_reasoning_efforts() {
     let (models, next) = parse_openrouter_page(&openrouter_page());
     assert_eq!(models.len(), 6);
     let gpt = models[0].effort.as_ref().unwrap();
-    assert_eq!(gpt.levels, ["minimal", "low", "medium", "high"]);
+    assert_eq!(
+        gpt.levels.clone().unwrap(),
+        ["minimal", "low", "medium", "high"]
+    );
     assert_eq!(gpt.default.as_deref(), Some("medium"));
     assert!(!gpt.mandatory);
 
     let claude = models[1].effort.as_ref().unwrap();
     assert_eq!(
-        claude.levels,
+        claude.levels.clone().unwrap(),
         ["minimal", "low", "medium", "high", "xhigh", "max"],
         "no list means every level, and mandatory reasoning can't be turned off"
     );
@@ -625,7 +629,7 @@ fn a_failed_refresh_records_why() {
 
 fn spec(levels: &[&str], default: Option<&str>) -> Option<EffortSpec> {
     Some(EffortSpec {
-        levels: levels.iter().map(|level| level.to_string()).collect(),
+        levels: Some(levels.iter().map(|level| level.to_string()).collect()),
         default: default.map(str::to_string),
         ..Default::default()
     })
@@ -1540,4 +1544,77 @@ fn only_a_refresh_clears_the_endpoints_rejections_and_only_when_it_succeeds() {
     let cache = load_from(&path);
     assert_eq!(cache.rejections_for(at).count(), 0);
     assert_eq!(cache.rejections_for(down_at).count(), 1);
+}
+
+#[test]
+fn a_partial_anthropic_report_keeps_its_thinking_types() {
+    // GH100 product invariant 3: thinking types without `capabilities.effort`
+    // still decide the shapes; the levels are left to the built-in table.
+    let page = json!({"data": [
+        {"id": "claude-adaptive-no-effort", "capabilities": {"thinking": {"supported": true, "types": {
+            "adaptive": {"supported": true}, "disabled": {"supported": true}
+        }}}},
+        {"id": "claude-budget-no-effort", "capabilities": {"thinking": {"supported": true, "types": {
+            "enabled": {"supported": true}
+        }}}},
+    ]});
+    let (models, _) = parse_anthropic_page(&page);
+    let adaptive = models[0].effort.as_ref().unwrap();
+    assert_eq!(adaptive.levels, None, "the table applies");
+    assert_eq!(
+        adaptive.thinking.as_ref().unwrap().types,
+        ["adaptive", "disabled"]
+    );
+    // A budget-only report is unchanged: its budgets' levels.
+    assert_eq!(levels(&models[1]), Some(vec!["low", "medium", "high"]));
+}
+
+#[test]
+fn unknown_levels_stay_off_the_file_so_an_older_build_still_reads_it() {
+    // GH100 #109: an older build's `EffortSpec` reads a missing `levels` as
+    // none, but `null` would fail and drop the whole cache.
+    #[derive(serde::Deserialize)]
+    struct OlderSpec {
+        #[serde(default)]
+        #[allow(dead_code)]
+        levels: Vec<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct OlderInfo {
+        id: String,
+        #[serde(default)]
+        effort: Option<OlderSpec>,
+    }
+    let models = vec![
+        ModelInfo {
+            id: "partial".into(),
+            effort: Some(EffortSpec {
+                thinking: Some(ThinkingCaps {
+                    types: vec!["adaptive".into()],
+                    takes_effort: false,
+                }),
+                ..Default::default()
+            }),
+        },
+        ModelInfo {
+            id: "listed".into(),
+            effort: Some(EffortSpec {
+                levels: Some(vec!["low".into(), "high".into()]),
+                ..Default::default()
+            }),
+        },
+    ];
+    let written = serde_json::to_value(&models).unwrap();
+    assert!(written[0]["effort"].get("levels").is_none(), "{written}");
+    let older: Vec<OlderInfo> = serde_json::from_value(written.clone()).unwrap();
+    let ids: Vec<&str> = older.iter().map(|info| info.id.as_str()).collect();
+    assert_eq!(ids, ["partial", "listed"]);
+    assert!(older.iter().all(|info| info.effort.is_some()));
+    // And it reads back the same here.
+    let back: Vec<ModelInfo> = serde_json::from_value(written).unwrap();
+    assert_eq!(back, models);
+    // An older cache's `levels: []` still means no levels.
+    let older_none: ModelInfo =
+        serde_json::from_value(json!({"id": "m", "effort": {"levels": []}})).unwrap();
+    assert_eq!(older_none.effort.unwrap().levels, Some(Vec::new()));
 }

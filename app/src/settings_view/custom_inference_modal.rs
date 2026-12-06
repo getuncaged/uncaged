@@ -22,7 +22,7 @@ use crate::editor::{
 use crate::modal::{Modal, ModalViewState};
 use crate::ui_components::icons::Icon;
 use crate::uncaged::{
-    DiscoveryView, EffortStyleOption, EffortSubject, EffortView, ModelEffortView,
+    DiscoveryView, EffortStyleOption, EffortSubject, EffortView, ModelEffortView, Unsent,
     DEFAULT_EFFORT_LABEL,
 };
 use crate::view_components::action_button::{ActionButton, DangerSecondaryTheme};
@@ -734,6 +734,8 @@ impl CustomEndpointModal {
         if let Err(err) = crate::uncaged::set_model_control(&id, &model, subject, dont_send) {
             log::info!("Uncaged: couldn't change {model}'s control: {err}");
         }
+        // The effort note says when the current model's **Don't send** is set.
+        self.resolve_effort(false, ctx);
         self.resolve_inspector(false, !from_its_dropdown, ctx);
     }
 
@@ -1012,6 +1014,12 @@ impl CustomEndpointModal {
                     so requests go out at the provider's default."
                 .to_string();
         }
+        if effort.dont_send {
+            return format!(
+                "{} is set for this model, so requests go out at the provider's default.",
+                crate::uncaged::DONT_SEND_EFFORT_LABEL
+            );
+        }
         if effort.rejected {
             return format!(
                 "This model {}: the server rejected every way of sending a level, so \
@@ -1023,13 +1031,36 @@ impl CustomEndpointModal {
             return "This model has no known effort levels. Add them under Effort levels to choose one."
                 .to_string();
         }
-        if effort.held_back {
-            return "Not sent to this model yet: it needs its reasoning sent back in tool loops, \
-                    and that hasn't been checked on this provider yet, so requests go out at \
-                    the provider's default."
-                .to_string();
-        }
         let cache = "Changing effort can make the next request miss the provider's prompt cache.";
+        let unsent = effort.unsent.as_ref().map(|unsent| {
+            let level = effort.label_of(Some(unsent.level()));
+            match unsent {
+                Unsent::HeldBySwitch(_) => format!(
+                    "This model takes {level} only with thinking, which Uncaged doesn't send \
+                     yet, so requests go out at the provider's default."
+                ),
+                Unsent::Rejected(_) => format!(
+                    "The server rejected every way of sending {level} to this model, so \
+                     requests go out at the provider's default. See below, or choose another \
+                     level."
+                ),
+                Unsent::NotTaken(_) => format!(
+                    "This model can't take {level}, so requests go out at the provider's \
+                     default. Choose another level."
+                ),
+            }
+        });
+        if let Some(unsent) = unsent {
+            return if effort.adjusted {
+                format!(
+                    "This model doesn't support {}. {unsent} Your choice is kept for models \
+                     that do. {cache}",
+                    effort.saved_label
+                )
+            } else {
+                format!("{unsent} {cache}")
+            };
+        }
         if effort.adjusted {
             let sent = match &effort.effective {
                 Some(_) => format!("{} is sent instead", effort.effective_label),
