@@ -15,13 +15,13 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::catalog::{Preset, Wire};
 use crate::config::{AcpEffort, ProviderConfig, UncagedConfig};
 use crate::effort::{Control, EffortInputs, EffortState, ModelControls, Subject};
 use crate::effort_style::EffortStyle;
 use crate::model_cache::DiscoveredEffort;
-use crate::replay_gate::GateWire;
 use crate::{acp_config, catalog, config, effort, effort_style, model_cache};
 
 const DEFAULT_MAX_TOKENS: u32 = 8192;
@@ -181,12 +181,9 @@ impl Connection {
             &EffortInputs {
                 wire: &self.wire,
                 preset: &self.preset,
-                base_url: &self.base_url,
-                model: &self.model,
                 saved: self.effort.as_deref(),
                 manual: &self.effort_levels,
                 discovered: discovered.levels.as_deref(),
-                thinking: discovered.thinking.as_ref(),
                 style: self.effort_style,
                 rejected: discovered.rejected,
             },
@@ -206,8 +203,7 @@ impl Connection {
     /// for this run of the app only: the `openrouter` preset or an OpenRouter
     /// host (GH100 product invariant 12a).
     pub fn is_router(&self) -> bool {
-        self.preset == "openrouter"
-            || GateWire::openai_compatible(&self.base_url) == GateWire::OpenRouter
+        self.preset == "openrouter" || is_openrouter_host(&self.base_url)
     }
 
     /// Whether this connection's effort goes to its agent as an ACP session config
@@ -221,9 +217,8 @@ impl Connection {
     /// An HTTP connection carries its saved effort choice and the current
     /// model's levels, which each request resolves (GH100 product invariant
     /// 14a), plus the level they resolve to now, for earlier versions. A CLI
-    /// agent gets the resolved level. The style it's sent in goes along; the
-    /// replay gate and recorded rejections are applied where each request is
-    /// built.
+    /// agent gets the resolved level. The style it's sent in goes along;
+    /// recorded rejections are applied where each request is built.
     pub fn to_provider(&self) -> ProviderConfig {
         let state = model_cache::load().effort_state(self);
         let effort_choice = state.saved.clone();
@@ -772,6 +767,65 @@ pub(crate) fn reproject_if_active(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Fill in the effort fields of a config 0.3.9 or earlier wrote, before a run's
+/// first request, so it sends the saved choice with this version's levels, as
+/// the picker shows (GH100 #108 review). Those versions wrote only the level
+/// they resolved from their prefix tables, and nothing when it resolved to
+/// none: `gpt-4o` at High has no `effort`, so the picker would say High while
+/// requests sent nothing.
+///
+/// Only that case is touched: an enabled HTTP config with the same wire, base
+/// URL, model and key as the roster's active connection, with no `effort`,
+/// `effort_choice` or `effort_levels`, while the roster has a choice. Then only
+/// those three fields are added, to the file as it is, so every other key and
+/// value stays, including keys this version doesn't model (the keys come out
+/// sorted, as `serde_json` keeps no order). A config with any of them set keeps it, as invariant 23 says: a
+/// level an earlier version wrote, or one written by hand. So does any other
+/// config, such as a provider set up by hand or by a script.
+pub(crate) fn refresh_projection() -> anyhow::Result<()> {
+    // Every projection writes engine.json under the roster lock, so read it under the
+    // lock too: a save landing in between would otherwise be overwritten.
+    let _lock = crate::fsutil::FileLock::acquire(&roster_path())?;
+    let path = config::config_path();
+    let Ok(contents) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let Ok(mut file) = serde_json::from_str::<Value>(&contents) else {
+        return Ok(());
+    };
+    if file.get("enabled").and_then(Value::as_bool) != Some(true) {
+        return Ok(());
+    }
+    let roster = read()?;
+    let Some(conn) = roster.active().filter(|conn| conn.usable()) else {
+        return Ok(());
+    };
+    let projected = serde_json::to_value(conn.to_provider())?;
+    let Some(provider) = file.get_mut("provider").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    const EFFORT_KEYS: [&str; 3] = ["effort_choice", "effort_levels", "effort"];
+    let http = matches!(
+        provider.get("kind").and_then(Value::as_str),
+        Some("anthropic" | "openai_compatible")
+    );
+    let earlier = EFFORT_KEYS.iter().all(|key| !provider.contains_key(*key));
+    let same = ["kind", "base_url", "model", "api_key"]
+        .iter()
+        .all(|key| provider.get(*key) == projected.get(*key));
+    if !(http && earlier && same && projected.get("effort_choice").is_some()) {
+        return Ok(());
+    }
+    for key in EFFORT_KEYS {
+        if let Some(value) = projected.get(key) {
+            provider.insert(key.to_string(), value.clone());
+        }
+    }
+    crate::fsutil::write_private_atomic(&path, serde_json::to_string_pretty(&file)?.as_bytes())?;
+    config::reload();
+    Ok(())
+}
+
 /// Best-effort reconstruction of a roster [`Connection`] from an existing
 /// engine config, matching a catalog preset by base URL when possible.
 fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
@@ -869,6 +923,16 @@ fn own_style(configured: Option<EffortStyle>, preset: &str, wire: &str) -> Optio
     configured.filter(|style| {
         style.fits(wire) && Some(*style) != EffortStyle::preset_default(preset, wire)
     })
+}
+
+/// Whether `base_url` is an OpenRouter host, whatever the wire or preset: model
+/// discovery reads OpenRouter's fields there, and what is rejected behind it
+/// lasts for this run of the app only (GH100 product invariant 12a).
+pub(crate) fn is_openrouter_host(base_url: &str) -> bool {
+    let host = reqwest::Url::parse(base_url.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase));
+    host.is_some_and(|host| host == "openrouter.ai" || host.ends_with(".openrouter.ai"))
 }
 
 /// Guess which OpenAI-compatible preset a base URL corresponds to (for icon /

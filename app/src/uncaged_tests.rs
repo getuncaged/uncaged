@@ -19,7 +19,10 @@ fn the_editor_shows_the_models_levels_in_the_providers_names() {
         &[],
         None,
     );
-    assert_eq!(levels(&view), ["Off", "Low", "Medium", "High"]);
+    assert_eq!(
+        levels(&view),
+        ["Off", "Minimal", "Low", "Medium", "High", "XHigh"]
+    );
     assert_eq!(view.effective.as_deref(), Some("none"));
     assert_eq!(view.effective_label, "Off");
     assert!(view.offered());
@@ -28,6 +31,7 @@ fn the_editor_shows_the_models_levels_in_the_providers_names() {
 
 #[test]
 fn a_saved_level_the_model_lacks_shows_as_adjusted() {
+    let manual = parse_effort_levels("low, medium, high");
     let view = effort_view(
         None,
         "openai",
@@ -35,7 +39,7 @@ fn a_saved_level_the_model_lacks_shows_as_adjusted() {
         "https://api.openai.com/v1",
         "gpt-5",
         Some("xhigh"),
-        &[],
+        &manual,
         None,
     );
     assert_eq!(view.saved_label, "XHigh");
@@ -45,16 +49,8 @@ fn a_saved_level_the_model_lacks_shows_as_adjusted() {
 
 #[test]
 fn a_model_with_no_known_levels_offers_default_only() {
-    let view = effort_view(
-        None,
-        "openai",
-        "openai_compatible",
-        "https://api.openai.com/v1",
-        "gpt-4o",
-        None,
-        &[],
-        None,
-    );
+    // A CLI agent before its first session has advertised nothing.
+    let view = effort_view(None, "codex", "cli", "", "gpt-5-codex", None, &[], None);
     assert!(view.levels.is_empty());
     assert!(!view.offered());
     assert_eq!(view.effective_label, DEFAULT_EFFORT_LABEL);
@@ -63,10 +59,10 @@ fn a_model_with_no_known_levels_offers_default_only() {
     let manual = parse_effort_levels("high, turbo, low");
     let view = effort_view(
         None,
-        "openai",
-        "openai_compatible",
-        "https://api.openai.com/v1",
-        "gpt-4o",
+        "codex",
+        "cli",
+        "",
+        "gpt-5-codex",
         Some("turbo"),
         &manual,
         None,
@@ -78,35 +74,36 @@ fn a_model_with_no_known_levels_offers_default_only() {
 }
 
 #[test]
-fn effort_held_back_by_the_replay_gate_is_not_offered_in_the_picker() {
-    let view = effort_view(
-        None,
-        "deepseek",
-        "openai_compatible",
-        "https://api.deepseek.com/v1",
-        "deepseek-reasoner",
-        Some("high"),
-        &[],
-        None,
-    );
-    assert_eq!(levels(&view), ["Low", "Medium", "High"]);
-    assert!(view.held_back);
-    assert!(!view.offered());
-
-    // Claude on the Anthropic wire has passed, so its levels are offered.
-    let view = effort_view(
-        None,
-        "anthropic",
-        "anthropic",
-        "",
-        "claude-sonnet-4-5",
-        Some("high"),
-        &[],
-        None,
-    );
-    assert_eq!(levels(&view), ["Low", "Medium", "High", "XHigh", "Max"]);
-    assert!(!view.held_back);
-    assert!(view.offered());
+fn every_model_with_levels_is_offered_its_effort_menu() {
+    // GH100 product invariant 17: no model family is held back.
+    for (preset, wire, base_url, model, expected) in [
+        (
+            "deepseek",
+            "openai_compatible",
+            "https://api.deepseek.com/v1",
+            "deepseek-reasoner",
+            vec!["Low", "Medium", "High"],
+        ),
+        (
+            "openrouter",
+            "openai_compatible",
+            "https://openrouter.ai/api/v1",
+            "moonshotai/kimi-k2-thinking",
+            vec!["Low", "Medium", "High"],
+        ),
+        (
+            "anthropic",
+            "anthropic",
+            "",
+            "claude-sonnet-4-5",
+            vec!["Low", "Medium", "High", "XHigh", "Max"],
+        ),
+    ] {
+        let view = effort_view(None, preset, wire, base_url, model, Some("high"), &[], None);
+        assert_eq!(levels(&view), expected, "{model}");
+        assert!(view.offered(), "{model}");
+        assert_eq!(view.effective.as_deref(), Some("high"), "{model}");
+    }
 }
 
 #[test]
@@ -159,7 +156,7 @@ fn the_editor_lists_the_send_styles_each_wire_can_use() {
 
 #[test]
 fn a_connection_set_to_never_send_offers_no_effort_menu() {
-    // Claude on the Anthropic wire passed the replay gate, but "never send" wins.
+    // "Never send" wins whatever the model.
     let view = effort_view(
         None,
         "anthropic",
@@ -171,10 +168,9 @@ fn a_connection_set_to_never_send_offers_no_effort_menu() {
         Some("never"),
     );
     assert!(view.never_sent);
-    assert!(!view.held_back);
     assert!(!view.offered());
 
-    // OpenRouter's reasoning object hasn't passed a live check, so it's held back.
+    // Any other send style offers the menu, OpenRouter's reasoning object included.
     let view = effort_view(
         None,
         "openrouter",
@@ -186,8 +182,7 @@ fn a_connection_set_to_never_send_offers_no_effort_menu() {
         None,
     );
     assert!(!view.never_sent);
-    assert!(view.held_back);
-    assert!(!view.offered());
+    assert!(view.offered());
 }
 
 #[test]
@@ -435,6 +430,20 @@ fn a_saved_rejection_or_dont_send_never_hides_the_picker_menu() {
 }
 
 #[test]
+fn a_level_held_by_the_thinking_switch_shows_as_not_sent() {
+    // GH100 #108 review: the picker names no level as sent, and keeps the menu.
+    let view = EffortView {
+        levels: vec![("high".into(), "High".into())],
+        effective: Some("high".into()),
+        effective_label: "High".into(),
+        unsent: Some(Unsent::HeldBySwitch("high".into())),
+        ..Default::default()
+    };
+    assert!(view.offered());
+    assert!(view.nothing_sent());
+}
+
+#[test]
 fn a_cli_agent_gets_no_dont_send_control_even_if_one_is_saved() {
     // GH100 #107 review: the ACP provider takes its effort option whatever the
     // per-model controls say, so the picker mustn't claim none is sent.
@@ -457,4 +466,32 @@ fn a_cli_agent_gets_no_dont_send_control_even_if_one_is_saved() {
     let view = super::imp::connection_view(&conn, None, &Default::default());
     assert!(!view.effort.dont_send);
     assert!(view.effort.suggestions.is_empty());
+}
+
+#[test]
+fn a_stepped_down_level_that_isnt_sent_either_isnt_called_sent() {
+    // GH100 #109 review: XHigh rejected steps down to High, whose only shape
+    // left is a thinking budget the switch holds back.
+    use uncaged_engine::{RejectedItem, Withheld};
+    let xhigh = rejection(
+        RejectedItem::EffortValue {
+            path: "reasoning_effort".into(),
+            value: "xhigh".into(),
+        },
+        false,
+    );
+    let held = uncaged_engine::ModelEffort {
+        held_by_switch: true,
+        ..inspected(vec![Withheld::Rejected(xhigh.clone())])
+    };
+    let note = super::imp::withheld_note(&Withheld::Rejected(xhigh.clone()), &held);
+    assert!(note.ends_with("so no level is sent."), "{note}");
+    assert!(!note.contains("is sent instead"), "{note}");
+
+    let refused = uncaged_engine::ModelEffort {
+        level_rejected: true,
+        ..inspected(vec![Withheld::Rejected(xhigh.clone())])
+    };
+    let note = super::imp::withheld_note(&Withheld::Rejected(xhigh), &refused);
+    assert!(note.ends_with("No lower level is sent."), "{note}");
 }

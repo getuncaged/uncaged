@@ -24,7 +24,6 @@ use crate::reasoning::{
     details_text, merge_reasoning_detail,
 };
 use crate::rejections::{self, Target};
-use crate::replay_gate::GateWire;
 
 #[derive(Clone)]
 pub struct OpenAiProvider {
@@ -58,8 +57,8 @@ impl Provider for OpenAiProvider {
 }
 
 impl OpenAiProvider {
-    /// The Chat Completions request body. `effort` is the level to send, already
-    /// past the replay gate; `None` leaves the body as it was before effort.
+    /// The Chat Completions request body. `effort` is the level to send; `None`
+    /// leaves the body as it was before effort.
     #[cfg(test)]
     fn request_body(&self, conversation: &Conversation, effort: Option<&str>) -> Value {
         self.request_body_without(conversation, effort, &Omissions::default())
@@ -91,13 +90,7 @@ impl OpenAiProvider {
 
     /// The request for `omissions`, and what it carries.
     fn build(&self, conversation: &Conversation, omissions: &Omissions) -> (Value, SentRequest) {
-        let effort = request_effort(
-            &self.effort,
-            omissions,
-            GateWire::openai_compatible(&self.base_url),
-            self.effort_style,
-            &self.model,
-        );
+        let effort = request_effort(&self.effort, omissions, self.effort_style);
         let body = self.request_body_without(conversation, effort.as_deref(), omissions);
         let (level_path, paths) = self.effort_style.paths();
         let sent = SentRequest {

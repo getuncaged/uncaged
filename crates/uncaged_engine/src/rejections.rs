@@ -21,9 +21,9 @@ use reqwest::Url;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::claude_thinking::EffortShape;
 use crate::config;
 use crate::model_cache::{self, ModelCache};
-use crate::replay_gate::EffortShape;
 
 /// One thing a server rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -26,6 +26,8 @@
 //! private), calls the model, and streams the result back as the `ResponseEvent`
 //! actions the UI renders.
 
+use std::sync::Once;
+
 mod acp_config;
 mod catalog;
 mod claude_thinking;
@@ -43,7 +45,6 @@ mod proto;
 mod providers;
 mod reasoning;
 mod rejections;
-mod replay_gate;
 mod request_parse;
 mod system_prompt;
 mod tools;
@@ -101,6 +102,12 @@ pub fn is_active() -> bool {
 /// locally and return its event stream; otherwise return `None` so the caller
 /// uses Warp's server.
 pub fn run_if_active(request: &uncaged_agent_api::Request) -> Option<EngineStream> {
+    static REFRESHED: Once = Once::new();
+    REFRESHED.call_once(|| {
+        if let Err(err) = connections::refresh_projection() {
+            tracing::warn!("uncaged: couldn't refresh engine.json from the connections: {err}");
+        }
+    });
     let config = config::active()?;
     Some(engine::run_turn(&config, request))
 }
