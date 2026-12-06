@@ -4,12 +4,19 @@
 //! client, so a local engine must author its own. This is a faithful,
 //! self-contained agent prompt that (a) describes the agentic terminal role,
 //! (b) explains the available tools and how to use them well, and (c) folds in
-//! the live environment context (pwd, OS, shell, git, project rules) the way
-//! Warp's server does. Treat the base prompt as a living artifact — tune it
-//! against observed behavior.
+//! the environment context (pwd, OS, shell, git, project rules) the way Warp's
+//! server does. Treat the base prompt as a living artifact — tune it against
+//! observed behavior.
+//!
+//! The environment in the prompt is the conversation's first, so the prompt
+//! stays the same from one request to the next: a provider's prompt cache keeps
+//! working, and Anthropic keeps accepting the thinking blocks sent back, which
+//! are bound to the system prompt they were made with (#121). A later user turn
+//! whose environment differs says so itself ([`environment_note`]).
 
 use crate::model::ToolSpec;
 use crate::proto::api;
+use crate::request_parse;
 
 const BASE_PROMPT: &str = r#"You are the agent inside Uncaged, an agentic terminal (an open fork of Warp). You help the user accomplish software engineering and command-line tasks directly in their terminal.
 
@@ -30,11 +37,12 @@ You are running on the user's own machine, powered by the user's own model/subsc
 
 About Uncaged itself: it runs without Warp's servers or a Warp account. Warp's cloud features (Oz cloud agents, Warp Drive cloud sync and sharing, shared sessions, Warp AI credits) are not part of it, so don't offer them, and don't point the user at docs.warp.dev for how Uncaged works; Uncaged's documentation is its README at https://github.com/getuncaged/uncaged#readme."#;
 
-/// Build the full system prompt for this turn, folding in environment context.
+/// Build the full system prompt for this turn, folding in the conversation's
+/// environment context ([`request_parse::conversation_context`]).
 pub fn build(request: &api::Request, tools: &[ToolSpec]) -> String {
     let mut prompt = String::from(BASE_PROMPT);
 
-    if let Some(ctx) = latest_context(request) {
+    if let Some(ctx) = request_parse::conversation_context(request) {
         let env = render_environment(ctx);
         if !env.is_empty() {
             prompt.push_str("\n\n## Environment\n");
@@ -42,7 +50,13 @@ pub fn build(request: &api::Request, tools: &[ToolSpec]) -> String {
         }
         let rules = render_project_rules(ctx);
         if !rules.is_empty() {
-            prompt.push_str("\n\n## Project rules (follow these)\n");
+            // The conversation's first; a later note can replace them
+            // ([`environment_note`]), and the model has to know it may.
+            prompt.push_str(
+                "\n\n## Project rules (follow these)\nThese apply where the conversation \
+                 started. If a later message gives the project rules now, or says none apply, \
+                 follow that instead.\n\n",
+            );
             prompt.push_str(&rules);
         }
     }
@@ -105,9 +119,70 @@ pub fn build(request: &api::Request, tools: &[ToolSpec]) -> String {
     prompt
 }
 
-/// The most relevant `InputContext` is the one attached to the new input.
-fn latest_context(request: &api::Request) -> Option<&api::InputContext> {
-    request.input.as_ref().and_then(|i| i.context.as_ref())
+/// What a user turn says when its environment or project rules differ from
+/// the ones in effect before it, if they do. The system prompt keeps the
+/// conversation's first, so this is how the model hears of a `cd`, a branch
+/// switch or another repository's rules.
+pub(crate) fn environment_note(
+    before: &api::InputContext,
+    now: &api::InputContext,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    let env = render_environment(now);
+    if !env.is_empty() && env != render_environment(before) {
+        parts.push(format!("[Environment now]\n{env}"));
+    }
+    let rules = render_project_rules(now);
+    // They replace the ones in the system prompt, which the model would
+    // otherwise keep following.
+    if rules != render_project_rules(before) {
+        if rules.is_empty() {
+            parts.push("[No project rules apply now; earlier ones no longer apply]".to_string());
+        } else {
+            parts.push(format!(
+                "[Project rules now (follow these instead of any earlier project rules)]\n{rules}"
+            ));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+/// The parts of a user turn's context the engine renders: the environment and
+/// project rules ([`build`], [`environment_note`]) and what the user attached.
+/// The engine saves these on the query it echoes into the task, so later
+/// requests render the turn exactly as the first one did. Of the rules, only
+/// the active files' contents are kept: the rest isn't rendered.
+// `executed_shell_commands` is deprecated upstream but still what the client
+// attaches blocks as (see `request_parse::lower_attached_context`).
+#[allow(deprecated)]
+pub(crate) fn for_history(ctx: &api::InputContext) -> api::InputContext {
+    api::InputContext {
+        directory: ctx.directory.clone(),
+        operating_system: ctx.operating_system.clone(),
+        shell: ctx.shell.clone(),
+        git: ctx.git.clone(),
+        project_rules: ctx
+            .project_rules
+            .iter()
+            .map(|rules| api::input_context::ProjectRules {
+                active_rule_files: rules
+                    .active_rule_files
+                    .iter()
+                    .filter(|file| !file.content.is_empty())
+                    .map(|file| api::FileContent {
+                        content: file.content.clone(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .filter(|rules| !rules.active_rule_files.is_empty())
+            .collect(),
+        executed_shell_commands: ctx.executed_shell_commands.clone(),
+        selected_text: ctx.selected_text.clone(),
+        files: ctx.files.clone(),
+        ..Default::default()
+    }
 }
 
 fn render_environment(ctx: &api::InputContext) -> String {

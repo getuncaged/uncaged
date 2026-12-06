@@ -255,11 +255,22 @@ fn now_timestamp() -> prost_types::Timestamp {
 /// full turn -- restored conversations get their inputs and per-request
 /// exchange boundaries back. Context/attachments are restored from ai_queries;
 /// the query text is the durable part.
-pub fn user_query_message(message_id: &str, query: &str, request_id: &str) -> api::Message {
+///
+/// `context` is what the engine rendered the turn with
+/// (`system_prompt::for_history`), in the field Warp's server filled: later
+/// requests render the turn from it word for word, so the history the model
+/// sees never changes under it (#121).
+pub fn user_query_message(
+    message_id: &str,
+    query: &str,
+    context: Option<api::InputContext>,
+    request_id: &str,
+) -> api::Message {
     api::Message {
         id: message_id.to_string(),
         message: Some(api::message::Message::UserQuery(api::message::UserQuery {
             query: query.to_string(),
+            context,
             ..Default::default()
         })),
         request_id: request_id.to_string(),

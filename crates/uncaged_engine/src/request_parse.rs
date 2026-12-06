@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use crate::model::{Conversation, NeutralMsg, answer_tool_calls};
 use crate::proto::api;
 use crate::reasoning::ReasoningReplay;
+use crate::system_prompt;
 use crate::tools::{
     ANSWERED_WAIT_ID_PREFIX, McpToolNames, Replay, SKIPPED_WAIT_ID_PREFIX,
     cli_subagent_as_tool_call, decode_history_result, decode_input_result, decode_tool_call_named,
@@ -80,6 +81,7 @@ pub fn parse(request: &api::Request) -> ParsedHistory {
         cli_subtasks: Vec::new(),
         call_tasks: HashMap::new(),
         call_commands: HashMap::new(),
+        environment: conversation_context(request).cloned(),
     };
     if let Some(root) = root {
         walk.lower_task(root);
@@ -94,6 +96,7 @@ pub fn parse(request: &api::Request) -> ParsedHistory {
         cli_subtasks,
         call_tasks,
         call_commands,
+        mut environment,
         ..
     } = walk;
     let target_task_id = root.map(|task| task.id.clone()).filter(|id| !id.is_empty());
@@ -156,6 +159,7 @@ pub fn parse(request: &api::Request) -> ParsedHistory {
             &mut builder,
             &mut seen_result_ids,
             &mut new_tool_results,
+            &mut environment,
         );
     }
 
@@ -225,6 +229,91 @@ pub enum UserQueryTarget {
         /// What the model is told about the command.
         brief: String,
     },
+}
+
+/// The context the conversation's system prompt is built from: the one the
+/// engine saved with its first user query ([`echoed_queries`]), so the prompt
+/// is the same on every request. "First" is in the order the history is
+/// lowered ([`TaskWalk`]): a subtask's messages stand at its subagent call. A
+/// conversation's first request has none in its history yet, and neither does
+/// one from before #121: the new input's stands in.
+pub(crate) fn conversation_context(request: &api::Request) -> Option<&api::InputContext> {
+    let tasks: &[api::Task] = request
+        .task_context
+        .as_ref()
+        .map(|context| context.tasks.as_slice())
+        .unwrap_or_default();
+    let root = tasks
+        .iter()
+        .find(|task| parent_task_id(task).is_empty())
+        .or(tasks.first());
+    let by_id: HashMap<&str, &api::Task> =
+        tasks.iter().map(|task| (task.id.as_str(), task)).collect();
+    let mut visited = HashSet::new();
+    root.into_iter()
+        .chain(tasks)
+        .find_map(|task| first_saved_context(task, &by_id, &mut visited))
+        .or_else(|| {
+            request
+                .input
+                .as_ref()
+                .and_then(|input| input.context.as_ref())
+        })
+}
+
+/// The first context saved with a user query in `task`, walking into each
+/// subtask at its subagent call as [`TaskWalk::lower_task`] does.
+fn first_saved_context<'a>(
+    task: &'a api::Task,
+    tasks: &HashMap<&str, &'a api::Task>,
+    visited: &mut HashSet<&'a str>,
+) -> Option<&'a api::InputContext> {
+    use api::message::Message as M;
+    if !visited.insert(task.id.as_str()) {
+        return None;
+    }
+    task.messages
+        .iter()
+        .find_map(|message| match &message.message {
+            Some(M::UserQuery(query)) => query.context.as_ref(),
+            Some(M::ToolCall(call)) => cli_subagent(call)
+                .and_then(|subagent| tasks.get(subagent.task_id).copied())
+                .and_then(|subtask| first_saved_context(subtask, tasks, visited)),
+            _ => None,
+        })
+}
+
+/// The user's messages in `input` that the engine echoes into the task, so
+/// the persisted task carries the full exchange (see
+/// `wire::user_query_message`). The first keeps the input's context.
+pub(crate) fn echoed_queries(input: &api::request::Input) -> Vec<String> {
+    use api::request::input::Type;
+    use api::request::input::user_inputs::user_input::Input;
+    match &input.r#type {
+        Some(Type::UserInputs(user_inputs)) => user_inputs
+            .inputs
+            .iter()
+            .filter_map(|item| {
+                match &item.input {
+                    Some(Input::UserQuery(uq)) => Some(uq),
+                    // A message about a command running in the terminal.
+                    Some(Input::CliAgentUserQuery(cli)) => cli.user_query.as_ref(),
+                    Some(
+                        Input::ToolCallResult(_)
+                        | Input::MessagesReceivedFromAgents(_)
+                        | Input::EventsFromAgents(_)
+                        | Input::PassiveSuggestionResult(_)
+                        | Input::OrchestrationConfigUpdate(_)
+                        | Input::ConversationHandoff(_),
+                    )
+                    | None => None,
+                }
+                .filter(|uq| !uq.query.is_empty())
+                .map(|uq| uq.query.clone())
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn parent_task_id(task: &api::Task) -> &str {
@@ -330,6 +419,9 @@ struct TaskWalk<'a, 'b> {
     cli_subtasks: Vec<CliSubtask>,
     call_tasks: HashMap<String, String>,
     call_commands: HashMap<String, String>,
+    /// The environment and project rules in effect so far: the system
+    /// prompt's, then each user turn's that changed them.
+    environment: Option<api::InputContext>,
 }
 
 impl<'a> TaskWalk<'a, '_> {
@@ -411,7 +503,13 @@ impl<'a> TaskWalk<'a, '_> {
                 }
                 _ => {}
             }
-            lower_history_message(message, self.builder, self.seen_result_ids, self.mcp_names);
+            lower_history_message(
+                message,
+                self.builder,
+                self.seen_result_ids,
+                self.mcp_names,
+                &mut self.environment,
+            );
         }
     }
 }
@@ -478,10 +576,20 @@ fn lower_history_message(
     builder: &mut Conversation,
     seen_result_ids: &mut HashSet<String>,
     mcp_names: &McpToolNames,
+    environment: &mut Option<api::InputContext>,
 ) {
     use api::message::Message as M;
     match &message.message {
-        Some(M::UserQuery(uq)) => builder.push_user(uq.query.clone()),
+        Some(M::UserQuery(uq)) => {
+            // The context the engine saved with the query: the turn says what
+            // it said when it was new ([`lower_input`]), word for word.
+            if let Some(ctx) = &uq.context {
+                push_environment_note(builder, environment, ctx);
+                lower_attached_context(ctx, builder);
+            }
+            // Deduplicated as the input was ([`lower_input`]).
+            push_user_deduped(builder, &uq.query);
+        }
         Some(M::AgentOutput(ao)) => {
             if !ao.text.is_empty() {
                 builder.push_assistant_text(ao.text.clone());
@@ -516,6 +624,7 @@ fn lower_input(
     builder: &mut Conversation,
     seen_result_ids: &mut HashSet<String>,
     new_tool_results: &mut Vec<api::request::input::ToolCallResult>,
+    environment: &mut Option<api::InputContext>,
 ) {
     // Attached context — terminal blocks the user pinned via "Attach as agent
     // context", plus any selected text or files — rides on `input.context`
@@ -541,6 +650,12 @@ fn lower_input(
     }
 
     if let Some(ctx) = &input.context {
+        // Only a turn the engine echoes into the task keeps its context there,
+        // so only such a turn hears of a changed environment: later requests
+        // say the same from the history.
+        if !echoed_queries(input).is_empty() {
+            push_environment_note(builder, environment, ctx);
+        }
         lower_attached_context(ctx, builder);
     }
 
@@ -642,10 +757,28 @@ fn lower_passive_suggestion(
     }
 }
 
+/// Says so in the user turn when `ctx`'s environment or project rules differ
+/// from those in effect so far ([`system_prompt::environment_note`]), and
+/// makes `ctx`'s the ones in effect.
+fn push_environment_note(
+    builder: &mut Conversation,
+    environment: &mut Option<api::InputContext>,
+    ctx: &api::InputContext,
+) {
+    if let Some(note) = environment
+        .as_ref()
+        .and_then(|before| system_prompt::environment_note(before, ctx))
+    {
+        push_user_deduped(builder, &note);
+    }
+    *environment = Some(system_prompt::for_history(ctx));
+}
+
 /// Fold user-attached context (pinned terminal blocks, selected text, files)
-/// from `input.context` into the current user turn. Environment context
+/// from a context into the current user turn. Environment context
 /// (directory/git/OS/project rules) is intentionally skipped — that belongs in
-/// the system prompt (see `system_prompt.rs`), not the message stream.
+/// the system prompt (see `system_prompt.rs`), or a note when it changes
+/// ([`push_environment_note`]).
 fn lower_attached_context(ctx: &api::InputContext, builder: &mut Conversation) {
     // Deprecated upstream in favour of block references, but it is still what the Warp client
     // sends for "attach these commands", so the engine keeps reading it.

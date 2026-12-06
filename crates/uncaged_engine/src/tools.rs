@@ -339,33 +339,42 @@ impl ToolRegistry {
         // (A CLI subagent can't call them.)
         if let Some(ctx) = request.mcp_context.as_ref().filter(|_| !for_cli_subagent) {
             let names = McpToolNames::from_request(request);
-            for server in &ctx.servers {
-                for tool in &server.tools {
-                    let Some(name) = names.offered_name(&server.id, &tool.name) else {
-                        continue;
-                    };
-                    if mcp.contains_key(name) {
-                        // The same tool listed twice on one server.
-                        continue;
-                    }
-                    let schema = tool
-                        .input_schema
-                        .as_ref()
-                        .map(struct_to_json)
-                        .unwrap_or_else(|| json!({ "type": "object" }));
-                    specs.push(ToolSpec {
-                        name: name.to_string(),
-                        description: tool.description.clone(),
-                        schema,
-                    });
-                    mcp.insert(
-                        name.to_string(),
-                        McpToolRef {
-                            server_id: server.id.clone(),
-                            name: tool.name.clone(),
-                        },
-                    );
+            // A stable order, whatever order the client lists servers in: the
+            // tools and the system prompt that lists them stay the same from
+            // one request to the next (#121).
+            let mut offered: Vec<_> = ctx
+                .servers
+                .iter()
+                .flat_map(|server| server.tools.iter().map(move |tool| (server, tool)))
+                .collect();
+            offered.sort_by(|(a, a_tool), (b, b_tool)| {
+                (&a.id, &a_tool.name).cmp(&(&b.id, &b_tool.name))
+            });
+            for (server, tool) in offered {
+                let Some(name) = names.offered_name(&server.id, &tool.name) else {
+                    continue;
+                };
+                if mcp.contains_key(name) {
+                    // The same tool listed twice on one server.
+                    continue;
                 }
+                let schema = tool
+                    .input_schema
+                    .as_ref()
+                    .map(struct_to_json)
+                    .unwrap_or_else(|| json!({ "type": "object" }));
+                specs.push(ToolSpec {
+                    name: name.to_string(),
+                    description: tool.description.clone(),
+                    schema,
+                });
+                mcp.insert(
+                    name.to_string(),
+                    McpToolRef {
+                        server_id: server.id.clone(),
+                        name: tool.name.clone(),
+                    },
+                );
             }
         }
 

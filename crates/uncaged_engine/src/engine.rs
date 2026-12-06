@@ -47,27 +47,18 @@ pub(crate) fn run_turn_with(
 
     // Uncaged one-history: the user inputs of THIS turn, to echo into the task
     // so persisted tasks carry the full exchange (see wire::user_query_message).
-    let echo_queries: Vec<String> = request
+    // The first keeps the context the turn was rendered with, so later
+    // requests render it the same way (#121).
+    let echo_queries: Vec<(String, Option<api::InputContext>)> = request
         .input
         .as_ref()
-        .and_then(|input| input.r#type.as_ref())
-        .map(|input_type| match input_type {
-            api::request::input::Type::UserInputs(user_inputs) => user_inputs
-                .inputs
-                .iter()
-                .filter_map(|item| {
-                    use api::request::input::user_inputs::user_input::Input;
-                    match &item.input {
-                        Some(Input::UserQuery(uq)) => Some(uq),
-                        // A message about a command running in the terminal.
-                        Some(Input::CliAgentUserQuery(cli)) => cli.user_query.as_ref(),
-                        _ => None,
-                    }
-                    .filter(|uq| !uq.query.is_empty())
-                    .map(|uq| uq.query.clone())
-                })
-                .collect(),
-            _ => Vec::new(),
+        .map(|input| {
+            let context = input.context.as_ref().map(system_prompt::for_history);
+            request_parse::echoed_queries(input)
+                .into_iter()
+                .enumerate()
+                .map(|(at, query)| (query, context.clone().filter(|_| at == 0)))
+                .collect()
         })
         .unwrap_or_default();
 
@@ -111,8 +102,9 @@ struct TurnTasks {
     new_tool_results: Vec<api::request::input::ToolCallResult>,
     /// The task each tool call is in, by tool-call id.
     call_tasks: HashMap<String, String>,
-    /// This turn's user inputs, echoed into the task the reply goes to.
-    echo_queries: Vec<String>,
+    /// This turn's user inputs, echoed into the task the reply goes to, the
+    /// first with the turn's context.
+    echo_queries: Vec<(String, Option<api::InputContext>)>,
     subagents: SubagentPlan,
 }
 
@@ -419,11 +411,11 @@ async fn drive(
     // Echo this turn's user inputs into that task so the persisted proto
     // carries the full exchange (inputs never enter the task otherwise -- the
     // app's live exchange is in-memory only).
-    for query in &echo_queries {
+    for (query, context) in &echo_queries {
         let message_id = request_parse::new_id();
         actions.push(wire::add_message(
             &task_id,
-            wire::user_query_message(&message_id, query, &request_id),
+            wire::user_query_message(&message_id, query, context.clone(), &request_id),
         ));
     }
     // 3b. The wait after an answer came back with the command still running
