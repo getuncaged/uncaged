@@ -208,12 +208,9 @@ fn inputs<'a>(preset: &'a str, saved: Option<&'a str>, manual: &'a [String]) -> 
     EffortInputs {
         wire: "cli",
         preset,
-        base_url: "",
-        model: "",
         saved,
         manual,
         discovered: None,
-        thinking: None,
         rejected: false,
         style: None,
     }
@@ -232,8 +229,6 @@ fn the_picker_shows_the_levels_after_the_first_session() {
     assert_eq!(state.levels, ["low", "medium", "high"]);
     assert_eq!(state.source, Some(effort::LevelSource::Discovered));
     assert_eq!(state.effective.as_deref(), Some("high"));
-    // CLI agents aren't behind the replay gate.
-    assert!(!state.held_back);
 
     // The manual list replaces what the agent advertised.
     let manual = vec!["minimal".to_string(), "medium".to_string()];

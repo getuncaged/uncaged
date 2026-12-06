@@ -20,14 +20,13 @@ use futures::stream::BoxStream;
 use retry::Omissions;
 use serde_json::Value;
 
-use crate::claude_thinking::{self, ClaudeEffort, ThinkingMode};
+use crate::claude_thinking::{self, ANTHROPIC_THINKING_SHAPES, ClaudeEffort, ThinkingMode};
 use crate::config::{ProviderConfig, UncagedConfig};
 use crate::effort::RequestEffort;
 use crate::effort_style::EffortStyle;
 use crate::model::Conversation;
-use crate::model_cache;
 use crate::reasoning::ReasoningReplay;
-use crate::replay_gate::{self, GateWire, LiveCheck};
+use crate::{connections, model_cache};
 
 /// A normalized streaming event from any provider.
 #[derive(Debug, Clone, PartialEq)]
@@ -94,7 +93,7 @@ pub fn build(
                 "anthropic",
                 EffortStyle::OutputConfig,
             ),
-            live_checks: replay_gate::LIVE_CHECKS,
+            thinking_shapes: ANTHROPIC_THINKING_SHAPES,
             conversation_id: conversation_id.to_string(),
             controls: *model_controls,
         }),
@@ -127,7 +126,7 @@ pub fn build(
             ),
             // A hand-written config or `UNCAGED_PROVIDER` pointed at an OpenRouter
             // host is a router too (GH100 product invariant 12a).
-            router: *router || is_openrouter_host(base_url),
+            router: *router || connections::is_openrouter_host(base_url),
             controls: *model_controls,
         }),
         ProviderConfig::Acp {
@@ -152,42 +151,33 @@ pub fn build(
 
 /// The effort level to put on a Chat Completions request, if any: the level
 /// once rejected values are taken off ([`RequestEffort::level_without`]),
-/// unless the connection never sends effort ([`EffortStyle::Never`]), the
-/// request leaves effort out (a trial, or a rejected field of this style), or
-/// the replay gate holds it back for this model, wire and the style's shape.
+/// unless the connection never sends effort ([`EffortStyle::Never`]) or the
+/// request leaves effort out (a trial, or a rejected field of this style).
 fn request_effort(
     effort: &RequestEffort,
     omissions: &Omissions,
-    wire: GateWire,
     style: EffortStyle,
-    model: &str,
 ) -> Option<String> {
-    // "Never send" wins over everything, a shape that passed the gate included.
-    let shape = style.shape()?;
+    // "Never send" wins over everything.
+    style.shape()?;
     if omissions.omit_effort || omissions.rejects_any(style.paths().1) {
         return None;
     }
-    let level = effort.level_without(&omissions.values)?;
-    if !replay_gate::allows(wire, model, shape) {
-        log_held_back(model);
-        return None;
-    }
-    Some(level)
+    effort.level_without(&omissions.values)
 }
 
 /// What an Anthropic request carries for its effort level, if anything: as
 /// [`request_effort`], but the shape follows how the model thinks
 /// ([`claude_thinking`], #77), from its last known capabilities, skipping the
-/// shapes refused and those that send a rejected field, and falls back to what
-/// the model was sent before #77 while the replay gate holds its own shape
-/// back. `checks` is the gate's record ([`replay_gate::LIVE_CHECKS`]).
+/// shapes refused and those that send a rejected field. The thinking shapes
+/// are skipped too unless `thinking_shapes` ([`ANTHROPIC_THINKING_SHAPES`]).
 fn claude_effort(
     effort: &RequestEffort,
     omissions: &Omissions,
     style: EffortStyle,
     base_url: &str,
     model: &str,
-    checks: &[LiveCheck],
+    thinking_shapes: bool,
 ) -> Option<ClaudeEffort> {
     // "Never send" wins over everything, as above.
     style.shape()?;
@@ -199,17 +189,23 @@ fn claude_effort(
         model,
         model_cache::claude_thinking(base_url, model).as_ref(),
     );
-    let allows = |shape| replay_gate::allows_with(checks, GateWire::Anthropic, model, shape);
-    if claude_thinking::held_back(&level, mode, allows) {
-        log_held_back(model);
+    let chosen = claude_thinking::to_send(
+        &level,
+        mode,
+        thinking_shapes,
+        &omissions.shapes,
+        &omissions.fields,
+    );
+    if chosen.is_none()
+        && claude_thinking::choose_excluding(&level, mode, &omissions.shapes, &omissions.fields)
+            .is_some()
+    {
+        tracing::debug!(
+            "uncaged: not sending effort to {model}: it takes {level} only in a thinking shape \
+             that isn't sent yet"
+        );
     }
-    claude_thinking::choose_excluding(&level, mode, allows, &omissions.shapes, &omissions.fields)
-}
-
-/// Whether `base_url` is an OpenRouter host, whatever the wire: what is rejected
-/// behind it lasts for this run of the app only (GH100 product invariant 12a).
-pub(crate) fn is_openrouter_host(base_url: &str) -> bool {
-    GateWire::openai_compatible(base_url) == GateWire::OpenRouter
+    chosen
 }
 
 /// How one request attempt ended.
@@ -250,11 +246,4 @@ fn error_kind(body: &str) -> Option<String> {
         .get("type")?
         .as_str()
         .map(str::to_string)
-}
-
-fn log_held_back(model: &str) {
-    tracing::debug!(
-        "uncaged: not sending effort to {model}: it needs its reasoning replayed in tool \
-         loops, and this request shape hasn't passed a tool loop for it yet"
-    );
 }

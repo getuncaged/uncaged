@@ -2,7 +2,9 @@ use futures::StreamExt as _;
 use serde_json::{Value, json};
 
 use super::{OpenAiProvider, StreamState, build_messages};
+use crate::catalog;
 use crate::config::UncagedConfig;
+use crate::connections::Connection;
 use crate::effort::RequestEffort;
 use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg, ToolResult, ToolSpec, ToolUse};
@@ -14,7 +16,6 @@ use crate::reasoning::{
     ChatTextField, Reasoning, ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire,
 };
 use crate::rejections::{self, Omission, RejectedItem, Rejection, Target};
-use crate::replay_gate::GateWire;
 
 fn provider(base_url: &str, model: &str, effort: Option<&str>) -> OpenAiProvider {
     OpenAiProvider {
@@ -51,9 +52,7 @@ fn effort_for(provider: &OpenAiProvider) -> Option<String> {
     request_effort(
         &provider.effort,
         &Omissions::default(),
-        GateWire::openai_compatible(&provider.base_url),
         provider.effort_style,
-        &provider.model,
     )
 }
 
@@ -96,35 +95,36 @@ fn a_level_is_sent_as_reasoning_effort_in_the_providers_own_name() {
 }
 
 #[test]
-fn models_that_need_replay_are_sent_no_effort_until_their_shape_passes() {
-    // DeepSeek on a custom connection, matched by its ID, even with a level set.
+fn every_model_is_sent_its_level_whatever_its_id() {
+    // No model family is held back (GH100 product invariant 1): DeepSeek and
+    // Kimi on any host, and every model on OpenRouter, in either style.
     let deepseek = provider("http://gpu:8000/v1", "deepseek-reasoner", Some("high"));
-    assert_eq!(effort_for(&deepseek), None);
     let body = deepseek.request_body(&simple_conversation(), effort_for(&deepseek).as_deref());
-    assert!(body.get("reasoning_effort").is_none());
+    assert_eq!(body["reasoning_effort"], "high");
 
     let kimi = provider(
         "https://api.moonshot.ai/v1",
         "kimi-k2-thinking",
         Some("low"),
     );
-    assert_eq!(effort_for(&kimi), None);
+    assert_eq!(effort_for(&kimi).as_deref(), Some("low"));
 
-    // Every reasoning model on OpenRouter waits for a live check of its shape:
-    // the `reasoning` object OpenRouter's preset sends (#75), and
-    // `reasoning_effort` on a connection changed to it.
     for model in [
         "openai/gpt-5",
         "deepseek/deepseek-r1",
         "moonshotai/kimi-k2-thinking",
+        "acme/x1",
     ] {
-        for style in [EffortStyle::ReasoningObject, EffortStyle::ReasoningEffort] {
-            let openrouter = with_style(
-                provider("https://openrouter.ai/api/v1", model, Some("low")),
-                style,
-            );
-            assert_eq!(effort_for(&openrouter), None, "{model} {style:?}");
-        }
+        // OpenRouter's preset sends the `reasoning` object (#75).
+        let openrouter = with_style(
+            provider("https://openrouter.ai/api/v1", model, Some("low")),
+            EffortStyle::ReasoningObject,
+        );
+        let body =
+            openrouter.request_body(&simple_conversation(), effort_for(&openrouter).as_deref());
+        assert_eq!(body["reasoning"], json!({ "effort": "low" }), "{model}");
+        let changed = with_style(openrouter, EffortStyle::ReasoningEffort);
+        assert_eq!(effort_for(&changed).as_deref(), Some("low"), "{model}");
     }
 }
 
@@ -559,10 +559,8 @@ const UNKNOWN_FIELD: &str = r#"{"error":{"message":"Unrecognized request argumen
 
 const NO_EFFORT: &str = r#"{"error":{"message":"reasoning_effort is not supported with this model","type":"invalid_request_error"}}"#;
 
-/// The fallback tests use reasoning models outside the replay gate's families
-/// (a vLLM-style `reasoning_content` server for Qwen's reasoners), so effort is
-/// sent and the effort fallback has something to take off. DeepSeek and Kimi
-/// are held back by the gate until their live checks are recorded (#74).
+/// The fallback tests' provider: a vLLM-style `reasoning_content` server with
+/// effort at High, so the effort fallback has something to take off.
 fn fake_provider(server: &FakeServer, model: &str) -> OpenAiProvider {
     OpenAiProvider {
         base_url: server.base_url.clone(),
@@ -1444,20 +1442,71 @@ async fn each_dont_send_control_leaves_out_only_its_own_item() {
     assert_eq!(reasoning_content(&requests[1]), None);
 }
 
-#[test]
-fn an_openrouter_host_is_a_router_whatever_the_config_says() {
-    // GH100 #106 review: a hand-written config, or `UNCAGED_PROVIDER` pointed at
-    // OpenRouter, keeps its rejections for this run only (12a).
-    assert!(crate::providers::is_openrouter_host(
-        "https://openrouter.ai/api/v1"
-    ));
-    assert!(crate::providers::is_openrouter_host(
-        "https://eu.OpenRouter.ai/api/v1/"
-    ));
-    assert!(!crate::providers::is_openrouter_host(
-        "http://localhost:1234/v1"
-    ));
-    assert!(!crate::providers::is_openrouter_host(
-        "https://notopenrouter.ai/v1"
-    ));
+/// A provider built from `conn` as a request would be: its saved choice, the
+/// current model's levels and its send style, with nothing discovered.
+fn from_connection(conn: &Connection) -> OpenAiProvider {
+    let state = conn.effort_state(&Default::default());
+    OpenAiProvider {
+        base_url: conn.base_url.clone(),
+        api_key: None,
+        model: conn.model.clone(),
+        max_tokens: 1024,
+        effort: RequestEffort::from_config(
+            state.saved.as_deref(),
+            state.effective.as_deref(),
+            Some(&state.levels),
+        ),
+        effort_style: state.style.unwrap(),
+        router: conn.is_router(),
+        controls: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn renaming_a_model_changes_nothing() {
+    // GH100 success 0, on a named preset with ID-only discovery and on a
+    // generic connection: a familiar-looking ID and an opaque one offer the
+    // same menu, send the same request and send back the same reasoning.
+    for (preset, familiar) in [
+        ("openai", "gpt-5-example"),
+        ("xai", "grok-4-fast"),
+        (catalog::CUSTOM_PRESET_ID, "deepseek-reasoner"),
+    ] {
+        let server = FakeServer::start(vec![(200, SAYS_DONE); 4]).await;
+        let mut menus = Vec::new();
+        for model in [familiar, "acme-x1"] {
+            let mut conn = Connection::from_preset(catalog::preset_by_id(preset), preset.into());
+            conn.base_url = server.base_url.clone();
+            conn.model = model.into();
+            for saved in [Some("high"), None] {
+                conn.effort = saved.map(str::to_string);
+                let provider = from_connection(&conn);
+                run(&provider).await;
+            }
+            menus.push(conn.effort_state(&Default::default()).levels);
+        }
+        assert_eq!(menus[0], menus[1], "{preset}");
+        assert!(menus[0].contains(&"high".to_string()), "{preset}");
+
+        let mut requests = server.requests();
+        assert_eq!(requests.len(), 4, "{preset}");
+        for request in &mut requests {
+            request.as_object_mut().unwrap().remove("model");
+        }
+        let (high, default) = (&requests[0], &requests[1]);
+        assert_eq!(high, &requests[2], "{preset}: High");
+        assert_eq!(default, &requests[3], "{preset}: Default");
+        assert_eq!(high["reasoning_effort"], "high", "{preset}");
+        assert_eq!(
+            reasoning_content(high),
+            Some("The user wants a listing."),
+            "{preset}"
+        );
+        assert!(default.get("reasoning_effort").is_none(), "{preset}");
+        assert_eq!(
+            reasoning_content(default),
+            Some("The user wants a listing."),
+            "{preset}"
+        );
+    }
 }
