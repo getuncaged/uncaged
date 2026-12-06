@@ -946,6 +946,294 @@ fn system_prompt_points_at_uncaged_docs_not_warp_cloud() {
     assert!(prompt.contains("don't point the user at docs.warp.dev"));
 }
 
+/// A context in `pwd` on `branch`, with `rules` and an attached selection.
+fn context_in(pwd: &str, branch: &str, rules: &str, selection: &str) -> api::InputContext {
+    api::InputContext {
+        directory: Some(api::input_context::Directory {
+            pwd: pwd.into(),
+            ..Default::default()
+        }),
+        git: Some(api::input_context::Git {
+            branch: branch.into(),
+            ..Default::default()
+        }),
+        project_rules: vec![api::input_context::ProjectRules {
+            active_rule_files: vec![api::FileContent {
+                content: rules.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        selected_text: (!selection.is_empty())
+            .then(|| api::input_context::SelectedText {
+                text: selection.into(),
+            })
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn the_prompt_sent_before_stays_the_same_when_the_environment_changes() {
+    // #121: Anthropic binds thinking blocks to the system prompt and every
+    // message before them, and prompt caches need the same prefix. Each
+    // request must repeat the last one's system prompt and turns unchanged,
+    // through a `cd`, a branch switch and another repository's rules.
+    let mut history = Vec::new();
+
+    // 1. The first message, with a selection attached.
+    let mut first = follow_up_request(history.clone(), "list files");
+    first.input.as_mut().unwrap().context =
+        Some(context_in("/work/a", "main", "Rule A.", "fn main() {}"));
+    let (actions, one) = run_fake_turn(&first, says_done()).await;
+    assert!(one.system_prompt.contains("- Working directory: /work/a"));
+    assert!(one.system_prompt.contains("Rule A."));
+    assert!(
+        one.system_prompt
+            .contains("If a later message gives the project rules now"),
+        "the model knows a note can replace the rules: {}",
+        one.system_prompt
+    );
+    apply_actions(&actions, &mut history);
+
+    // 2. Another message after a `cd` into another repository: the earlier
+    //    turn keeps its attachment, and this one says what changed.
+    let mut second = follow_up_request(history.clone(), "and here?");
+    second.input.as_mut().unwrap().context = Some(context_in("/work/b", "feature", "Rule B.", ""));
+    let call = vec![
+        crate::providers::ProviderEvent::ToolCall {
+            id: "call-1".into(),
+            name: "run_shell_command".into(),
+            input: json!({ "command": "ls" }),
+        },
+        crate::providers::ProviderEvent::Done,
+    ];
+    let (actions, two) = run_fake_turn(&second, call).await;
+    assert_eq!(two.system_prompt, one.system_prompt);
+    assert_eq!(
+        format!("{:?}", two.messages[0]),
+        format!("{:?}", one.messages[0]),
+        "the first turn as sent"
+    );
+    assert!(
+        matches!(&two.messages[0], NeutralMsg::User(text) if text.contains("fn main() {}")),
+        "{:#?}",
+        two.messages
+    );
+    let NeutralMsg::User(note) = &two.messages[2] else {
+        panic!("{:#?}", two.messages);
+    };
+    assert_eq!(
+        note,
+        "[Environment now]\n- Working directory: /work/b\n- Git: branch feature\n\
+         [Project rules now (follow these instead of any earlier project rules)]\nRule B.\n\
+         and here?"
+    );
+    apply_actions(&actions, &mut history);
+
+    // 3. The tool result, from a terminal now somewhere else again: the
+    //    prompt and every earlier turn are as request 2 sent them.
+    let call_id = history
+        .iter()
+        .find_map(|message| match &message.message {
+            Some(api::message::Message::ToolCall(call)) => Some(call.tool_call_id.clone()),
+            _ => None,
+        })
+        .expect("the call was recorded");
+    let mut third = tool_results_request(history.clone(), vec![shell_result(&call_id, "x.rs")]);
+    third.input.as_mut().unwrap().context = Some(context_in("/work/c", "other", "Rule C.", ""));
+    let (_, three) = run_fake_turn(&third, says_done()).await;
+    assert_eq!(three.system_prompt, one.system_prompt);
+    assert_eq!(
+        format!("{:?}", &three.messages[..two.messages.len()]),
+        format!("{:?}", two.messages)
+    );
+    assert!(
+        !format!("{:?}", three.messages).contains("/work/c"),
+        "only a message from the user carries a change"
+    );
+}
+
+#[test]
+fn a_note_names_only_what_changed_and_none_when_nothing_did() {
+    let a = context_in("/work/a", "main", "Rule A.", "");
+    assert_eq!(crate::system_prompt::environment_note(&a, &a), None);
+    // An attachment isn't part of the environment.
+    let attached = context_in("/work/a", "main", "Rule A.", "picked");
+    assert_eq!(crate::system_prompt::environment_note(&a, &attached), None);
+    let moved = context_in("/work/b", "main", "Rule A.", "");
+    assert_eq!(
+        crate::system_prompt::environment_note(&a, &moved).as_deref(),
+        Some("[Environment now]\n- Working directory: /work/b\n- Git: branch main")
+    );
+    let no_rules = api::InputContext {
+        project_rules: Vec::new(),
+        ..a.clone()
+    };
+    assert_eq!(
+        crate::system_prompt::environment_note(&a, &no_rules).as_deref(),
+        Some("[No project rules apply now; earlier ones no longer apply]")
+    );
+}
+
+#[test]
+fn a_conversation_from_before_keeps_the_new_inputs_environment() {
+    // A history whose queries were saved without a context: the new input's
+    // environment stands in, as before #121, and there's nothing to compare.
+    let mut request = follow_up_request(vec![user_query("hi"), agent_text("Hello.")], "next");
+    request.input.as_mut().unwrap().context = Some(context_in("/work/z", "main", "", ""));
+    let prompt = crate::system_prompt::build(&request, &[]);
+    assert!(prompt.contains("- Working directory: /work/z"), "{prompt}");
+    let parsed = request_parse::parse(&request);
+    assert!(
+        !format!("{:?}", parsed.messages).contains("[Environment now]"),
+        "{:#?}",
+        parsed.messages
+    );
+}
+
+/// A user query saved with `context`, as the engine echoes one.
+fn user_query_in(text: &str, context: api::InputContext) -> api::Message {
+    message_with(api::message::Message::UserQuery(api::message::UserQuery {
+        query: text.into(),
+        context: Some(context),
+        ..Default::default()
+    }))
+}
+
+#[test]
+fn the_conversations_context_is_its_first_in_the_order_the_history_is_sent() {
+    // The conversation began with a question about a running command: its
+    // query, and so its context, is in the subtask, which stands at its
+    // subagent call. A later message to the agent is in the root task.
+    use api::message::tool_call::subagent::{CliSubagent, Metadata};
+    let call = message_with(api::message::Message::ToolCall(api::message::ToolCall {
+        tool_call_id: "sub-call".into(),
+        tool: Some(api::message::tool_call::Tool::Subagent(
+            api::message::tool_call::Subagent {
+                task_id: "sub-1".into(),
+                payload: "The user is asking about this command".into(),
+                metadata: Some(Metadata::Cli(CliSubagent {
+                    command_id: "block-7".into(),
+                })),
+            },
+        )),
+    }));
+    let root = api::Task {
+        id: "task-1".into(),
+        messages: vec![
+            call,
+            user_query_in("back to you", context_in("/work/b", "main", "", "")),
+        ],
+        ..Default::default()
+    };
+    let subtask = api::Task {
+        id: "sub-1".into(),
+        dependencies: Some(api::task::Dependencies {
+            parent_task_id: "task-1".into(),
+        }),
+        messages: vec![user_query_in(
+            "is it done?",
+            context_in("/work/a", "main", "", ""),
+        )],
+        ..Default::default()
+    };
+    // The client lists tasks in no particular order.
+    for tasks in [vec![root.clone(), subtask.clone()], vec![subtask, root]] {
+        let mut request = follow_up_request(Vec::new(), "next");
+        request.task_context = Some(api::request::TaskContext { tasks });
+        request.input.as_mut().unwrap().context = Some(context_in("/work/b", "main", "", ""));
+        let prompt = crate::system_prompt::build(&request, &[]);
+        assert!(prompt.contains("- Working directory: /work/a"), "{prompt}");
+        // The subtask's turn says nothing about a change; the later one does.
+        let parsed = request_parse::parse(&request);
+        let users: Vec<_> = parsed
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                NeutralMsg::User(text) => Some(text.as_str()),
+                NeutralMsg::Assistant { .. } | NeutralMsg::ToolResults(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            users
+                .iter()
+                .filter(|text| text.contains("[Environment now]"))
+                .count(),
+            1,
+            "{users:#?}"
+        );
+        assert!(
+            users
+                .iter()
+                .any(|text| text.contains("[Environment now]") && text.contains("back to you")),
+            "{users:#?}"
+        );
+    }
+}
+
+#[test]
+fn the_same_message_twice_in_one_batch_is_sent_once_now_and_later() {
+    // The live input drops a message that repeats the one before it; so does
+    // the history the engine echoed it into.
+    let mut request = follow_up_request(Vec::new(), "continue");
+    let Some(api::request::input::Type::UserInputs(inputs)) =
+        &mut request.input.as_mut().unwrap().r#type
+    else {
+        panic!("a user input");
+    };
+    inputs.inputs.push(inputs.inputs[0].clone());
+    let live = request_parse::parse(&request).messages;
+    let replayed = request_parse::parse(&follow_up_request(
+        vec![user_query("continue"), user_query("continue")],
+        "",
+    ))
+    .messages;
+    assert_eq!(format!("{live:?}"), format!("{replayed:?}"));
+}
+
+#[test]
+fn mcp_tools_are_offered_in_the_same_order_whatever_order_the_servers_come_in() {
+    let names = |request: &api::Request| -> Vec<String> {
+        ToolRegistry::build(request, false)
+            .specs
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect()
+    };
+    let one = request_with_mcp(&[("srv-b", "B", &["fetch", "add"]), ("srv-a", "A", &["list"])]);
+    let other = request_with_mcp(&[("srv-a", "A", &["list"]), ("srv-b", "B", &["add", "fetch"])]);
+    assert_eq!(names(&one), names(&other));
+}
+
+#[test]
+fn a_saved_context_keeps_only_what_the_engine_renders() {
+    let mut ctx = context_in("/work/a", "main", "Rule A.", "picked");
+    ctx.project_rules[0].root_path = "/work/a".into();
+    ctx.project_rules[0].active_rule_files[0].file_path = "/work/a/AGENTS.md".into();
+    ctx.project_rules[0].additional_rule_file_paths = vec!["/work/a/docs/RULES.md".into()];
+    ctx.project_rules.push(api::input_context::ProjectRules {
+        root_path: "/work".into(),
+        ..Default::default()
+    });
+    let saved = crate::system_prompt::for_history(&ctx);
+    assert_eq!(
+        saved.project_rules,
+        vec![api::input_context::ProjectRules {
+            active_rule_files: vec![api::FileContent {
+                content: "Rule A.".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }]
+    );
+    // It renders as the full context did.
+    assert_eq!(crate::system_prompt::environment_note(&ctx, &saved), None);
+    assert_eq!(crate::system_prompt::environment_note(&saved, &ctx), None);
+    assert_eq!(saved.selected_text, ctx.selected_text);
+}
+
 // ---- tool calls and their results (#43) ----
 
 /// A history `ToolCall` message running `command`.

@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::catalog::{self, CUSTOM_PRESET_ID};
 use crate::config::{AcpEffort, ProviderConfig, UncagedConfig};
+use crate::connections::Connection;
 use crate::effort_style::EffortStyle;
 use crate::{config, connections};
 
@@ -42,6 +44,34 @@ fn isolate() -> PathBuf {
 }
 
 // ── pure logic (no disk) ────────────────────────────────────────────────────
+
+#[test]
+fn an_openrouter_host_is_a_router_whatever_the_preset() {
+    // Model discovery reads OpenRouter's fields for a router (`conn.is_router()`),
+    // and its rejections last for this run only (GH100 product invariant 12a).
+    for (base_url, router) in [
+        ("https://openrouter.ai/api/v1", true),
+        ("https://eu.OpenRouter.ai/api/v1/", true),
+        (" HTTPS://openrouter.ai/api/v1 ", true),
+        ("https://openrouter.ai.example.com/v1", false),
+        ("https://notopenrouter.ai/v1", false),
+        ("http://localhost:1234/v1", false),
+        ("", false),
+    ] {
+        assert_eq!(
+            connections::is_openrouter_host(base_url),
+            router,
+            "{base_url}"
+        );
+        let mut custom =
+            Connection::from_preset(catalog::preset_by_id(CUSTOM_PRESET_ID), "custom".into());
+        custom.base_url = base_url.into();
+        assert_eq!(custom.is_router(), router, "{base_url}");
+    }
+    let openrouter =
+        Connection::from_preset(catalog::preset_by_id("openrouter"), "openrouter".into());
+    assert!(openrouter.is_router());
+}
 
 #[test]
 fn usable_rules() {
@@ -592,31 +622,121 @@ fn a_model_switch_keeps_the_choice_and_projects_the_step_down() {
     connections::set_active("openai").unwrap();
     assert_eq!(projected_effort().as_deref(), Some("xhigh"));
 
-    connections::set_model("openai", "gpt-5").unwrap();
+    // Every model on the preset gets its one set, so the saved XHigh reaches
+    // each of them unchanged (GH100 product invariants 1b and 20a).
+    for model in ["gpt-5", "gpt-4o", "acme-x1"] {
+        connections::set_model("openai", model).unwrap();
+        let conn = connections::load().get("openai").unwrap().clone();
+        assert_eq!(conn.model, model);
+        assert_eq!(conn.base_url, "https://api.openai.com/v1");
+        assert_eq!(conn.api_key.as_deref(), Some("sk-test"));
+        assert_eq!(projected_effort().as_deref(), Some("xhigh"), "{model}");
+        assert!(!conn.effort_state(&Default::default()).adjusted, "{model}");
+    }
+
+    // Levels without XHigh step the projection down, and keep the choice.
+    let mut edit = fields(
+        "OpenAI".into(),
+        "https://api.openai.com/v1".into(),
+        "acme-x1".into(),
+        Some("sk-test".into()),
+        vec![],
+    );
+    edit.effort = Some("xhigh".into());
+    edit.effort_levels = vec!["low".into(), "high".into()];
+    connections::update("openai", edit).unwrap();
     let conn = connections::load().get("openai").unwrap().clone();
-    assert_eq!(conn.model, "gpt-5");
     assert_eq!(
         conn.effort.as_deref(),
         Some("xhigh"),
         "the saved choice is kept"
     );
-    assert_eq!(conn.base_url, "https://api.openai.com/v1");
-    assert_eq!(conn.api_key.as_deref(), Some("sk-test"));
     assert_eq!(projected_effort().as_deref(), Some("high"));
-    let state = conn.effort_state(&Default::default());
-    assert!(state.adjusted);
-
-    // A model with no known levels sends nothing; switching back restores the choice.
-    connections::set_model("openai", "gpt-4o").unwrap();
-    assert_eq!(projected_effort(), None);
-    connections::set_model("openai", "gpt-5.2").unwrap();
-    assert_eq!(projected_effort().as_deref(), Some("xhigh"));
+    assert!(conn.effort_state(&Default::default()).adjusted);
 }
 
 #[test]
-fn a_held_back_level_is_still_projected_for_the_request_builder_to_gate() {
-    // The gate is enforced where the request is built, not in `engine.json`, so a
-    // hand-edited `engine.json` can't get around it.
+fn a_config_an_earlier_version_wrote_is_refreshed_before_the_first_request() {
+    // GH100 #108 review: 0.3.9 wrote only the level it resolved, from its
+    // prefix tables. `gpt-4o` at High got none, so the picker would say High
+    // while requests sent nothing.
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let mut edit = fields(
+        "OpenAI".into(),
+        "https://api.openai.com/v1".into(),
+        "gpt-4o".into(),
+        Some("sk-test".into()),
+        vec![],
+    );
+    edit.effort = Some("high".into());
+    connections::add_configured("openai", edit).unwrap();
+    let engine = dir.join("engine.json");
+    // A hand-raised `max_tokens`, and a key this version doesn't know, are kept:
+    // only the effort fields are added.
+    let old = r#"{"enabled":true,"note":"mine","provider":{"kind":"openai_compatible","base_url":"https://api.openai.com/v1","api_key":"sk-test","model":"gpt-4o","max_tokens":12345}}"#;
+    std::fs::write(&engine, old).unwrap();
+    assert_eq!(projected_effort(), None);
+
+    connections::refresh_projection().unwrap();
+    assert_eq!(projected_effort().as_deref(), Some("high"));
+    let ProviderConfig::OpenAiCompatible {
+        effort_choice,
+        effort_levels,
+        max_tokens,
+        ..
+    } = config::read_persisted().unwrap().provider
+    else {
+        panic!("not an OpenAI-compatible config");
+    };
+    assert_eq!(max_tokens, 12345);
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&engine).unwrap()).unwrap();
+    assert_eq!(file["note"], "mine");
+    assert_eq!(effort_choice.as_deref(), Some("high"));
+    assert_eq!(
+        effort_levels.unwrap(),
+        ["none", "minimal", "low", "medium", "high", "xhigh"]
+    );
+
+    // A config that already matches isn't rewritten.
+    let written = std::fs::metadata(&engine).unwrap().modified().unwrap();
+    connections::refresh_projection().unwrap();
+    assert_eq!(
+        std::fs::metadata(&engine).unwrap().modified().unwrap(),
+        written
+    );
+
+    // Anything else is left alone (invariant 23): a level the file already
+    // has, whether 0.3.9 wrote it or a hand edit did, even one the preset
+    // doesn't offer; another provider set up by a script; a hand edit that
+    // carries the new fields; and a different key.
+    for other in [
+        r#"{"enabled":true,"provider":{"kind":"openai_compatible","base_url":"https://api.openai.com/v1","api_key":"sk-test","model":"gpt-4o","effort":"low"}}"#,
+        r#"{"enabled":true,"provider":{"kind":"openai_compatible","base_url":"https://api.openai.com/v1","api_key":"sk-test","model":"gpt-4o","effort":"turbo"}}"#,
+        r#"{"enabled":true,"provider":{"kind":"openai_compatible","base_url":"http://localhost:11434/v1","model":"llama3.1:8b"}}"#,
+        r#"{"enabled":true,"provider":{"kind":"openai_compatible","base_url":"https://api.openai.com/v1","api_key":"sk-test","model":"gpt-4o","effort":"high","effort_levels":[]}}"#,
+        r#"{"enabled":true,"provider":{"kind":"openai_compatible","base_url":"https://api.openai.com/v1","api_key":"sk-other","model":"gpt-4o"}}"#,
+    ] {
+        std::fs::write(&engine, other).unwrap();
+        connections::refresh_projection().unwrap();
+        assert_eq!(std::fs::read_to_string(&engine).unwrap(), other);
+    }
+
+    // A turned-off engine stays off: no file, or `enabled: false`.
+    std::fs::remove_file(&engine).unwrap();
+    connections::refresh_projection().unwrap();
+    assert!(!engine.exists());
+    let off = old.replace(r#""enabled":true"#, r#""enabled":false"#);
+    std::fs::write(&engine, &off).unwrap();
+    connections::refresh_projection().unwrap();
+    assert_eq!(std::fs::read_to_string(&engine).unwrap(), off);
+}
+
+#[test]
+fn a_deepseek_level_is_projected_and_sent() {
+    // No model family is held back: the level is projected for the request
+    // builder, and the editor's state has nothing to say about it.
     let _guard = ENV_LOCK.lock().unwrap();
     isolate();
     let mut edit = fields(
@@ -634,7 +754,8 @@ fn a_held_back_level_is_still_projected_for_the_request_builder_to_gate() {
         .get(&added.id)
         .unwrap()
         .effort_state(&Default::default());
-    assert!(state.held_back);
+    assert_eq!(state.effective.as_deref(), Some("high"));
+    assert!(!state.adjusted);
 }
 
 fn custom_fields(label: &str, url: &str, key: &str) -> connections::ConnectionFields {
@@ -887,9 +1008,10 @@ fn openrouter_sends_the_reasoning_object_by_default() {
     );
     assert_eq!(projected_style(), Some(EffortStyle::ReasoningObject));
     assert_eq!(projected_effort().as_deref(), Some("high"));
-    // No live check of the reasoning object is recorded, so the request builder
-    // holds it back.
-    assert!(conn.effort_state(&Default::default()).held_back);
+    assert_eq!(
+        conn.effort_state(&Default::default()).effective.as_deref(),
+        Some("high")
+    );
 }
 
 #[test]
@@ -906,10 +1028,6 @@ fn a_custom_endpoint_can_be_set_to_never_send_effort() {
     assert_eq!(projected_style(), Some(EffortStyle::Never));
     let state = conn.effort_state(&Default::default());
     assert_eq!(state.style, Some(EffortStyle::Never));
-    assert!(
-        !state.held_back,
-        "never sending isn't the replay gate holding it back"
-    );
     let saved = serde_json::to_value(&conn).unwrap();
     assert_eq!(saved["effort_style"], "never");
 
@@ -1138,7 +1256,7 @@ fn discovered_levels_are_projected_without_rewriting_the_roster() {
             vec![crate::model_cache::ModelInfo {
                 id: "claude-new".into(),
                 effort: Some(crate::model_cache::EffortSpec {
-                    levels: vec!["low".into(), "medium".into(), "high".into()],
+                    levels: Some(vec!["low".into(), "medium".into(), "high".into()]),
                     ..Default::default()
                 }),
             }],

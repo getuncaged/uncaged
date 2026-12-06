@@ -17,12 +17,11 @@ use crate::claude_thinking::ClaudeEffort;
 use crate::effort::{self, ModelControls, RequestEffort, WithheldInputs};
 use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg};
-use crate::model_cache;
 use crate::reasoning::{
     Reasoning, ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire,
 };
 use crate::rejections::{self, Target};
-use crate::replay_gate::LiveCheck;
+use crate::{connections, model_cache};
 
 #[derive(Clone)]
 pub struct AnthropicProvider {
@@ -35,9 +34,9 @@ pub struct AnthropicProvider {
     /// Whether the effort is sent (`output_config`, in the shape the model's
     /// thinking takes; see [`crate::claude_thinking`]), or never.
     pub effort_style: EffortStyle,
-    /// The replay gate's record of live checks:
-    /// [`crate::replay_gate::LIVE_CHECKS`] outside tests.
-    pub live_checks: &'static [LiveCheck],
+    /// Whether the adaptive and budget thinking shapes may be sent:
+    /// [`crate::claude_thinking::ANTHROPIC_THINKING_SHAPES`] outside tests.
+    pub thinking_shapes: bool,
     /// The conversation this turn belongs to: thinking blocks it dropped stay
     /// out ([`super::replay_fallback`]).
     pub conversation_id: String,
@@ -59,9 +58,8 @@ impl Provider for AnthropicProvider {
 }
 
 impl AnthropicProvider {
-    /// The Messages request body. `effort` is what to send for the level,
-    /// already past the replay gate; `None` leaves the body as it was before
-    /// effort.
+    /// The Messages request body. `effort` is what to send for the level;
+    /// `None` leaves the body as it was before effort.
     #[cfg(test)]
     fn request_body(&self, conversation: &Conversation, effort: Option<&ClaudeEffort>) -> Value {
         self.request_body_without(conversation, effort, &Omissions::default())
@@ -103,7 +101,7 @@ impl AnthropicProvider {
             self.effort_style,
             &self.base_url,
             &self.model,
-            self.live_checks,
+            self.thinking_shapes,
         )
     }
 
@@ -192,7 +190,7 @@ impl AnthropicProvider {
             let classified = retry::classify(wire, &error_body, &sent, &self.model);
             // The Anthropic wire has no router preset, but OpenRouter serves it too.
             let routed = rejections::routed(
-                super::is_openrouter_host(&self.base_url),
+                connections::is_openrouter_host(&self.base_url),
                 discovered_router,
                 retry::names_upstream(&error_body),
             );
