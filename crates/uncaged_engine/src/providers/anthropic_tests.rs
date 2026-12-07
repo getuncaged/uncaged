@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 use super::{AnthropicProvider, StreamState, build_messages};
 use crate::claude_thinking::{
-    self, ANTHROPIC_THINKING_SHAPES, ClaudeEffort, EffortShape, ThinkingCaps, ThinkingMode,
+    self, ADAPTIVE_MAX_TOKENS, ClaudeEffort, EffortShape, ThinkingCaps, ThinkingMode,
 };
 use crate::effort::RequestEffort;
 use crate::effort_style::EffortStyle;
@@ -26,7 +26,7 @@ fn provider(model: &str, effort: Option<&str>) -> AnthropicProvider {
         max_tokens: 4096,
         effort: RequestEffort::exactly(effort),
         effort_style: EffortStyle::OutputConfig,
-        thinking_shapes: ANTHROPIC_THINKING_SHAPES,
+        thinking_shapes: SHAPES_ON,
         conversation_id: format!("conversation-{model}"),
         controls: Default::default(),
     }
@@ -174,9 +174,11 @@ fn an_adaptive_model_gets_summarized_adaptive_thinking_once_the_switch_is_on() {
         json!({ "type": "adaptive", "display": "summarized" })
     );
     assert_eq!(body["output_config"], json!({ "effort": "xhigh" }));
+    // The floor for adaptive thinking reads the model cache, where this
+    // model has no report; the fake-server tests below cover it.
     assert_eq!(
         body["max_tokens"], 4096,
-        "adaptive thinking leaves max_tokens"
+        "with no report in the cache, max_tokens stays"
     );
 }
 
@@ -482,6 +484,120 @@ data: {"type":"message_stop"}
     );
 }
 
+/// A reply stopped by `max_tokens`, in the order Anthropic streams it: the
+/// cut-off block still gets its `content_block_stop`, before `message_delta`
+/// says why.
+fn cut_off_by_max_tokens(blocks: &str) -> String {
+    format!(
+        "{blocks}data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":8192}}}}\ndata: {{\"type\":\"message_stop\"}}\n"
+    )
+}
+
+#[test]
+fn a_tool_call_cut_off_by_max_tokens_is_not_run_and_the_reply_fails() {
+    let sse = cut_off_by_max_tokens(
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"run_shell_command","input":{}}}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"cargo te"}}
+data: {"type":"content_block_stop","index":0}
+"#,
+    );
+    for chunk in [sse.len(), 7, 1] {
+        let events = parse(&sse, chunk);
+        assert!(
+            matches!(&events[..], [ProviderEvent::Error(message)]
+                if message.contains("output limit") && message.contains("tool call wasn't run")),
+            "chunk {chunk}: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn a_reply_of_only_thinking_cut_off_by_max_tokens_fails_after_its_thinking() {
+    let sse = cut_off_by_max_tokens(
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Hmm."}}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EqQBcut"}}
+data: {"type":"content_block_stop","index":0}
+"#,
+    );
+    let events = parse(&sse, sse.len());
+    assert!(
+        matches!(&events[..], [
+            ProviderEvent::ReasoningDelta(_),
+            ProviderEvent::ReasoningEnd(replay),
+            ProviderEvent::Error(message),
+        ] if *replay == thinking("EqQBcut")
+            && message.contains("output limit")
+            && !message.contains("wasn't run")),
+        "{events:?}"
+    );
+}
+
+/// Interleaved thinking: a thinking block before each of two tool calls, as
+/// Anthropic streams a reply that explains each call before making it.
+const INTERLEAVED: &str = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"First ls."}}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EqQBfirst"}}
+data: {"type":"content_block_stop","index":0}
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"run_shell_command","input":{}}}
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}
+data: {"type":"content_block_stop","index":1}
+data: {"type":"content_block_start","index":2,"content_block":{"type":"thinking","thinking":"","signature":""}}
+data: {"type":"content_block_delta","index":2,"delta":{"type":"thinking_delta","thinking":"Then pwd."}}
+data: {"type":"content_block_delta","index":2,"delta":{"type":"signature_delta","signature":"EqQBsecond"}}
+data: {"type":"content_block_stop","index":2}
+data: {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_2","name":"run_shell_command","input":{}}}
+data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"pwd\"}"}}
+data: {"type":"content_block_stop","index":3}
+"#;
+
+fn shell_call(id: &str, command: &str) -> ProviderEvent {
+    ProviderEvent::ToolCall {
+        id: id.into(),
+        name: "run_shell_command".into(),
+        input: json!({ "command": command }),
+    }
+}
+
+#[test]
+fn thinking_between_tool_calls_keeps_its_place_while_the_calls_are_held() {
+    // Review of #120: the engine places each thinking block by the tool calls
+    // that came before it, so holding the calls mustn't move the thinking.
+    let sse = format!(
+        "{INTERLEAVED}data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}}}}\ndata: {{\"type\":\"message_stop\"}}\n"
+    );
+    let expected = vec![
+        ProviderEvent::ReasoningDelta("First ls.".into()),
+        ProviderEvent::ReasoningEnd(thinking("EqQBfirst")),
+        shell_call("toolu_1", "ls"),
+        ProviderEvent::ReasoningDelta("Then pwd.".into()),
+        ProviderEvent::ReasoningEnd(thinking("EqQBsecond")),
+        shell_call("toolu_2", "pwd"),
+        ProviderEvent::Done,
+    ];
+    for chunk in [sse.len(), 7, 1] {
+        assert_eq!(parse(&sse, chunk), expected, "chunk {chunk}");
+    }
+}
+
+#[test]
+fn a_reply_cut_off_after_its_calls_keeps_its_thinking_and_runs_none() {
+    let sse = cut_off_by_max_tokens(INTERLEAVED);
+    let events = parse(&sse, sse.len());
+    assert!(
+        matches!(&events[..], [
+            ProviderEvent::ReasoningDelta(_),
+            ProviderEvent::ReasoningEnd(first),
+            ProviderEvent::ReasoningDelta(_),
+            ProviderEvent::ReasoningEnd(second),
+            ProviderEvent::Error(message),
+        ] if *first == thinking("EqQBfirst")
+            && *second == thinking("EqQBsecond")
+            && message.contains("tool calls weren't run")),
+        "{events:?}"
+    );
+}
+
 fn block(text: &str, replay: Option<ReasoningReplay>, after_tool_uses: usize) -> Reasoning {
     Reasoning {
         text: text.into(),
@@ -652,7 +768,7 @@ fn fake_provider(server: &FakeServer, model: &str) -> AnthropicProvider {
         max_tokens: 1024,
         effort: RequestEffort::exactly(Some("high")),
         effort_style: EffortStyle::OutputConfig,
-        thinking_shapes: ANTHROPIC_THINKING_SHAPES,
+        thinking_shapes: SHAPES_ON,
         conversation_id: format!("conversation-{model}"),
         controls: Default::default(),
     }
@@ -932,6 +1048,101 @@ async fn a_rejected_display_keeps_adaptive_thinking_without_it() {
 }
 
 #[tokio::test]
+async fn a_model_reported_adaptive_gets_room_to_think_and_answer() {
+    // #120 review: the thinking counts against `max_tokens`.
+    let model = "claude-gh120-adaptive-room";
+    let server = FakeServer::start(vec![(200, SAYS_DONE)]).await;
+    discovered(&server, model, &["adaptive"], true);
+    let provider = fake_provider(&server, model);
+
+    provider
+        .stream(plain_conversation())
+        .collect::<Vec<_>>()
+        .await;
+
+    let request = &server.requests()[0];
+    assert_eq!(request["thinking"]["type"], "adaptive");
+    assert_eq!(request["max_tokens"], ADAPTIVE_MAX_TOKENS);
+}
+
+#[tokio::test]
+async fn adaptive_thinking_with_no_report_keeps_the_connections_max_tokens() {
+    // Adaptive is tried on every unreported ID, and a server capping output
+    // lower would reject a raise with a 400 no shape answers.
+    let server = FakeServer::start(vec![(200, SAYS_DONE)]).await;
+    let provider = unreported(&server, "claude-gh120-unreported-room", "high");
+
+    provider
+        .stream(plain_conversation())
+        .collect::<Vec<_>>()
+        .await;
+
+    let request = &server.requests()[0];
+    assert_eq!(request["thinking"]["type"], "adaptive");
+    assert_eq!(request["max_tokens"], 1024);
+}
+
+#[tokio::test]
+async fn a_connection_set_above_the_adaptive_floor_keeps_its_max_tokens() {
+    let model = "claude-gh120-adaptive-own-room";
+    let server = FakeServer::start(vec![(200, SAYS_DONE)]).await;
+    discovered(&server, model, &["adaptive"], true);
+    let provider = AnthropicProvider {
+        max_tokens: 64_000,
+        ..fake_provider(&server, model)
+    };
+
+    provider
+        .stream(plain_conversation())
+        .collect::<Vec<_>>()
+        .await;
+
+    assert_eq!(server.requests()[0]["max_tokens"], 64_000);
+}
+
+#[tokio::test]
+async fn a_partial_report_sends_disabled_at_off_and_adaptive_at_high() {
+    // GH100 success 5p (#119 review): thinking types without effort levels.
+    let model = "claude-gh119-partial";
+    let server = FakeServer::start(vec![(200, SAYS_DONE), (200, SAYS_DONE)]).await;
+    let server_key = model_cache::server_key("anthropic", &server.base_url);
+    model_cache::modify_at(&model_cache::cache_path(), |cache| {
+        cache.record_success(
+            &server.base_url,
+            &server_key,
+            vec![ModelInfo {
+                id: model.into(),
+                effort: Some(EffortSpec {
+                    thinking: Some(caps(&["adaptive", "disabled"], false)),
+                    ..Default::default()
+                }),
+            }],
+            1,
+        )
+    })
+    .unwrap();
+
+    let off = AnthropicProvider {
+        thinking_shapes: SHAPES_OFF,
+        ..unreported(&server, model, "off")
+    };
+    off.stream(plain_conversation()).collect::<Vec<_>>().await;
+    let high = unreported(&server, model, "high");
+    high.stream(plain_conversation()).collect::<Vec<_>>().await;
+
+    let requests = server.requests();
+    assert_eq!(requests[0]["thinking"], json!({ "type": "disabled" }));
+    assert!(requests[0].get("output_config").is_none());
+    assert_eq!(
+        requests[1]["thinking"],
+        json!({ "type": "adaptive", "display": "summarized" })
+    );
+    assert_eq!(requests[1]["output_config"], json!({ "effort": "high" }));
+    // The report is what's read: an unreported model keeps the connection's.
+    assert_eq!(requests[1]["max_tokens"], ADAPTIVE_MAX_TOKENS);
+}
+
+#[tokio::test]
 async fn a_budget_constraint_is_a_trial_that_puts_max_tokens_back() {
     let model = "claude-gh77-budget-retry";
     let error = r#"{"type":"error","error":{"type":"invalid_request_error","message":"`max_tokens` must be greater than `thinking.budget_tokens`"}}"#;
@@ -1047,6 +1258,47 @@ async fn an_in_stream_error_is_retried_only_when_it_is_a_validation_failure() {
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
     assert!(requests[1].get("output_config").is_none());
+}
+
+#[tokio::test]
+async fn an_error_after_a_held_tool_call_ends_the_turn_without_running_it() {
+    // Review of #120: a held call is output, so a validation error after it
+    // isn't retried (and recorded) as if nothing had come.
+    let sse = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_files\",\"input\":{}}}\n\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"output_config.effort: This model does not support the effort parameter.\"}}\n\n";
+    let model = "claude-gh120-error-after-call";
+    let server = FakeServer::start(vec![(200, sse), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, model);
+
+    let events: Vec<_> = provider.stream(plain_conversation()).collect().await;
+
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(message)] if message.contains("output_config.effort")),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert!(records(&server, model).is_empty());
+}
+
+#[tokio::test]
+async fn a_stream_that_ends_after_a_held_call_shows_what_followed_and_runs_nothing() {
+    // Review of #120: text held after a call isn't lost when the stream ends
+    // early.
+    let sse = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_files\",\"input\":{}}}\n\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Reading.\"}}\n\n";
+    let server = FakeServer::start(vec![(200, sse)]).await;
+    let provider = fake_provider(&server, "claude-gh120-early-end-after-call");
+
+    let events: Vec<_> = provider.stream(plain_conversation()).collect().await;
+
+    assert!(
+        matches!(&events[..], [ProviderEvent::TextDelta(text), ProviderEvent::Error(message)]
+            if text == "Reading." && message.contains("ended early")),
+        "{events:?}"
+    );
 }
 
 // ---- no capability report: every ID alike (#109, GH100 invariant 3) ----

@@ -8,7 +8,10 @@
 //!   Fable): `thinking: {type: "adaptive", display: "summarized"}` with
 //!   `output_config: {effort}`. `display` defaults to `"omitted"` on current
 //!   models, which streams thinking with empty text; summarized is what the
-//!   reasoning view (#80) shows.
+//!   reasoning view (#80) shows. On a model whose report lists `adaptive`,
+//!   `max_tokens` is raised to at least [`ADAPTIVE_MAX_TOKENS`], since the
+//!   thinking counts against it. A model with no report keeps the connection's
+//!   value: servers that cap output lower would reject the raise.
 //! - **Budget-only models** (Haiku 4.5, Sonnet 4.5, Opus 4.5 and older):
 //!   `thinking: {type: "enabled", budget_tokens}`, Low/Medium/High mapped to
 //!   1024/2048/4096 (agreed on #49), with `max_tokens` raised to at least
@@ -68,6 +71,21 @@ pub const ANTHROPIC_THINKING_SHAPES: bool = true;
 /// How far `max_tokens` must stay above a thinking budget, so the reply still
 /// has room after the thinking.
 pub const BUDGET_HEADROOM: u32 = 4096;
+
+/// The least `max_tokens` adaptive thinking is sent with, on a model whose
+/// report lists `adaptive`: the thinking counts against it, and at High and up
+/// it can spend most of the default 8192. Claude Code's default, and below
+/// every adaptive Claude model's output limit; a server that reports a model
+/// as adaptive is trusted to serve that model's limit.
+pub const ADAPTIVE_MAX_TOKENS: u32 = 32_000;
+
+/// Raises the body's `max_tokens` to at least `floor`. A higher value stays.
+pub(crate) fn raise_max_tokens(body: &mut Value, floor: u32) {
+    let max_tokens = body["max_tokens"].as_u64().unwrap_or_default();
+    if max_tokens < u64::from(floor) {
+        body["max_tokens"] = json!(floor);
+    }
+}
 
 /// What discovery learned about a Claude model's thinking (Anthropic's
 /// `GET /v1/models` capabilities).
@@ -305,11 +323,7 @@ impl ClaudeEffort {
             }
             ClaudeEffort::Budget(tokens) => {
                 body["thinking"] = json!({ "type": "enabled", "budget_tokens": tokens });
-                let floor = tokens + BUDGET_HEADROOM;
-                let max_tokens = body["max_tokens"].as_u64().unwrap_or_default();
-                if max_tokens < u64::from(floor) {
-                    body["max_tokens"] = json!(floor);
-                }
+                raise_max_tokens(body, tokens + BUDGET_HEADROOM);
             }
             ClaudeEffort::Disabled => body["thinking"] = json!({ "type": "disabled" }),
         }

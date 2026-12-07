@@ -509,13 +509,16 @@ fn a_level_only_a_thinking_shape_carries_goes_out_unless_the_switch_holds_it() {
         ],
         1,
     );
+    let switched_on = |cache: &ModelCache, conn: &Connection, model: &str| {
+        cache.inspect_query_with_shapes(&ModelQuery::of(conn, model), true)
+    };
     let switched_off = |cache: &ModelCache, conn: &Connection, model: &str| {
         cache.inspect_query_with_shapes(&ModelQuery::of(conn, model), false)
     };
     let mut conn = connection("anthropic", "anthropic", ANTHROPIC, "claude-budget");
     conn.effort = Some("high".into());
 
-    let high = cache.inspect(&conn, "claude-budget");
+    let high = switched_on(&cache, &conn, "claude-budget");
     assert_eq!(high.effective.as_deref(), Some("high"));
     assert!(!high.held_by_switch);
     assert!(!high.unsendable);
@@ -538,7 +541,7 @@ fn a_level_only_a_thinking_shape_carries_goes_out_unless_the_switch_holds_it() {
             value: "high".into(),
         },
     );
-    let medium = stepped.inspect(&conn, "claude-budget");
+    let medium = switched_on(&stepped, &conn, "claude-budget");
     assert_eq!(medium.effective.as_deref(), Some("medium"));
     assert!(!medium.held_by_switch);
     assert!(!medium.level_rejected);
@@ -705,6 +708,40 @@ fn a_partial_report_offers_the_tables_levels_and_keeps_its_thinking() {
     );
     let server = server_key("anthropic", ANTHROPIC);
     assert!(cache.thinking_on(&server, "claude-partial").is_some());
+}
+
+#[test]
+fn a_repeated_id_takes_its_levels_and_thinking_from_whichever_row_reports_them() {
+    // Review of #120: the first row may report only how the model thinks.
+    let mut cache = ModelCache::default();
+    let thinking = crate::claude_thinking::ThinkingCaps {
+        types: vec!["adaptive".into()],
+        takes_effort: true,
+    };
+    cache.record_success(
+        "anthropic",
+        ANTHROPIC,
+        vec![
+            ModelInfo {
+                id: "claude-twice".into(),
+                effort: Some(EffortSpec {
+                    thinking: Some(thinking.clone()),
+                    ..Default::default()
+                }),
+            },
+            ModelInfo {
+                id: "claude-twice".into(),
+                effort: Some(EffortSpec {
+                    levels: Some(vec!["high".into()]),
+                    ..Default::default()
+                }),
+            },
+        ],
+        1,
+    );
+    let discovered = cache.effort_for("anthropic", "anthropic", ANTHROPIC, "claude-twice");
+    assert_eq!(discovered.levels, Some(vec!["high".to_string()]));
+    assert_eq!(discovered.thinking, Some(thinking));
 }
 
 #[test]

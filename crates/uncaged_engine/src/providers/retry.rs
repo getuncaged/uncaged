@@ -417,7 +417,6 @@ fn named_fields<'a>(tokens: &[String], fields: &'a [SentField]) -> Vec<&'a SentF
     specific
 }
 
-/// Whether the text has a word, standing alone.
 /// `text` with every mention of `model` blanked out, where it stands as a
 /// whole ID: not inside a longer one or another word (a model `m` leaves
 /// "argument" alone).

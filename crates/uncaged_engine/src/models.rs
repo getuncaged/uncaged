@@ -675,10 +675,11 @@ fn supported_keys(capability: &Value) -> Vec<String> {
 /// A Claude model's effort from its `capabilities`: the levels it offers, and
 /// how it thinks (#77). A budget-only model offers Low/Medium/High, which map
 /// to thinking budgets; a model that can turn thinking off offers Off too
-/// ([`ThinkingCaps::offered_levels`]). `None` when the response doesn't say
-/// enough for the levels (no `effort` capability, as on an older API version,
-/// or one that lists no levels, on a model that isn't budget-only), so the
-/// built-in table applies.
+/// ([`ThinkingCaps::offered_levels`]). A report of thinking types is kept
+/// without effort levels: a budget-only model still offers its budgets, and
+/// any other keeps `levels: None`, so the built-in table supplies them. `None`
+/// when the response reports neither (no `thinking` or `effort` capability,
+/// as on an older API version).
 fn anthropic_effort(capabilities: &Value) -> Option<EffortSpec> {
     let reported = anthropic_effort_levels(&capabilities["effort"]);
     let takes_effort = reported.as_ref().is_some_and(|levels| !levels.is_empty());

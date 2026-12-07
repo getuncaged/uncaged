@@ -198,8 +198,8 @@ fn claude_effort(
             .is_some()
     {
         tracing::debug!(
-            "uncaged: not sending effort to {model}: it takes {level} only in a thinking shape \
-             that isn't sent yet"
+            "uncaged: not sending effort to {model}: it takes {level} only in a thinking shape, \
+             and those are switched off (ANTHROPIC_THINKING_SHAPES)"
         );
     }
     chosen

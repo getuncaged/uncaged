@@ -1,6 +1,7 @@
 //! Anthropic Messages API provider (streaming, with tool use).
 
 use std::collections::HashMap;
+use std::mem;
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -13,7 +14,7 @@ use super::{
     Provider, ProviderEvent, StreamEnd, claude_effort, error_kind, next_turn, replay_fallback,
     with_note,
 };
-use crate::claude_thinking::ClaudeEffort;
+use crate::claude_thinking::{ADAPTIVE_MAX_TOKENS, ClaudeEffort, ThinkingMode, raise_max_tokens};
 use crate::effort::{self, ModelControls, RequestEffort, WithheldInputs};
 use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg};
@@ -83,6 +84,19 @@ impl AnthropicProvider {
         });
         if let Some(effort) = effort {
             effort.insert_without(&mut body, &omissions.fields);
+            // Only on a model reported adaptive: with no report, adaptive is
+            // tried on every ID, and a server capping output lower would
+            // reject the raise with a 400 no shape answers.
+            if matches!(effort, ClaudeEffort::Adaptive(_))
+                && matches!(
+                    ThinkingMode::of(
+                        model_cache::claude_thinking(&self.base_url, &self.model).as_ref()
+                    ),
+                    ThinkingMode::Adaptive { .. }
+                )
+            {
+                raise_max_tokens(&mut body, ADAPTIVE_MAX_TOKENS);
+            }
         }
         body
     }
@@ -230,22 +244,28 @@ impl AnthropicProvider {
         let mut decoder = SseDecoder::new();
         let mut stream = StreamState::new(self.origin());
         let mut bytes = response.bytes_stream();
-        let mut emitted = false;
         while let Some(chunk) = bytes.next().await {
-            let chunk = chunk?;
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    for event in stream.take_held_without_calls().0 {
+                        let _ = tx.unbounded_send(event);
+                    }
+                    return Err(err.into());
+                }
+            };
             for payload in decoder.push(&chunk) {
                 let Ok(event) = serde_json::from_str::<Value>(&payload) else {
                     continue;
                 };
                 let mut events = Vec::new();
                 let finished = stream.on_event(&event, &mut events)?;
-                emitted |= !events.is_empty();
                 for event in events {
                     let _ = tx.unbounded_send(event);
                 }
                 if let Some((kind, message)) = stream.error.take() {
                     // Once output has started, an error ends the turn.
-                    if emitted {
+                    if stream.started {
                         anyhow::bail!("{message}");
                     }
                     return Ok(StreamEnd::Rejected {
@@ -261,6 +281,9 @@ impl AnthropicProvider {
             }
         }
         // Only `message_stop` completes a message (product invariant 6c).
+        for event in stream.take_held_without_calls().0 {
+            let _ = tx.unbounded_send(event);
+        }
         anyhow::bail!("the Anthropic stream ended early, before the message was complete")
     }
 }
@@ -273,13 +296,24 @@ struct StreamState {
     blocks: HashMap<i64, Block>,
     /// An `error` event arrived: its type and message.
     error: Option<(Option<String>, String)>,
+    /// The first finished tool call and every event after it, in order, held
+    /// until `message_stop`: only then is it known whether the reply was cut
+    /// off ([`Self::stop_reason`]). Holding what follows the call too keeps
+    /// each thinking block in its place among the calls.
+    held: Vec<ProviderEvent>,
+    /// Whether the reply has produced anything, held or not: after that, an
+    /// error ends the turn instead of being retried.
+    started: bool,
+    /// Why the reply stopped, from `message_delta`.
+    stop_reason: Option<String>,
 }
 
 /// A content block in progress.
 enum Block {
     /// Streamed `tool_use` input JSON.
     ToolUse(ToolAccum),
-    /// A `thinking` block. Its text streams out as it arrives; the signature
+    /// A `thinking` block. Its text streams out as it arrives (or is held,
+    /// after a tool call: [`StreamState::held`]); the signature
     /// arrives (in one or more `signature_delta`s) just before it stops.
     Thinking { signature: String },
     /// A `redacted_thinking` block: it arrives whole in its start event.
@@ -292,12 +326,66 @@ impl StreamState {
             origin,
             blocks: HashMap::new(),
             error: None,
+            held: Vec::new(),
+            started: false,
+            stop_reason: None,
         }
     }
 
-    /// Handles one stream event, adding what it produced to `out`. Returns
-    /// whether the message is complete.
+    /// Handles one stream event, adding what it produced to `out`, or holding
+    /// it from the first tool call on ([`Self::held`]). Returns whether the
+    /// message is complete.
     fn on_event(&mut self, event: &Value, out: &mut Vec<ProviderEvent>) -> anyhow::Result<bool> {
+        let mut raised = Vec::new();
+        let finished = self.raise(event, &mut raised)?;
+        self.started |= !raised.is_empty();
+        for event in raised {
+            if self.held.is_empty() && !matches!(event, ProviderEvent::ToolCall { .. }) {
+                out.push(event);
+            } else {
+                self.held.push(event);
+            }
+        }
+        if !finished {
+            return Ok(false);
+        }
+        let cut_off = self.stop_reason.as_deref() == Some("max_tokens");
+        if self.error.is_none() && !cut_off {
+            out.extend(mem::take(&mut self.held));
+            out.push(ProviderEvent::Done);
+            return Ok(true);
+        }
+        // The turn ends with an error: show what came, but run no call. One
+        // cut off by the limit has partial input.
+        let (rest, dropped) = self.take_held_without_calls();
+        out.extend(rest);
+        if self.error.is_none() {
+            out.push(ProviderEvent::Error(cut_off_message(dropped)));
+        }
+        Ok(true)
+    }
+
+    /// For a reply that ends in an error: the held events without the tool
+    /// calls, which aren't run, and how many calls were dropped.
+    fn take_held_without_calls(&mut self) -> (Vec<ProviderEvent>, usize) {
+        let mut rest = Vec::new();
+        let mut dropped = 0;
+        for event in mem::take(&mut self.held) {
+            match event {
+                ProviderEvent::ToolCall { .. } => dropped += 1,
+                ProviderEvent::TextDelta(_)
+                | ProviderEvent::ReasoningDelta(_)
+                | ProviderEvent::ReasoningEnd(_)
+                | ProviderEvent::Done
+                | ProviderEvent::Error(_) => rest.push(event),
+            }
+        }
+        (rest, dropped)
+    }
+
+    /// Raises one stream event into `out`. Returns whether the message is
+    /// complete (`message_stop`, or an `error` in [`Self::error`]).
+    fn raise(&mut self, event: &Value, out: &mut Vec<ProviderEvent>) -> anyhow::Result<bool> {
         let index = event.get("index").and_then(Value::as_i64).unwrap_or(0);
         let str_field = |value: Option<&Value>, key: &str| {
             value
@@ -410,10 +498,16 @@ impl StreamState {
                 }
                 None => {}
             },
-            Some("message_stop") => {
-                out.push(ProviderEvent::Done);
-                return Ok(true);
+            Some("message_delta") => {
+                if let Some(reason) = event
+                    .get("delta")
+                    .and_then(|delta| delta.get("stop_reason"))
+                    .and_then(Value::as_str)
+                {
+                    self.stop_reason = Some(reason.to_string());
+                }
             }
+            Some("message_stop") => return Ok(true),
             Some("error") => {
                 let error = event.get("error");
                 let message = error
@@ -431,6 +525,20 @@ impl StreamState {
         }
         Ok(false)
     }
+}
+
+/// What the user is told when a reply hit `max_tokens`, having dropped
+/// `dropped_calls` tool calls.
+fn cut_off_message(dropped_calls: usize) -> String {
+    let not_run = match dropped_calls {
+        0 => "",
+        1 => ", so its tool call wasn't run",
+        2.. => ", so its tool calls weren't run",
+    };
+    format!(
+        "The reply hit its output limit (max_tokens) before it finished{not_run}. Try again, \
+         or choose a lower effort level."
+    )
 }
 
 struct ToolAccum {

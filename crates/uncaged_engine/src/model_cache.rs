@@ -377,13 +377,18 @@ impl ModelCache {
     ) -> DiscoveredEffort {
         let server = server_key(wire, base_url);
         let model = model.trim();
-        let spec = self
-            .entry(id, &server)
-            .and_then(|entry| entry.models.iter().find(|info| info.id == model))
-            .and_then(|info| info.effort.as_ref());
+        // The first row for the model that reports each, as in
+        // [`Self::thinking_on`]: a listing can repeat an ID.
+        let specs = || {
+            self.entry(id, &server)
+                .into_iter()
+                .flat_map(|entry| entry.models.iter())
+                .filter(|info| info.id == model)
+                .filter_map(|info| info.effort.as_ref())
+        };
         DiscoveredEffort {
-            levels: spec.and_then(|spec| spec.levels.clone()),
-            thinking: spec.and_then(|spec| spec.thinking.clone()),
+            levels: specs().find_map(|spec| spec.levels.clone()),
+            thinking: specs().find_map(|spec| spec.thinking.clone()),
             // Set where the levels are known ([`Self::inspect`]).
             rejected: false,
         }
