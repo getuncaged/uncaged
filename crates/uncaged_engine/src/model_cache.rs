@@ -191,6 +191,23 @@ pub struct ModelQuery<'a> {
     pub controls: ModelControls,
 }
 
+impl<'a> ModelQuery<'a> {
+    /// `model` on the saved `conn`.
+    pub fn of(conn: &'a Connection, model: &'a str) -> Self {
+        ModelQuery {
+            id: &conn.id,
+            preset: &conn.preset,
+            wire: &conn.wire,
+            base_url: &conn.base_url,
+            model,
+            saved: conn.effort.as_deref(),
+            manual: &conn.effort_levels,
+            style: conn.effort_style,
+            controls: conn.controls_for(model),
+        }
+    }
+}
+
 /// One model of a connection, as the editor inspects it and the picker
 /// shows it (GH100 part 5).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -360,13 +377,18 @@ impl ModelCache {
     ) -> DiscoveredEffort {
         let server = server_key(wire, base_url);
         let model = model.trim();
-        let spec = self
-            .entry(id, &server)
-            .and_then(|entry| entry.models.iter().find(|info| info.id == model))
-            .and_then(|info| info.effort.as_ref());
+        // The first row for the model that reports each, as in
+        // [`Self::thinking_on`]: a listing can repeat an ID.
+        let specs = || {
+            self.entry(id, &server)
+                .into_iter()
+                .flat_map(|entry| entry.models.iter())
+                .filter(|info| info.id == model)
+                .filter_map(|info| info.effort.as_ref())
+        };
         DiscoveredEffort {
-            levels: spec.and_then(|spec| spec.levels.clone()),
-            thinking: spec.and_then(|spec| spec.thinking.clone()),
+            levels: specs().find_map(|spec| spec.levels.clone()),
+            thinking: specs().find_map(|spec| spec.thinking.clone()),
             // Set where the levels are known ([`Self::inspect`]).
             rejected: false,
         }
@@ -431,21 +453,17 @@ impl ModelCache {
 
     /// `model` on `conn`, as the editor's model inspector shows it.
     pub fn inspect(&self, conn: &Connection, model: &str) -> ModelEffort {
-        self.inspect_query(&ModelQuery {
-            id: &conn.id,
-            preset: &conn.preset,
-            wire: &conn.wire,
-            base_url: &conn.base_url,
-            model,
-            saved: conn.effort.as_deref(),
-            manual: &conn.effort_levels,
-            style: conn.effort_style,
-            controls: conn.controls_for(model),
-        })
+        self.inspect_query(&ModelQuery::of(conn, model))
     }
 
     /// A model of a connection as it stands in the editor, saved or not.
     pub fn inspect_query(&self, query: &ModelQuery) -> ModelEffort {
+        self.inspect_query_with_shapes(query, ANTHROPIC_THINKING_SHAPES)
+    }
+
+    /// As [`Self::inspect_query`], with the Anthropic thinking shapes switched
+    /// on or off ([`ANTHROPIC_THINKING_SHAPES`] outside tests).
+    fn inspect_query_with_shapes(&self, query: &ModelQuery, thinking_shapes: bool) -> ModelEffort {
         let model = query.model.trim();
         let style = EffortStyle::resolve(query.style, query.preset, query.wire);
         let discovered = self.effort_for(query.id, query.wire, query.base_url, model);
@@ -497,7 +515,7 @@ impl ModelCache {
                 claude_thinking::held_by_switch(
                     level,
                     mode,
-                    ANTHROPIC_THINKING_SHAPES,
+                    thinking_shapes,
                     &ruled_out.shapes,
                     &ruled_out.fields,
                 )

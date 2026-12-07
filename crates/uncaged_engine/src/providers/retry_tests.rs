@@ -358,6 +358,49 @@ fn an_unknown_field_that_was_sent_is_rejected_by_its_path() {
 }
 
 #[test]
+fn a_field_named_in_camel_case_is_the_field_sent() {
+    // xAI, checked live (#118 review): the parameter in camelCase, after the
+    // model's dotted ID.
+    let model = "grok-4.20-0309-non-reasoning";
+    let xai = json!({
+        "code": "invalid-argument",
+        "error": format!("Model {model} does not support parameter reasoningEffort."),
+    })
+    .to_string();
+    assert_eq!(
+        classify(Wire::ChatCompletions, &xai, &chat_sent(), model),
+        field("reasoning_effort")
+    );
+}
+
+#[test]
+fn a_camel_case_name_counts_only_as_the_errors_one_name() {
+    // #120 review: next to another name or a structured path, it could be
+    // what the other field conflicts with. These classify as before.
+    let with_param = json!({"error": {
+        "message": "`tool_choice` is not supported with `reasoningEffort`",
+        "type": "invalid_request_error",
+        "param": "tool_choice",
+        "code": "unsupported_parameter",
+    }})
+    .to_string();
+    assert_eq!(chat(&with_param), Classified::Unrelated);
+    assert_eq!(
+        chat(&openai_error(
+            "Parameter 'tools' is not supported with 'reasoningEffort'."
+        )),
+        Classified::Unnamed
+    );
+    assert_eq!(
+        anthropic(
+            ClaudeEffortFor::Budget,
+            &anthropic_error("Unsupported configuration: `maxTokens` must exceed `budgetTokens`"),
+        ),
+        Classified::Unnamed
+    );
+}
+
+#[test]
 fn only_identifiers_name_fields_and_ambiguous_names_are_unnamed() {
     // `reasoning` is both the object and `messages[].reasoning`.
     let both = object_sent(&["messages[].reasoning"]);
@@ -753,6 +796,42 @@ fn the_model_id_is_left_out_only_when_reading_a_thinking_type() {
             &anthropic_sent(ClaudeEffortFor::Adaptive),
             "claude-x"
         ),
+        Classified::ShapeRejected(EffortShape::AdaptiveThinking)
+    );
+}
+
+#[test]
+fn a_field_under_the_adaptive_tag_is_that_field_not_a_refused_type() {
+    // #110 review: with the shapes on, a server that says `display` under its
+    // union tag is unsupported has rejected `display`, not adaptive thinking.
+    for message in [
+        "thinking.adaptive.display: Extra inputs are not permitted",
+        "thinking.adaptive.display: unsupported field",
+        "thinking.adaptive.display is not supported",
+    ] {
+        assert_eq!(
+            anthropic(ClaudeEffortFor::Adaptive, &anthropic_error(message)),
+            field("thinking.display"),
+            "{message}"
+        );
+    }
+    // The tag on its own or on the type field, or the type as a word, still
+    // names the type.
+    for message in [
+        "thinking.adaptive: not supported for this model",
+        "thinking.adaptive.type: unsupported value for this model",
+        "thinking type adaptive is not supported for this model.",
+    ] {
+        assert_eq!(
+            anthropic(ClaudeEffortFor::Adaptive, &anthropic_error(message)),
+            Classified::ShapeRejected(EffortShape::AdaptiveThinking),
+            "{message}"
+        );
+    }
+    // Elsewhere in a path, the word is a name, such as a tool's property.
+    let tool = "tools.0.input_schema.properties.adaptive.type: unsupported value 'integer64'";
+    assert_ne!(
+        anthropic(ClaudeEffortFor::Adaptive, &anthropic_error(tool)),
         Classified::ShapeRejected(EffortShape::AdaptiveThinking)
     );
 }

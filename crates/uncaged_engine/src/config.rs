@@ -17,8 +17,11 @@
 //!
 //! Effort: on the HTTP providers, `effort_choice` is the level to edit by hand.
 //! `effort` is written for earlier versions, and is read as the choice only
-//! when `effort_choice` is absent or empty. To send no effort (Default), remove
-//! both fields.
+//! when `effort_choice` is absent or empty. To send no effort (Default), choose
+//! Default in the app, or set `effort_choice` to `""` and remove `effort`.
+//! Removing every effort field isn't enough: a file with none of them gets the
+//! connection's saved choice written back on the next launch
+//! ([`crate::connections::refresh_projection`]).
 
 use std::path::PathBuf;
 use std::sync::RwLock;

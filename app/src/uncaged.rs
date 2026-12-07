@@ -73,8 +73,8 @@ pub struct ConnectionView {
 /// Why nothing goes out for the level in effect, though the model has levels.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unsent {
-    /// The model takes the level only as thinking, which isn't sent yet (the Anthropic
-    /// thinking-shapes switch, GH100 invariant 20).
+    /// The model takes the level only as thinking, which isn't sent while the Anthropic
+    /// thinking-shapes switch is off (GH100 invariant 20; on since #110).
     HeldBySwitch(String),
     /// The server refused every way of sending the level, though other levels still go
     /// out.
@@ -140,7 +140,7 @@ impl EffortView {
 
     /// Whether no effort parameter goes out for the chosen level: the user chose **Don't
     /// send**, the server rejected every way of sending one (GH100 invariants 16 and
-    /// 18a), or the model takes it only as thinking, which isn't sent yet. The picker then
+    /// 18a), or the model takes it only as thinking, which the switch holds back. The picker then
     /// names no level as sent.
     pub fn nothing_sent(&self) -> bool {
         self.dont_send || self.rejected || self.unsent.is_some()
