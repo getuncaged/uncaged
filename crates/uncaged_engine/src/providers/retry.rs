@@ -605,7 +605,9 @@ pub(crate) fn classify(wire: Wire, body: &str, sent: &SentRequest, model: &str) 
     }
 
     // 6. A field that was sent, with a reason.
-    if let Some(path) = unsupported_field(&doc, &text, &named, &fields) {
+    if let Some(path) = unsupported_field(&doc, &text, &named, &fields)
+        .or_else(|| camel_case_field(&doc, &text, &tokens, &fields, model))
+    {
         return Classified::UnsupportedField { path };
     }
 
@@ -760,6 +762,41 @@ fn invalid_value_or_shape(
         [field] if Some(field.path.as_str()) == level_path => value_at(&field.path),
         [field] if covers(&field.path, level_path?) => value_at(level_path?),
         [field] => value_at(&field.path),
+        _ => None,
+    }
+}
+
+/// A sent field named in camelCase, as xAI names them ("Model … does not
+/// support parameter reasoningEffort" for `reasoning_effort`). Read only when
+/// it is the error's one name besides the model and nothing structured says
+/// where the problem is; such an error then classifies as the same text with
+/// the snake_case name does in [`unsupported_field`].
+fn camel_case_field(
+    doc: &ErrorDoc,
+    text: &str,
+    tokens: &[String],
+    fields: &[SentField],
+    model: &str,
+) -> Option<String> {
+    if !doc.details.is_empty() || doc.param.is_some() || !has_any(text, UNSUPPORTED_REASONS) {
+        return None;
+    }
+    let model = normalize_path(model);
+    let others: Vec<&String> = tokens.iter().filter(|token| **token != model).collect();
+    let [token] = others.as_slice() else {
+        return None;
+    };
+    let named: Vec<&SentField> = fields
+        .iter()
+        .filter(|field| {
+            field
+                .aliases
+                .iter()
+                .any(|alias| alias.contains('_') && **token == alias.replace('_', ""))
+        })
+        .collect();
+    match named.as_slice() {
+        [field] => Some(field.path.clone()),
         _ => None,
     }
 }

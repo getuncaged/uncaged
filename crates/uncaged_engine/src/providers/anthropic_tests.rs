@@ -484,9 +484,8 @@ data: {"type":"message_stop"}
     );
 }
 
-/// A reply stopped by `max_tokens`, in the order Anthropic streams it: the
-/// cut-off block still gets its `content_block_stop`, before `message_delta`
-/// says why.
+/// A reply stopped by `max_tokens`: `blocks`, then `message_delta` saying
+/// why, then `message_stop`.
 fn cut_off_by_max_tokens(blocks: &str) -> String {
     format!(
         "{blocks}data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":8192}}}}\ndata: {{\"type\":\"message_stop\"}}\n"
@@ -509,6 +508,41 @@ data: {"type":"content_block_stop","index":0}
             "chunk {chunk}: {events:?}"
         );
     }
+}
+
+#[test]
+fn a_tool_call_cut_off_without_its_block_stop_is_counted_and_not_run() {
+    // As the API streams it (checked live, #120): the cut-off block gets no
+    // `content_block_stop`.
+    let sse = cut_off_by_max_tokens(
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"run_shell_command","input":{}}}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"cat > notes"}}
+"#,
+    );
+    let events = parse(&sse, sse.len());
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(message)]
+            if message.contains("tool call wasn't run")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn thinking_cut_off_without_its_block_stop_still_ends() {
+    let sse = cut_off_by_max_tokens(
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me think about"}}
+"#,
+    );
+    let events = parse(&sse, sse.len());
+    assert!(
+        matches!(&events[..], [
+            ProviderEvent::ReasoningDelta(_),
+            ProviderEvent::ReasoningEnd(None),
+            ProviderEvent::Error(message),
+        ] if message.contains("output limit") && !message.contains("wasn't run")),
+        "{events:?}"
+    );
 }
 
 #[test]

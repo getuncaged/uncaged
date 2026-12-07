@@ -358,6 +358,49 @@ fn an_unknown_field_that_was_sent_is_rejected_by_its_path() {
 }
 
 #[test]
+fn a_field_named_in_camel_case_is_the_field_sent() {
+    // xAI, checked live (#118 review): the parameter in camelCase, after the
+    // model's dotted ID.
+    let model = "grok-4.20-0309-non-reasoning";
+    let xai = json!({
+        "code": "invalid-argument",
+        "error": format!("Model {model} does not support parameter reasoningEffort."),
+    })
+    .to_string();
+    assert_eq!(
+        classify(Wire::ChatCompletions, &xai, &chat_sent(), model),
+        field("reasoning_effort")
+    );
+}
+
+#[test]
+fn a_camel_case_name_counts_only_as_the_errors_one_name() {
+    // #120 review: next to another name or a structured path, it could be
+    // what the other field conflicts with. These classify as before.
+    let with_param = json!({"error": {
+        "message": "`tool_choice` is not supported with `reasoningEffort`",
+        "type": "invalid_request_error",
+        "param": "tool_choice",
+        "code": "unsupported_parameter",
+    }})
+    .to_string();
+    assert_eq!(chat(&with_param), Classified::Unrelated);
+    assert_eq!(
+        chat(&openai_error(
+            "Parameter 'tools' is not supported with 'reasoningEffort'."
+        )),
+        Classified::Unnamed
+    );
+    assert_eq!(
+        anthropic(
+            ClaudeEffortFor::Budget,
+            &anthropic_error("Unsupported configuration: `maxTokens` must exceed `budgetTokens`"),
+        ),
+        Classified::Unnamed
+    );
+}
+
+#[test]
 fn only_identifiers_name_fields_and_ambiguous_names_are_unnamed() {
     // `reasoning` is both the object and `messages[].reasoning`.
     let both = object_sent(&["messages[].reasoning"]);

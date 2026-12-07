@@ -366,7 +366,10 @@ impl StreamState {
     }
 
     /// For a reply that ends in an error: the held events without the tool
-    /// calls, which aren't run, and how many calls were dropped.
+    /// calls, which aren't run, and how many calls were dropped. Blocks still
+    /// open are closed too: a block cut off by `max_tokens` gets no
+    /// `content_block_stop`. An open thinking block ends without replay data,
+    /// and an open tool call is dropped.
     fn take_held_without_calls(&mut self) -> (Vec<ProviderEvent>, usize) {
         let mut rest = Vec::new();
         let mut dropped = 0;
@@ -378,6 +381,20 @@ impl StreamState {
                 | ProviderEvent::ReasoningEnd(_)
                 | ProviderEvent::Done
                 | ProviderEvent::Error(_) => rest.push(event),
+            }
+        }
+        let mut open: Vec<_> = self.blocks.drain().collect();
+        open.sort_by_key(|(index, _)| *index);
+        for (_, block) in open {
+            match block {
+                Block::ToolUse(_) => dropped += 1,
+                // Only once output has started: before, the request may be
+                // retried, and nothing of this reply was shown.
+                Block::Thinking { .. } | Block::RedactedThinking { .. } => {
+                    if self.started {
+                        rest.push(ProviderEvent::ReasoningEnd(None));
+                    }
+                }
             }
         }
         (rest, dropped)
