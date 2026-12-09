@@ -3,6 +3,7 @@ mod convert_from;
 mod convert_to;
 mod r#impl;
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -111,6 +112,10 @@ pub struct ConversationData {
     pub forked_from_conversation_token: Option<ServerConversationToken>,
     pub ambient_agent_task_id: Option<AmbientAgentTaskId>,
     pub existing_suggestions: Option<Suggestions>,
+    /// Every directory the conversation has been in
+    /// ([`AIConversation::saved_directories`]), ended subtasks included:
+    /// `tasks` holds only the active ones.
+    pub directories: BTreeSet<String>,
 }
 
 impl RequestParams {
@@ -172,14 +177,20 @@ impl RequestParams {
                 .collect();
 
             // If file-based MCP servers are enabled, add active servers in scope of
-            // the user's current working directory
-            if let Some(cwd) = session_context.current_working_directory() {
-                active_servers.extend(
-                    templatable_manager
-                        .get_active_file_based_servers(Path::new(cwd), app)
-                        .values(),
+            // the user's current working directory, and of every directory the
+            // conversation has been in. A `cd` (the agent's own included) then
+            // drops none of the servers the conversation was offered, so the
+            // tools offered, which providers bind earlier turns to, stay the
+            // same (#122).
+            let mut directories = conversation.directories.clone();
+            directories.extend(session_context.current_working_directory().clone());
+            let mut file_based_servers = HashMap::new();
+            for directory in directories {
+                file_based_servers.extend(
+                    templatable_manager.get_active_file_based_servers(Path::new(&directory), app),
                 );
             }
+            active_servers.extend(file_based_servers.into_values());
 
             // Include any ephemeral MCP servers started via the Uncaged CLI.
             active_servers.extend(
@@ -313,3 +324,41 @@ impl RequestParams {
         }
     }
 }
+
+/// Every directory the conversation has been in, as saved with the messages
+/// of `tasks`: the local engine saves the terminal's working directory with
+/// each user turn and each tool result it records, and with the system
+/// queries it saves (Warp's server saves others, such as a hand-off's, whose
+/// context the engine doesn't use).
+pub(crate) fn conversation_directories<'a>(
+    tasks: impl IntoIterator<Item = &'a uncaged_agent_api::Task>,
+) -> BTreeSet<String> {
+    use uncaged_agent_api::message::system_query::Type as S;
+    use uncaged_agent_api::message::Message;
+    tasks
+        .into_iter()
+        .flat_map(|task| &task.messages)
+        .filter_map(|message| match message.message.as_ref()? {
+            Message::UserQuery(query) => query.context.as_ref(),
+            Message::SystemQuery(query) => match query.r#type.as_ref()? {
+                S::CreateNewProject(_)
+                | S::CloneRepository(_)
+                | S::SummarizeConversation(_)
+                | S::ResumeConversation(_) => query.context.as_ref(),
+                S::AutoCodeDiff(_)
+                | S::GeneratePassiveSuggestions(_)
+                | S::FetchReviewComments(_)
+                | S::HandoffRehydration(_) => None,
+            },
+            Message::ToolCallResult(result) => result.context.as_ref(),
+            _ => None,
+        })
+        .filter_map(|context| context.directory.as_ref())
+        .map(|directory| directory.pwd.clone())
+        .filter(|pwd| !pwd.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "api_tests.rs"]
+mod tests;

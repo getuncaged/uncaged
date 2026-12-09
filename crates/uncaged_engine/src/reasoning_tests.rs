@@ -62,8 +62,6 @@ fn the_origin_ignores_a_trailing_slash_and_nothing_else() {
     let block = Reasoning {
         text: String::new(),
         replay: replay(ReasoningPayload::AnthropicRedactedThinking { data: "d".into() }),
-        after_tool_uses: 0,
-        after_text: false,
     };
     let same = ReasoningOrigin::new(
         ReasoningWire::Anthropic,

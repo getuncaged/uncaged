@@ -1605,6 +1605,7 @@ impl BlocklistAIController {
             let conversation_data = api::ConversationData {
                 id: conversation_id,
                 tasks: conversation.compute_active_tasks(),
+                directories: conversation.saved_directories(),
                 server_conversation_token: conversation.server_conversation_token().cloned(),
                 forked_from_conversation_token: conversation
                     .forked_from_server_conversation_token()
@@ -1625,6 +1626,7 @@ impl BlocklistAIController {
             let conversation_data = api::ConversationData {
                 id: conversation_id,
                 tasks: vec![],
+                directories: Default::default(),
                 server_conversation_token: None,
                 forked_from_conversation_token: None,
                 // Do not tie passive suggestion requests to the cloud agent task, since they are
@@ -1801,6 +1803,7 @@ impl BlocklistAIController {
             conversation_server_token,
             conversation_forked_from_token,
             active_tasks,
+            directories,
             parent_agent_id,
             agent_name,
         ) = {
@@ -1823,6 +1826,7 @@ impl BlocklistAIController {
                     .forked_from_server_conversation_token()
                     .cloned(),
                 active_tasks,
+                conversation.saved_directories(),
                 conversation.parent_agent_id().map(str::to_string),
                 conversation.agent_name().map(str::to_string),
             )
@@ -1859,6 +1863,7 @@ impl BlocklistAIController {
         let conversation_data = api::ConversationData {
             id: conversation_id,
             tasks: active_tasks,
+            directories,
             server_conversation_token: conversation_server_token,
             forked_from_conversation_token: conversation_forked_from_token,
             ambient_agent_task_id: self.ambient_agent_task_id,

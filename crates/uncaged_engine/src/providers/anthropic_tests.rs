@@ -7,7 +7,9 @@ use crate::claude_thinking::{
 };
 use crate::effort::RequestEffort;
 use crate::effort_style::EffortStyle;
-use crate::model::{Conversation, NeutralMsg, ToolResult, ToolSpec, ToolUse};
+use crate::model::{
+    AssistantPart, AssistantTurn, Conversation, NeutralMsg, ToolResult, ToolSpec, ToolUse,
+};
 use crate::model_cache::{self, EffortSpec, ModelInfo};
 use crate::providers::fake_server::FakeServer;
 use crate::providers::retry::Omissions;
@@ -314,15 +316,14 @@ fn origin() -> ReasoningOrigin {
 fn tool_ids_from_other_providers_are_made_valid_and_still_pair() {
     let messages = vec![
         NeutralMsg::User("list files".into()),
-        NeutralMsg::Assistant {
-            text: None,
-            tool_uses: vec![ToolUse {
+        NeutralMsg::Assistant(AssistantTurn::new(
+            None,
+            vec![ToolUse {
                 id: "run_shell_command:1".into(),
                 name: "run_shell_command".into(),
                 input: json!({ "command": "ls" }),
             }],
-            reasoning: Vec::new(),
-        },
+        )),
         NeutralMsg::ToolResults(vec![ToolResult {
             id: "run_shell_command:1".into(),
             content: "a.txt".into(),
@@ -632,13 +633,11 @@ fn a_reply_cut_off_after_its_calls_keeps_its_thinking_and_runs_none() {
     );
 }
 
-fn block(text: &str, replay: Option<ReasoningReplay>, after_tool_uses: usize) -> Reasoning {
-    Reasoning {
+fn block(text: &str, replay: Option<ReasoningReplay>) -> AssistantPart {
+    AssistantPart::Reasoning(Reasoning {
         text: text.into(),
         replay: replay.unwrap(),
-        after_tool_uses,
-        after_text: false,
-    }
+    })
 }
 
 fn call(id: &str) -> ToolUse {
@@ -657,14 +656,14 @@ fn result(id: &str) -> ToolResult {
     }
 }
 
-fn tool_turn(reasoning: Vec<Reasoning>) -> Vec<NeutralMsg> {
+/// A turn of `reasoning`, then text, then a tool call.
+fn tool_turn(reasoning: Vec<AssistantPart>) -> Vec<NeutralMsg> {
+    let mut parts = reasoning;
+    parts.push(AssistantPart::Text("Listing.".into()));
+    parts.push(AssistantPart::ToolUse(call("toolu_1")));
     vec![
         NeutralMsg::User("list files".into()),
-        NeutralMsg::Assistant {
-            text: Some("Listing.".into()),
-            tool_uses: vec![call("toolu_1")],
-            reasoning,
-        },
+        NeutralMsg::Assistant(AssistantTurn { parts }),
         NeutralMsg::ToolResults(vec![result("toolu_1")]),
     ]
 }
@@ -675,9 +674,8 @@ fn a_tool_turn_sends_its_thinking_back_unchanged_and_first() {
         block(
             "I should list the files – naïvely.",
             thinking("EqQBCgIYAhIM1gbcDa9GJwZA"),
-            0,
         ),
-        block("", redacted("EmwKAhgBEgy3va3pzix/LafPsn4a"), 0),
+        block("", redacted("EmwKAhgBEgy3va3pzix/LafPsn4a")),
     ]);
 
     let built = build_messages(&messages, &origin(), &Omissions::default());
@@ -705,27 +703,8 @@ fn a_tool_turn_sends_its_thinking_back_unchanged_and_first() {
     );
 }
 
-#[test]
-fn thinking_between_tool_calls_and_after_text_keeps_its_place() {
-    let mut after_text = block("progress", thinking("sig-2"), 0);
-    after_text.after_text = true;
-    let messages = vec![
-        NeutralMsg::User("go".into()),
-        NeutralMsg::Assistant {
-            text: Some("Looking.".into()),
-            tool_uses: vec![call("toolu_1"), call("toolu_2")],
-            reasoning: vec![
-                block("first", thinking("sig-1"), 0),
-                after_text,
-                block("between", thinking("sig-3"), 1),
-            ],
-        },
-        NeutralMsg::ToolResults(vec![result("toolu_1"), result("toolu_2")]),
-    ];
-
-    let built = build_messages(&messages, &origin(), &Omissions::default());
-
-    let order: Vec<_> = built[1]["content"]
+fn block_order(built: &Value) -> Vec<String> {
+    built["content"]
         .as_array()
         .unwrap()
         .iter()
@@ -738,16 +717,88 @@ fn thinking_between_tool_calls_and_after_text_keeps_its_place() {
                 .unwrap()
                 .to_string()
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn thinking_between_tool_calls_and_after_text_keeps_its_place() {
+    let messages = vec![
+        NeutralMsg::User("go".into()),
+        NeutralMsg::Assistant(AssistantTurn {
+            parts: vec![
+                block("first", thinking("sig-1")),
+                AssistantPart::Text("Looking.".into()),
+                block("progress", thinking("sig-2")),
+                AssistantPart::ToolUse(call("toolu_1")),
+                block("between", thinking("sig-3")),
+                AssistantPart::ToolUse(call("toolu_2")),
+            ],
+        }),
+        NeutralMsg::ToolResults(vec![result("toolu_1"), result("toolu_2")]),
+    ];
+
+    let built = build_messages(&messages, &origin(), &Omissions::default());
+
     assert_eq!(
-        order,
+        block_order(&built[1]),
         ["sig-1", "Looking.", "sig-2", "toolu_1", "sig-3", "toolu_2"]
     );
 }
 
 #[test]
+fn text_after_a_tool_call_stays_after_it() {
+    // #122: a reply streamed as thinking, text, tool call, thinking, text
+    // goes back in that order, or the turn the model signed changes on the
+    // next request.
+    let messages = vec![
+        NeutralMsg::User("go".into()),
+        NeutralMsg::Assistant(AssistantTurn {
+            parts: vec![
+                block("first", thinking("sig-0")),
+                AssistantPart::Text("First.".into()),
+                AssistantPart::ToolUse(call("toolu_1")),
+                block("then", thinking("sig-1")),
+                AssistantPart::Text("Then.".into()),
+            ],
+        }),
+        NeutralMsg::ToolResults(vec![result("toolu_1")]),
+    ];
+
+    let built = build_messages(&messages, &origin(), &Omissions::default());
+
+    assert_eq!(
+        block_order(&built[1]),
+        ["sig-0", "First.", "toolu_1", "sig-1", "Then."]
+    );
+}
+
+#[test]
+fn a_message_that_would_start_with_text_sends_no_thinking() {
+    // A text-only turn and a turn with thinking, merged into one message
+    // when the turn between them has nothing to send: Anthropic would refuse
+    // the thinking after the text, so it doesn't go.
+    let messages = vec![
+        NeutralMsg::User("go".into()),
+        NeutralMsg::Assistant(AssistantTurn {
+            parts: vec![AssistantPart::Text("Before.".into())],
+        }),
+        NeutralMsg::Assistant(AssistantTurn { parts: vec![] }),
+        NeutralMsg::Assistant(AssistantTurn {
+            parts: vec![
+                block("then", thinking("sig-1")),
+                AssistantPart::Text("After.".into()),
+            ],
+        }),
+    ];
+
+    let built = build_messages(&messages, &origin(), &Omissions::default());
+
+    assert_eq!(block_order(&built[1]), ["Before.", "After."]);
+}
+
+#[test]
 fn thinking_from_another_model_is_dropped() {
-    let messages = tool_turn(vec![block("thought", thinking("sig"), 0)]);
+    let messages = tool_turn(vec![block("thought", thinking("sig"))]);
     let other = ReasoningOrigin::new(
         ReasoningWire::Anthropic,
         "https://api.anthropic.com",
@@ -769,11 +820,9 @@ fn thinking_from_another_model_is_dropped() {
 fn a_turn_with_only_reasoning_is_not_sent() {
     let messages = vec![
         NeutralMsg::User("hi".into()),
-        NeutralMsg::Assistant {
-            text: None,
-            tool_uses: Vec::new(),
-            reasoning: vec![block("thought", thinking("sig"), 0)],
-        },
+        NeutralMsg::Assistant(AssistantTurn {
+            parts: vec![block("thought", thinking("sig"))],
+        }),
         NeutralMsg::User("hello?".into()),
     ];
 
@@ -810,11 +859,11 @@ fn fake_provider(server: &FakeServer, model: &str) -> AnthropicProvider {
 
 /// A tool turn whose thinking `provider`'s model produced.
 fn replaying_conversation(provider: &AnthropicProvider) -> Conversation {
-    let mut thought = block("I should list the files.", thinking("sig-1"), 0);
-    thought.replay.origin = provider.origin();
+    let mut replay = thinking("sig-1").unwrap();
+    replay.origin = provider.origin();
     Conversation {
         system_prompt: "system".into(),
-        messages: tool_turn(vec![thought]),
+        messages: tool_turn(vec![block("I should list the files.", Some(replay))]),
         tools: Vec::new(),
     }
 }

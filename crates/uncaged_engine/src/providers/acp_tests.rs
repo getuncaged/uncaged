@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::model::AssistantTurn;
 
 #[test]
 fn prefers_allow_always_then_allow_once() {
@@ -62,11 +63,12 @@ fn a_turn_from_tool_results_prompts_with_them() {
 
     // The engine waited on the command after the agent answered: the agent
     // hears how that went, not the old question again.
-    conversation.messages.push(NeutralMsg::Assistant {
-        text: Some("Not yet.".into()),
-        tool_uses: vec![],
-        reasoning: vec![],
-    });
+    conversation
+        .messages
+        .push(NeutralMsg::Assistant(AssistantTurn::new(
+            Some("Not yet."),
+            vec![],
+        )));
     conversation
         .messages
         .push(NeutralMsg::ToolResults(vec![ToolResult {

@@ -17,7 +17,7 @@ use super::{
 use crate::claude_thinking::{ADAPTIVE_MAX_TOKENS, ClaudeEffort, ThinkingMode, raise_max_tokens};
 use crate::effort::{self, ModelControls, RequestEffort, WithheldInputs};
 use crate::effort_style::EffortStyle;
-use crate::model::{Conversation, NeutralMsg};
+use crate::model::{AssistantPart, Conversation, NeutralMsg};
 use crate::reasoning::{
     Reasoning, ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire,
 };
@@ -689,57 +689,29 @@ fn build_messages(
             NeutralMsg::User(text) => {
                 push("user", vec![json!({ "type": "text", "text": text })]);
             }
-            NeutralMsg::Assistant {
-                text,
-                tool_uses,
-                reasoning,
-            } => {
-                let text = text.as_deref().filter(|text| !text.is_empty());
-                // A turn with no text or tool calls (only reasoning, from a
-                // reply that ended early) isn't sent at all.
-                if text.is_none() && tool_uses.is_empty() {
+            NeutralMsg::Assistant(turn) => {
+                if !turn.is_sendable() {
                     continue;
                 }
-                let reasoning_before = |position: usize| {
-                    reasoning
-                        .iter()
-                        .filter(move |r| r.after_tool_uses == position)
-                        .filter_map(|r| reasoning_block(r, origin, omissions))
-                };
-                // Before the first tool call, thinking keeps its place around
-                // the text too.
-                let mut blocks: Vec<Value> = reasoning
+                // In the order the model produced them: the thinking blocks
+                // are bound to the turn as it was (#122).
+                let blocks = turn
+                    .parts
                     .iter()
-                    .filter(|r| r.after_tool_uses == 0 && !r.after_text)
-                    .filter_map(|r| reasoning_block(r, origin, omissions))
+                    .filter_map(|part| match part {
+                        AssistantPart::Text(text) if text.is_empty() => None,
+                        AssistantPart::Text(text) => Some(json!({ "type": "text", "text": text })),
+                        AssistantPart::ToolUse(call) => Some(json!({
+                            "type": "tool_use",
+                            "id": tool_id(&call.id),
+                            "name": call.name,
+                            "input": call.input,
+                        })),
+                        AssistantPart::Reasoning(reasoning) => {
+                            reasoning_block(reasoning, origin, omissions)
+                        }
+                    })
                     .collect();
-                if let Some(text) = text {
-                    blocks.push(json!({ "type": "text", "text": text }));
-                }
-                blocks.extend(
-                    reasoning
-                        .iter()
-                        .filter(|r| r.after_tool_uses == 0 && r.after_text)
-                        .filter_map(|r| reasoning_block(r, origin, omissions)),
-                );
-                for (position, call) in tool_uses.iter().enumerate() {
-                    if position > 0 {
-                        blocks.extend(reasoning_before(position));
-                    }
-                    blocks.push(json!({
-                        "type": "tool_use",
-                        "id": tool_id(&call.id),
-                        "name": call.name,
-                        "input": call.input,
-                    }));
-                }
-                // Reasoning after the last tool call stays at the end.
-                blocks.extend(
-                    reasoning
-                        .iter()
-                        .filter(|r| r.after_tool_uses > 0 && r.after_tool_uses >= tool_uses.len())
-                        .filter_map(|r| reasoning_block(r, origin, omissions)),
-                );
                 push("assistant", blocks);
             }
             NeutralMsg::ToolResults(results) => {
@@ -760,7 +732,26 @@ fn build_messages(
     }
 
     out.into_iter()
-        .map(|(role, content)| json!({ "role": role, "content": content }))
+        .map(|(role, mut content)| {
+            // Anthropic wants an assistant message with thinking to start
+            // with it. A turn the model made has that shape, but two turns
+            // merge into one message when what was between them drops out
+            // (a turn with nothing to send, a stray result), and then the
+            // second one's thinking can't go back.
+            let is_thinking = |block: &Value| {
+                matches!(
+                    block["type"].as_str(),
+                    Some("thinking" | "redacted_thinking")
+                )
+            };
+            if role == "assistant"
+                && !content.first().is_some_and(is_thinking)
+                && content.iter().any(is_thinking)
+            {
+                content.retain(|block| !is_thinking(block));
+            }
+            json!({ "role": role, "content": content })
+        })
         .collect()
 }
 

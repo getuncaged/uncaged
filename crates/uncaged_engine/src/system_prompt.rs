@@ -14,9 +14,11 @@
 //! are bound to the system prompt they were made with (#121). A later user turn
 //! whose environment differs says so itself ([`environment_note`]).
 
-use crate::model::ToolSpec;
 use crate::proto::api;
 use crate::request_parse;
+use crate::tools::{
+    BUILTIN_READ_SHELL_OUTPUT, BUILTIN_TRANSFER_TO_USER, BUILTIN_WRITE_TO_SHELL, ToolRegistry,
+};
 
 const BASE_PROMPT: &str = r#"You are the agent inside Uncaged, an agentic terminal (an open fork of Warp). You help the user accomplish software engineering and command-line tasks directly in their terminal.
 
@@ -39,7 +41,7 @@ About Uncaged itself: it runs without Warp's servers or a Warp account. Warp's c
 
 /// Build the full system prompt for this turn, folding in the conversation's
 /// environment context ([`request_parse::conversation_context`]).
-pub fn build(request: &api::Request, tools: &[ToolSpec]) -> String {
+pub fn build(request: &api::Request, registry: &ToolRegistry) -> String {
     let mut prompt = String::from(BASE_PROMPT);
 
     if let Some(ctx) = request_parse::conversation_context(request) {
@@ -61,34 +63,22 @@ pub fn build(request: &api::Request, tools: &[ToolSpec]) -> String {
         }
     }
 
-    // Only when the client offers the follow-up tools (see tools.rs).
-    if tools
-        .iter()
-        .any(|tool| tool.name == "read_shell_command_output")
-    {
+    // The agent and a CLI subagent are offered the same tools (see
+    // `ToolRegistry`), so what follows is the same for both, and the prompt
+    // stays the same when a subagent starts or ends (#122).
+    let tools = &registry.specs;
+    if registry.offers(BUILTIN_READ_SHELL_OUTPUT) {
         prompt.push_str(
             "\n\nThe terminal runs one command at a time. If a command's result says it is still \
              running, don't run another command: wait for it with `read_shell_command_output` \
              until it finishes.",
         );
-        // Offered only to a CLI subagent (see `ToolRegistry::pty_writes`).
-        if tools
-            .iter()
-            .any(|tool| tool.name == "write_to_long_running_shell_command")
-        {
-            prompt.push_str(
-                " If it is waiting for input (a prompt, a password) or needs stopping, answer or \
-                 stop it with `write_to_long_running_shell_command`.",
-            );
-        } else if crate::tools::ToolRegistry::build(request, true)
-            .offers("write_to_long_running_shell_command")
-        {
-            // The agent itself can't type, but a command still running when its
-            // call returns is followed in a CLI subagent that can.
+        if registry.offers(BUILTIN_WRITE_TO_SHELL) {
+            // Only while following the command (see `ToolRegistry::build`).
             prompt.push_str(
                 " A command that waits for input (a prompt, a password) is fine to run: if it's \
-                 still running when your call returns, you'll follow it with a tool to answer or \
-                 stop it, with the user's approval.",
+                 still running when your call returns, you follow it, and can answer or stop it \
+                 with `write_to_long_running_shell_command`, with the user's approval.",
             );
         } else {
             prompt.push_str(
@@ -97,16 +87,32 @@ pub fn build(request: &api::Request, tools: &[ToolSpec]) -> String {
             );
         }
     }
-    // Only offered to a CLI subagent following a running command.
-    if tools
-        .iter()
-        .any(|tool| tool.name == "transfer_shell_command_control_to_user")
-    {
+    if registry.offers(BUILTIN_TRANSFER_TO_USER) {
         prompt.push_str(
-            "\n\nIf a running command needs something only the user can give, or you're done \
-             with it while it keeps running, hand it to them with \
+            "\n\nIf a running command you're following needs something only the user can give, \
+             or you're done with it while it keeps running, hand it to them with \
              `transfer_shell_command_control_to_user`.",
         );
+    }
+    if let Some((while_following, only_then)) = registry.cli_subagent_limits() {
+        let list = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        prompt.push_str(
+            "\n\nYou follow a command from when a result says it is still running until it \
+             finishes, you hand it over, or the user sends you a new message.",
+        );
+        prompt.push_str(&format!(
+            " While you follow one, you can use only {}; other calls are skipped.",
+            list(&while_following)
+        ));
+        if !only_then.is_empty() {
+            prompt.push_str(&format!(" {} work only then.", list(&only_then)));
+        }
     }
 
     if !tools.is_empty() {

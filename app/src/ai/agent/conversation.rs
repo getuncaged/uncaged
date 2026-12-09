@@ -1187,6 +1187,12 @@ impl AIConversation {
         self.task_store.tasks()
     }
 
+    /// Every directory the conversation has been in, as saved in its tasks,
+    /// ended ones included (#122).
+    pub fn saved_directories(&self) -> std::collections::BTreeSet<String> {
+        super::api::conversation_directories(self.all_tasks().filter_map(Task::source))
+    }
+
     /// Returns the set of tasks that are still active (relevant to the agent).
     ///
     /// This filters the full task list using DFS linearization to determine
