@@ -419,6 +419,116 @@ fn a_reasoning_field_without_a_done_marker_still_ends() {
     );
 }
 
+// ---- a reply cut off by the output limit (#124) ----
+
+/// A reply stopped by `max_tokens`: `chunks`, then `finish_reason` `"length"`,
+/// then `[DONE]`.
+fn cut_off_by_the_limit(chunks: &str) -> String {
+    format!(
+        "{chunks}data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"length\"}}]}}\n\ndata: [DONE]\n\n"
+    )
+}
+
+/// Text, then a tool call whose arguments stop partway.
+const TEXT_THEN_A_CUT_CALL: &str = r#"data: {"choices":[{"index":0,"delta":{"content":"Writing it."},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"run_shell_command","arguments":"{\"command\":\"cat > no"}}]},"finish_reason":null}]}
+
+"#;
+
+#[test]
+fn a_tool_call_cut_off_by_the_output_limit_is_not_run_and_the_reply_fails() {
+    let sse = cut_off_by_the_limit(TEXT_THEN_A_CUT_CALL);
+    for chunk in [sse.len(), 7, 1] {
+        let events = parse(deepseek(), &sse, chunk);
+        assert!(
+            matches!(&events[..], [ProviderEvent::TextDelta(text), ProviderEvent::Error(message)]
+                if text == "Writing it."
+                    && message.contains("output limit")
+                    && message.contains("tool call wasn't run")),
+            "chunk {chunk}: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn a_call_cut_off_before_its_arguments_is_not_run_with_empty_ones() {
+    // Before #124 its arguments parsed to `{}`, and a tool with no required
+    // arguments would have run.
+    let sse = cut_off_by_the_limit(
+        r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"run_shell_command","arguments":"{\"command\":\"ls\"}"}},{"index":1,"id":"call_2","type":"function","function":{"name":"read_files","arguments":""}}]},"finish_reason":null}]}
+
+"#,
+    );
+    let events = parse(deepseek(), &sse, sse.len());
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(message)]
+            if message.contains("tool calls weren't run")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_reply_cut_off_while_reasoning_fails_after_its_reasoning() {
+    // Before #124 it ended with no text, no call and no error.
+    let sse = cut_off_by_the_limit(
+        r#"data: {"choices":[{"index":0,"delta":{"content":null,"reasoning_content":"Let me think about"},"finish_reason":null}]}
+
+"#,
+    );
+    let events = parse(deepseek(), &sse, 5);
+    assert!(
+        matches!(&events[..], [
+            ProviderEvent::ReasoningDelta(text),
+            // Cut off, so it can't be sent back.
+            ProviderEvent::ReasoningEnd(None),
+            ProviderEvent::Error(message),
+        ] if text == "Let me think about"
+            && message.contains("output limit")
+            && !message.contains("wasn't run")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn reasoning_that_finished_before_the_cut_off_is_kept() {
+    let sse = cut_off_by_the_limit(
+        r#"data: {"choices":[{"index":0,"delta":{"content":null,"reasoning_content":"Short plan."},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"Here is the long"},"finish_reason":null}]}
+
+"#,
+    );
+    let events = parse(deepseek(), &sse, sse.len());
+    assert!(
+        matches!(&events[..], [
+            ProviderEvent::ReasoningDelta(_),
+            ProviderEvent::ReasoningEnd(replay),
+            ProviderEvent::TextDelta(_),
+            ProviderEvent::Error(message),
+        ] if *replay == chat_replay(deepseek(), Some(ChatTextField::ReasoningContent), Vec::new())
+            && message.contains("output limit")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_cut_off_reply_without_a_done_marker_still_fails() {
+    let sse = cut_off_by_the_limit(TEXT_THEN_A_CUT_CALL).replace("data: [DONE]\n\n", "");
+    let events = parse(deepseek(), &sse, sse.len());
+    assert!(
+        matches!(events.last(), Some(ProviderEvent::Error(message))
+            if message.contains("tool call wasn't run")),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::ToolCall { .. } | ProviderEvent::Done)),
+        "{events:?}"
+    );
+}
+
 fn reasoning(text: &str, replay: Option<ReasoningReplay>) -> Reasoning {
     Reasoning {
         text: text.into(),
@@ -684,6 +794,20 @@ async fn a_rejected_reasoning_field_is_left_out_and_effort_stays() {
     assert_eq!(requests.len(), 3);
     assert_eq!(reasoning_content(&requests[2]), None);
     assert_eq!(requests[2]["reasoning_effort"], "high");
+}
+
+#[tokio::test]
+async fn a_reply_cut_off_by_the_output_limit_ends_the_turn_and_is_not_sent_again() {
+    let cut_off = cut_off_by_the_limit(TEXT_THEN_A_CUT_CALL);
+    let server = FakeServer::start(vec![(200, cut_off.as_str()), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "cut-off-model");
+    let events = run(&provider).await;
+    assert!(
+        matches!(&events[..], [ProviderEvent::TextDelta(_), ProviderEvent::Error(message)]
+            if message.contains("tool call wasn't run")),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[tokio::test]
