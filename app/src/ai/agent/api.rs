@@ -17,6 +17,8 @@ use futures_lite::Stream;
 use mcp::TemplatableMCPServerInfo;
 pub use r#impl::generate_multi_agent_output;
 use serde::Serialize;
+use uncaged_agent_api::message::system_query::Type as SystemQueryType;
+use uncaged_agent_api::message::Message;
 use uncaged_core::execution_mode::AppExecutionMode;
 use uncaged_core::features::FeatureFlag;
 use uncaged_core::user_preferences::GetUserPreferences;
@@ -182,13 +184,23 @@ impl RequestParams {
             // drops none of the servers the conversation was offered, so the
             // tools offered, which providers bind earlier turns to, stay the
             // same (#122).
-            let mut directories = conversation.directories.clone();
-            directories.extend(session_context.current_working_directory().clone());
+            // The earlier directories' repositories are looked up once (see
+            // `FileBasedMCPManager::repo_roots`).
+            let cwd = session_context.current_working_directory().as_ref();
             let mut file_based_servers = HashMap::new();
-            for directory in directories {
-                file_based_servers.extend(
-                    templatable_manager.get_active_file_based_servers(Path::new(&directory), app),
-                );
+            for directory in &conversation.directories {
+                if Some(directory) != cwd {
+                    file_based_servers.extend(
+                        templatable_manager.get_active_file_based_servers_for_saved_directory(
+                            Path::new(directory),
+                            app,
+                        ),
+                    );
+                }
+            }
+            if let Some(cwd) = cwd {
+                file_based_servers
+                    .extend(templatable_manager.get_active_file_based_servers(Path::new(cwd), app));
             }
             active_servers.extend(file_based_servers.into_values());
 
@@ -333,25 +345,42 @@ impl RequestParams {
 pub(crate) fn conversation_directories<'a>(
     tasks: impl IntoIterator<Item = &'a uncaged_agent_api::Task>,
 ) -> BTreeSet<String> {
-    use uncaged_agent_api::message::system_query::Type as S;
-    use uncaged_agent_api::message::Message;
     tasks
         .into_iter()
         .flat_map(|task| &task.messages)
         .filter_map(|message| match message.message.as_ref()? {
             Message::UserQuery(query) => query.context.as_ref(),
             Message::SystemQuery(query) => match query.r#type.as_ref()? {
-                S::CreateNewProject(_)
-                | S::CloneRepository(_)
-                | S::SummarizeConversation(_)
-                | S::ResumeConversation(_) => query.context.as_ref(),
-                S::AutoCodeDiff(_)
-                | S::GeneratePassiveSuggestions(_)
-                | S::FetchReviewComments(_)
-                | S::HandoffRehydration(_) => None,
+                SystemQueryType::CreateNewProject(_)
+                | SystemQueryType::CloneRepository(_)
+                | SystemQueryType::SummarizeConversation(_)
+                | SystemQueryType::ResumeConversation(_) => query.context.as_ref(),
+                SystemQueryType::AutoCodeDiff(_)
+                | SystemQueryType::GeneratePassiveSuggestions(_)
+                | SystemQueryType::FetchReviewComments(_)
+                | SystemQueryType::HandoffRehydration(_) => None,
             },
             Message::ToolCallResult(result) => result.context.as_ref(),
-            _ => None,
+            // The engine saves no other message with a context. A passive
+            // suggestion's result has one, but only Warp's server saved those.
+            Message::AgentOutput(_)
+            | Message::ToolCall(_)
+            | Message::ServerEvent(_)
+            | Message::UpdateTodos(_)
+            | Message::AgentReasoning(_)
+            | Message::Summarization(_)
+            | Message::CodeReview(_)
+            | Message::UpdateReviewComments(_)
+            | Message::WebSearch(_)
+            | Message::WebFetch(_)
+            | Message::DebugOutput(_)
+            | Message::ArtifactEvent(_)
+            | Message::InvokeSkill(_)
+            | Message::MessagesReceivedFromAgents(_)
+            | Message::ModelUsed(_)
+            | Message::EventsFromAgents(_)
+            | Message::PassiveSuggestionResult(_)
+            | Message::OrchestrationConfigSnapshot(_) => None,
         })
         .filter_map(|context| context.directory.as_ref())
         .map(|directory| directory.pwd.clone())

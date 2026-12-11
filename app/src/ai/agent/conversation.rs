@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 
 use ai::agent::orchestration_config::{OrchestrationConfig, OrchestrationConfigStatus};
@@ -1189,14 +1189,15 @@ impl AIConversation {
 
     /// Every directory the conversation has been in, as saved in its tasks,
     /// ended ones included (#122).
-    pub fn saved_directories(&self) -> std::collections::BTreeSet<String> {
+    pub fn saved_directories(&self) -> BTreeSet<String> {
         super::api::conversation_directories(self.all_tasks().filter_map(Task::source))
     }
 
     /// Returns the set of tasks that are still active (relevant to the agent).
     ///
     /// This filters the full task list using DFS linearization to determine
-    /// which tasks have open subagent tool calls without corresponding results.
+    /// which tasks have open subagent tool calls without corresponding results,
+    /// keeping a CLI subagent's subtask once it ends too (#122).
     pub fn compute_active_tasks(&self) -> Vec<uncaged_agent_api::Task> {
         use std::collections::HashMap;
 

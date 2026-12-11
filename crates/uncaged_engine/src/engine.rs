@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use futures::stream::BoxStream;
+use futures::stream::{self, BoxStream};
 
 use crate::config::UncagedConfig;
 use crate::model::{Conversation, NeutralMsg};
@@ -43,13 +43,33 @@ pub(crate) fn run_turn_with(
 ) -> EngineStream {
     let parsed = request_parse::parse(request);
     // A passive suggestion is a background request: it neither ends nor
-    // joins a subagent following a command, and its reply goes to the root.
-    let subagents = if is_passive_suggestion(request) {
+    // joins a subagent following a command. Its reply would go to the root,
+    // but the client reads only its calls and keeps none of it in the
+    // conversation (`passive_suggestions/maa.rs`), so nothing it says stands
+    // between a subagent's messages on later requests.
+    let passive_suggestion = is_passive_suggestion(request);
+    let subagents = if passive_suggestion {
         SubagentPlan::default()
     } else {
         plan_subagents(&parsed)
     };
     let registry = ToolRegistry::build(request, subagents.target.is_some());
+    // Its calls are all a passive suggestion is for. Offered none (the client
+    // sends one when only passive code diffs are on and no file can be read),
+    // it can't make one, so the model isn't run.
+    if passive_suggestion && registry.specs.is_empty() {
+        let run_id = request_parse::new_id();
+        let request_id = request_parse::new_id();
+        return stream::iter([
+            Ok(wire::init_event(
+                &parsed.conversation_id,
+                &request_id,
+                &run_id,
+            )),
+            Ok(wire::finished_done()),
+        ])
+        .boxed();
+    }
     let system = system_prompt::build(request, &registry);
 
     // Uncaged one-history: the user inputs of THIS turn, to echo into the task
@@ -60,7 +80,8 @@ pub(crate) fn run_turn_with(
         .input
         .as_ref()
         .map(|input| {
-            let context = input.context.as_ref().map(system_prompt::for_history);
+            let context =
+                request_parse::input_context(input).map(|ctx| system_prompt::for_history(&ctx));
             request_parse::echoed_inputs(input)
                 .into_iter()
                 .enumerate()
@@ -82,6 +103,7 @@ pub(crate) fn run_turn_with(
         system_prompt: system,
         messages: parsed.messages,
         tools: registry.specs.clone(),
+        passive_suggestion,
     };
 
     let provider = build_provider(&parsed.conversation_id, parsed.working_directory.as_deref());
@@ -138,8 +160,10 @@ struct TurnTasks {
 /// it.
 #[derive(Debug, Default, PartialEq)]
 struct SubagentPlan {
-    /// Subagents to end, each with how its command ended.
-    close: Vec<(request_parse::CliSubtask, String)>,
+    /// Subagents to end, each with how its command ended, and what the model
+    /// is told after its subtask, if anything: how a command that exited
+    /// while the user had it ended, when no call is answered with it.
+    close: Vec<(request_parse::CliSubtask, String, Option<String>)>,
     /// The subagent the reply goes to, if any.
     target: Option<SubagentTarget>,
     /// Whether the reply answers the user's message to that subagent (or the
@@ -222,8 +246,13 @@ fn plan_subagents(parsed: &request_parse::ParsedHistory) -> SubagentPlan {
                 .get(&subtask.command_id)
                 .map(String::as_str)
                 .unwrap_or("The command finished.");
+            let told = parsed
+                .finished_commands
+                .iter()
+                .find(|(command_id, _)| *command_id == subtask.command_id)
+                .map(|(_, how)| how.clone());
             plan.close
-                .push((subtask.clone(), ended_subagent(subtask, how)));
+                .push((subtask.clone(), ended_subagent(subtask, how), told));
         } else if to_agent {
             // A short record: the command_id is enough to pick it up again.
             let how = format!(
@@ -232,7 +261,7 @@ fn plan_subagents(parsed: &request_parse::ParsedHistory) -> SubagentPlan {
                 id = subtask.command_id,
             );
             plan.close
-                .push((subtask.clone(), ended_subagent(subtask, &how)));
+                .push((subtask.clone(), ended_subagent(subtask, &how), None));
         } else {
             kept.push(subtask);
         }
@@ -393,18 +422,21 @@ async fn drive(
     //    takes over from). Then hand a still-running command to a subagent.
     //    The reply goes to that subagent, or to the root, after the user's
     //    message.
-    for (subtask, payload) in &subagents.close {
+    for (subtask, payload, told) in &subagents.close {
         let message_id = request_parse::new_id();
-        actions.push(wire::add_message(
-            &root_task_id,
-            wire::subagent_result_message(
-                &message_id,
-                &subtask.call_id,
-                payload,
-                subtask.saved_context.as_deref().cloned(),
-                &request_id,
-            ),
-        ));
+        let mut message = wire::subagent_result_message(
+            &message_id,
+            &subtask.call_id,
+            payload,
+            subtask.saved_context.as_deref().cloned(),
+            &request_id,
+        );
+        // The model reads the subtask in place later, so what it was told
+        // after it is kept to tell it there again (#122).
+        if let Some(told) = told {
+            message.server_message_data = request_parse::ended_note_data(told);
+        }
+        actions.push(wire::add_message(&root_task_id, message));
     }
     // The reply's task, and if it's a subagent's, the subagent call and the
     // command it follows.
@@ -444,6 +476,19 @@ async fn drive(
         }
         None => (root_task_id.clone(), None),
     };
+    // A subagent's result keeps its subtask's first saved context, for a
+    // request that doesn't have the subtask once it ends. A subtask with none
+    // yet gets this turn's, echoed into it below, in case it ends this turn
+    // too.
+    let subagent = subagent.map(|mut subtask| {
+        if subtask.saved_context.is_none() {
+            subtask.saved_context = echo_queries
+                .iter()
+                .find_map(|(_, context)| context.clone())
+                .map(Box::new);
+        }
+        subtask
+    });
     // Echo this turn's user inputs into that task so the persisted proto
     // carries the full exchange (inputs never enter the task otherwise -- the
     // app's live exchange is in-memory only).

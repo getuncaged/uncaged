@@ -265,8 +265,27 @@ impl TemplatableMCPServerManager {
         cwd: &std::path::Path,
         app: &uncaged_ui::AppContext,
     ) -> HashMap<Uuid, &TemplatableMCPServerInfo> {
-        FileBasedMCPManager::as_ref(app)
-            .get_servers_for_working_directory(cwd, app)
+        self.active_of(FileBasedMCPManager::as_ref(app).get_servers_for_working_directory(cwd, app))
+    }
+
+    /// Returns file-based MCP servers that are currently active and in scope for a directory an
+    /// agent conversation has been in, without resolving it on the filesystem again.
+    pub fn get_active_file_based_servers_for_saved_directory(
+        &self,
+        directory: &std::path::Path,
+        app: &uncaged_ui::AppContext,
+    ) -> HashMap<Uuid, &TemplatableMCPServerInfo> {
+        self.active_of(
+            FileBasedMCPManager::as_ref(app).get_servers_for_saved_directory(directory, app),
+        )
+    }
+
+    /// Those of `installations` that are currently active.
+    fn active_of(
+        &self,
+        installations: Vec<&TemplatableMCPServerInstallation>,
+    ) -> HashMap<Uuid, &TemplatableMCPServerInfo> {
+        installations
             .iter()
             .filter_map(|installation| {
                 let uuid = installation.uuid();

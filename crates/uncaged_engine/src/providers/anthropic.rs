@@ -179,7 +179,13 @@ impl AnthropicProvider {
             rejections: &rejections::lookup(target),
             conversation_dropped: !dropped.is_empty(),
         });
-        let mut retrier = Retrier::new(Omissions::from_withheld(&withheld, dropped));
+        let mut saved = Omissions::from_withheld(&withheld, dropped);
+        // Anthropic accepts a thinking block back only under the system
+        // prompt and tools it was made with, and a passive suggestion has
+        // its own. Sent, every block would be refused, and the retry would
+        // drop them from the conversation's own later requests too.
+        saved.omit_replay |= conversation.passive_suggestion;
+        let mut retrier = Retrier::new(saved);
         let turn = next_turn();
         let (mut body, mut sent) = self.build(&conversation, &retrier.omissions());
         loop {
@@ -734,10 +740,13 @@ fn build_messages(
     out.into_iter()
         .map(|(role, mut content)| {
             // Anthropic wants an assistant message with thinking to start
-            // with it. A turn the model made has that shape, but two turns
-            // merge into one message when what was between them drops out
-            // (a turn with nothing to send, a stray result), and then the
-            // second one's thinking can't go back.
+            // with it, so a message that starts with anything else (text or
+            // a tool call) sends none of its thinking. A turn Claude made
+            // with thinking starts with it, so it keeps all of it, thinking
+            // between its tool calls included. But two turns merge into one
+            // message when what was between them drops out (a turn with
+            // nothing to send, a stray result), and then the second one's
+            // thinking can't go back.
             let is_thinking = |block: &Value| {
                 matches!(
                     block["type"].as_str(),

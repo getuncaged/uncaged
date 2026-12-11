@@ -42,6 +42,27 @@ fn create_subagent_tool_call_message(id: &str, task_id: &str, subtask_id: &str) 
     }
 }
 
+// A CLI subagent's call: it follows a command.
+fn create_cli_subagent_tool_call_message(
+    id: &str,
+    task_id: &str,
+    subtask_id: &str,
+) -> api::Message {
+    let mut message = create_subagent_tool_call_message(id, task_id, subtask_id);
+    if let Some(api::message::Message::ToolCall(api::message::ToolCall {
+        tool: Some(api::message::tool_call::Tool::Subagent(subagent)),
+        ..
+    })) = &mut message.message
+    {
+        subagent.metadata = Some(api::message::tool_call::subagent::Metadata::Cli(
+            api::message::tool_call::subagent::CliSubagent {
+                command_id: "block-7".to_string(),
+            },
+        ));
+    }
+    message
+}
+
 // Helper function to create a tool call result message.
 fn create_tool_call_result_message(id: &str, task_id: &str, tool_call_id: &str) -> api::Message {
     api::Message {
@@ -147,6 +168,30 @@ fn test_compute_active_task_ids_subagent_completed() {
     // Only root is active - child completed.
     assert_eq!(active.len(), 1);
     assert!(active.contains("root"));
+}
+
+#[test]
+fn test_compute_active_task_ids_cli_subagent_completed() {
+    // A CLI subagent's subtask is still sent once it ends: the agent reads it
+    // where it was, as the turns after it were made with it (#122).
+    let root_messages = vec![
+        create_message("m1", "root"),
+        create_cli_subagent_tool_call_message("call1", "root", "child"),
+        create_tool_call_result_message("result1", "root", "call1_tool_call"),
+        create_message("m2", "root"),
+    ];
+    let child_messages = vec![create_message("child_m1", "child")];
+
+    let root = create_root_task("root", root_messages);
+    let child = create_child_task("child", child_messages, "root");
+    let tasks = vec![root, child];
+    let tasks = make_task_map(&tasks);
+
+    let active = compute_active_task_ids("root", &tasks);
+
+    assert_eq!(active.len(), 2);
+    assert!(active.contains("root"));
+    assert!(active.contains("child"));
 }
 
 #[test]

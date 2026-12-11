@@ -9,6 +9,7 @@ use crate::effort::RequestEffort;
 use crate::effort_style::EffortStyle;
 use crate::model::{
     AssistantPart, AssistantTurn, Conversation, NeutralMsg, ToolResult, ToolSpec, ToolUse,
+    answer_tool_calls,
 };
 use crate::model_cache::{self, EffortSpec, ModelInfo};
 use crate::providers::fake_server::FakeServer;
@@ -43,6 +44,7 @@ fn conversation() -> Conversation {
             description: "Read files".into(),
             schema: json!({ "type": "object" }),
         }],
+        ..Default::default()
     }
 }
 
@@ -775,21 +777,24 @@ fn text_after_a_tool_call_stays_after_it() {
 #[test]
 fn a_message_that_would_start_with_text_sends_no_thinking() {
     // A text-only turn and a turn with thinking, merged into one message
-    // when the turn between them has nothing to send: Anthropic would refuse
+    // when a stray result between them is dropped: Anthropic would refuse
     // the thinking after the text, so it doesn't go.
-    let messages = vec![
-        NeutralMsg::User("go".into()),
-        NeutralMsg::Assistant(AssistantTurn {
-            parts: vec![AssistantPart::Text("Before.".into())],
-        }),
-        NeutralMsg::Assistant(AssistantTurn { parts: vec![] }),
-        NeutralMsg::Assistant(AssistantTurn {
-            parts: vec![
-                block("then", thinking("sig-1")),
-                AssistantPart::Text("After.".into()),
-            ],
-        }),
-    ];
+    let messages = answer_tool_calls(
+        vec![
+            NeutralMsg::User("go".into()),
+            NeutralMsg::Assistant(AssistantTurn {
+                parts: vec![AssistantPart::Text("Before.".into())],
+            }),
+            NeutralMsg::ToolResults(vec![result("toolu_stray")]),
+            NeutralMsg::Assistant(AssistantTurn {
+                parts: vec![
+                    block("then", thinking("sig-1")),
+                    AssistantPart::Text("After.".into()),
+                ],
+            }),
+        ],
+        &[],
+    );
 
     let built = build_messages(&messages, &origin(), &Omissions::default());
 
@@ -865,6 +870,7 @@ fn replaying_conversation(provider: &AnthropicProvider) -> Conversation {
         system_prompt: "system".into(),
         messages: tool_turn(vec![block("I should list the files.", Some(replay))]),
         tools: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -950,6 +956,33 @@ async fn a_refused_thinking_block_stays_out_of_its_conversation_once_the_retry_c
 }
 
 #[tokio::test]
+async fn a_passive_suggestion_sends_no_thinking_and_leaves_the_conversations_alone() {
+    // Its system prompt and tools aren't the ones the blocks were made
+    // with, so Anthropic would refuse them all, and the retry would drop
+    // them from the conversation's own requests too.
+    let server = FakeServer::start(vec![(200, SAYS_DONE), (200, SAYS_DONE)]).await;
+    let provider = fake_provider(&server, "claude-gh122-passive");
+
+    let passive = Conversation {
+        passive_suggestion: true,
+        ..replaying_conversation(&provider)
+    };
+    let events: Vec<_> = provider.stream(passive).collect().await;
+    assert_eq!(events.last(), Some(&ProviderEvent::Done));
+    provider
+        .stream(replaying_conversation(&provider))
+        .collect::<Vec<_>>()
+        .await;
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "one request each, no retry");
+    assert_eq!(thinking_blocks(&requests[0]), 0);
+    assert_eq!(requests[0]["messages"][1]["content"][0]["type"], "text");
+    assert_eq!(requests[0]["output_config"]["effort"], "high");
+    assert_eq!(thinking_blocks(&requests[1]), 1, "the conversation's own");
+}
+
+#[tokio::test]
 async fn a_failed_binding_retry_leaves_the_conversation_unchanged() {
     let server = FakeServer::start(vec![
         (400, BINDING_ERROR),
@@ -1008,6 +1041,7 @@ fn plain_conversation() -> Conversation {
         system_prompt: "system".into(),
         messages: vec![NeutralMsg::User("hi".into())],
         tools: Vec::new(),
+        ..Default::default()
     }
 }
 

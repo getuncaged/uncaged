@@ -119,6 +119,9 @@ pub struct Conversation {
     pub system_prompt: String,
     pub messages: Vec<NeutralMsg>,
     pub tools: Vec<ToolSpec>,
+    /// A passive suggestion: it goes with its own system prompt and tools,
+    /// not the ones the conversation's turns were made with.
+    pub passive_suggestion: bool,
 }
 
 impl Conversation {

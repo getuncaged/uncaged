@@ -292,9 +292,9 @@ pub fn user_query_message(
 }
 
 /// A system query echoed into the task: an input the client sent in place of
-/// a message (`/clone`, `/create-project`, a resume, a request for a summary),
-/// as Warp's server saved it. The client restores `/clone` and
-/// `/create-project` as the inputs it showed, and the others not at all.
+/// a message (a Clone repository or `/create-new-project` request, a resume,
+/// a request for a summary), as Warp's server saved it. The client restores
+/// the first two as the inputs it showed, and the others not at all.
 /// `context` is what the engine rendered the turn with, as in
 /// [`user_query_message`].
 pub fn system_query_message(

@@ -515,3 +515,55 @@ fn test_update_file_based_servers_removes_server_only_when_no_refs() {
         });
     });
 }
+
+#[test]
+fn a_saved_directorys_repository_is_looked_up_once() {
+    // Every agent request asks for the servers of each directory its
+    // conversation has been in: after the first lookup, the filesystem isn't
+    // touched again for it (a stale network mount would stall the request).
+    let parsed = parse_mcp_json(
+        r#"{"repo-server": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-example"]}}"#,
+    );
+
+    App::test((), |mut app| async move {
+        let manager_handle = setup_app(&mut app);
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = dunce::canonicalize(temp.path()).expect("canonical repo");
+        let saved = repo.join("src");
+        let current = repo.join("docs");
+        std::fs::create_dir_all(&saved).expect("create repo/src");
+        std::fs::create_dir_all(&current).expect("create repo/docs");
+        DetectedRepositories::handle(&app).update(&mut app, |repos, _| {
+            repos.insert_test_repo_root(
+                uncaged_util::standardized_path::StandardizedPath::from_local_canonicalized(&repo)
+                    .expect("canonicalized path"),
+            );
+        });
+        manager_handle.update(&mut app, |manager, ctx| {
+            manager.apply_parsed_servers(repo.clone(), MCPProvider::Claude, parsed, ctx);
+        });
+
+        let count = |app: &App, saved_directory: Option<&PathBuf>, cwd: Option<&PathBuf>| {
+            manager_handle.read(app, |manager, ctx| {
+                saved_directory
+                    .map(|dir| manager.get_servers_for_saved_directory(dir, ctx).len())
+                    .or_else(|| {
+                        cwd.map(|dir| manager.get_servers_for_working_directory(dir, ctx).len())
+                    })
+                    .unwrap_or_default()
+            })
+        };
+        assert_eq!(count(&app, Some(&saved), None), 1);
+        // The current directory is looked up fresh, and kept for when it's an
+        // earlier one.
+        assert_eq!(count(&app, None, Some(&current)), 1);
+
+        // Gone from the filesystem, the directories still have their
+        // repository: neither is looked up there again.
+        drop(temp);
+        assert!(!saved.exists());
+        assert_eq!(count(&app, Some(&saved), None), 1);
+        assert_eq!(count(&app, Some(&current), None), 1);
+        assert_eq!(count(&app, None, Some(&current)), 0);
+    });
+}

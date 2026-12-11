@@ -58,6 +58,7 @@ fn a_turn_from_tool_results_prompts_with_them() {
         system_prompt: String::new(),
         messages: vec![NeutralMsg::User("is the build done?".into())],
         tools: vec![],
+        ..Default::default()
     };
     assert_eq!(latest_prompt(&conversation), "is the build done?");
 
@@ -261,6 +262,7 @@ done
                 system_prompt: String::new(),
                 messages: vec![NeutralMsg::User("hello".into())],
                 tools: vec![],
+                ..Default::default()
             };
             let events: Vec<ProviderEvent> = provider.stream(conversation).collect().await;
             assert!(

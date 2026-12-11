@@ -5,6 +5,7 @@
 //! just-typed query may already be in the task, tool results may not be yet),
 //! so we dedupe by content/id to present each turn to the model exactly once.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{Conversation, NeutralMsg, ToolResult, answer_tool_calls};
@@ -14,7 +15,7 @@ use crate::system_prompt;
 use crate::tools::{
     ANSWERED_WAIT_ID_PREFIX, McpToolNames, SKIPPED_WAIT_ID_PREFIX, SkippedCall,
     cli_subagent_as_tool_call, decode_history_result, decode_input_result, decode_tool_call_named,
-    followed_command_id, running_command_brief,
+    followed_command_id, output_tail, running_command_brief,
 };
 
 pub struct ParsedHistory {
@@ -49,20 +50,16 @@ pub struct ParsedHistory {
 
 pub fn parse(request: &api::Request) -> ParsedHistory {
     // Reuse Conversation's coalescing logic as a message builder.
-    let mut builder = Conversation {
-        system_prompt: String::new(),
-        messages: Vec::new(),
-        tools: Vec::new(),
-    };
+    let mut builder = Conversation::default();
 
     let mut seen_result_ids: HashSet<String> = HashSet::new();
     let mut new_tool_results = Vec::new();
     let mcp_names = McpToolNames::from_request(request);
 
     // --- history ---
-    // The client sends the root task and any subtask still in progress, in no
-    // particular order. Walk from the root; a subtask's messages stand where
-    // its subagent call is.
+    // The client sends the root task and each CLI subagent's subtask, ended
+    // ones included (#122), in no particular order. Walk from the root; a
+    // subtask's messages stand where its subagent call is.
     let tasks: &[api::Task] = request
         .task_context
         .as_ref()
@@ -292,13 +289,14 @@ fn first_saved_context<'a>(
         .iter()
         .find_map(|message| match &message.message {
             Some(M::UserQuery(query)) => query.context.as_ref(),
-            // `/clone` or `/create-project` can start a conversation (#122).
+            // A Clone repository or `/create-new-project` request can start
+            // a conversation (#122).
             Some(M::SystemQuery(query)) if saved_by_engine(query) => query.context.as_ref(),
             Some(M::ToolCall(call)) => cli_subagent(call)
                 .and_then(|subagent| tasks.get(subagent.task_id).copied())
                 .and_then(|subtask| first_saved_context(subtask, tasks, visited)),
-            // A subagent that has ended (the client no longer sends its
-            // subtask) keeps its subtask's in how it ended.
+            // A subagent that has ended keeps its subtask's in how it ended,
+            // for a request that doesn't have the subtask.
             Some(M::ToolCallResult(api::message::ToolCallResult {
                 result: Some(api::message::tool_call_result::Result::Subagent(_)),
                 context,
@@ -315,10 +313,10 @@ fn first_saved_context<'a>(
 pub(crate) enum EchoedInput {
     /// Something the user wrote.
     Query(String),
-    /// An input the client sends in place of a message: `/clone`,
-    /// `/create-project`, a resume, a request for a summary. Saved as the
-    /// system query Warp's server saved it as, which the client restores as
-    /// it showed it (or not at all).
+    /// An input the client sends in place of a message: a Clone repository
+    /// or `/create-new-project` request, a resume, a request for a summary.
+    /// Saved as the system query Warp's server saved it as, which the client
+    /// restores as it showed it (or not at all).
     System(api::message::system_query::Type),
 }
 
@@ -392,11 +390,29 @@ pub(crate) fn running_command_data(brief: &str) -> String {
 /// The brief saved with the query `message` ([`running_command_data`]), if
 /// one is.
 fn saved_command_brief(message: &api::Message) -> Option<String> {
+    saved_text(message, RUNNING_COMMAND_KEY)
+}
+
+/// The key the `server_message_data` of a subagent's result keeps what the
+/// model was told after its subtask when it ended, if anything: how a command
+/// that exited while the user had it ended, with no call to answer with it.
+/// Later requests tell the model it in the same place (#122).
+const ENDED_NOTE_KEY: &str = "uncaged_subagent_ended_note_v1";
+
+/// The `server_message_data` of a subagent's result: `note`, what the model
+/// was told after its subtask when it ended ([`ENDED_NOTE_KEY`]).
+pub(crate) fn ended_note_data(note: &str) -> String {
+    serde_json::json!({ ENDED_NOTE_KEY: note }).to_string()
+}
+
+/// The text `message` saved under `key` in its `server_message_data`, if it
+/// saved one.
+fn saved_text(message: &api::Message, key: &str) -> Option<String> {
     if message.server_message_data.is_empty() {
         return None;
     }
     let data: serde_json::Value = serde_json::from_str(&message.server_message_data).ok()?;
-    Some(data.get(RUNNING_COMMAND_KEY)?.as_str()?.to_string())
+    Some(data.get(key)?.as_str()?.to_string())
 }
 
 fn parent_task_id(task: &api::Task) -> &str {
@@ -442,8 +458,8 @@ fn cli_subagent(call: &api::message::ToolCall) -> Option<CliSubagentCall<'_>> {
 
 /// What the user and the agent said in `task`, one line each, after what the
 /// user attached (a command asked about, a block handed back, a selection).
-/// The client stops sending a subtask once it ends, so this is what later
-/// requests keep of it (#122).
+/// It goes in how the subagent ended, which is what the model sees of the
+/// subtask in a request that doesn't have it (#122).
 fn transcript(task: &api::Task) -> String {
     use api::message::Message as M;
     let mut lines = Vec::new();
@@ -556,8 +572,8 @@ impl<'a> TaskWalk<'a, '_> {
                 _ => None,
             })
             .collect();
-        // CLI subagent calls, and the command of those whose subtask is done
-        // (the client no longer sends it).
+        // CLI subagent calls, and the command of those whose subtask the
+        // request doesn't have.
         let mut cli_calls: HashMap<&str, Option<&str>> = HashMap::new();
 
         for message in &task.messages {
@@ -606,20 +622,31 @@ impl<'a> TaskWalk<'a, '_> {
                     }
                 }
                 Some(M::ToolCallResult(result)) => {
-                    if let (Some(R::Subagent(subagent)), Some(done)) =
+                    if let (Some(R::Subagent(subagent)), Some(missing)) =
                         (&result.result, cli_calls.get(result.tool_call_id.as_str()))
                     {
-                        // A subtask that came with the request was lowered in
-                        // place; one that's done shows as how it ended.
-                        if let Some(command_id) = done {
-                            let (call, result) = cli_subagent_as_tool_call(
-                                &result.tool_call_id,
-                                command_id,
-                                &subagent.payload,
-                            );
-                            self.builder.push_tool_use(call);
-                            self.seen_result_ids.insert(result.id.clone());
-                            self.builder.push_tool_result(result);
+                        match missing {
+                            // A subtask that came with the request was lowered
+                            // in place, as the turns after it were made with
+                            // it: then comes what the model was told when it
+                            // ended, if anything (#122).
+                            None => {
+                                if let Some(note) = saved_text(message, ENDED_NOTE_KEY) {
+                                    self.builder.push_user(note);
+                                }
+                            }
+                            // One the request doesn't have shows as how it
+                            // ended.
+                            Some(command_id) => {
+                                let (call, result) = cli_subagent_as_tool_call(
+                                    &result.tool_call_id,
+                                    command_id,
+                                    &subagent.payload,
+                                );
+                                self.builder.push_tool_use(call);
+                                self.seen_result_ids.insert(result.id.clone());
+                                self.builder.push_tool_result(result);
+                            }
                         }
                         continue;
                     }
@@ -800,14 +827,14 @@ fn lower_input(
         builder.push_user(brief);
     }
 
-    if let Some(ctx) = &input.context {
+    if let Some(ctx) = input_context(input) {
         // Only a turn the engine echoes into the task keeps its context there,
         // so only such a turn hears of a changed environment: later requests
         // say the same from the history.
         if !echoed_inputs(input).is_empty() {
-            push_environment_note(builder, environment, ctx);
+            push_environment_note(builder, environment, &ctx);
         }
-        lower_attached_context(ctx, builder);
+        lower_attached_context(&ctx, builder);
     }
 
     match &input.r#type {
@@ -961,6 +988,29 @@ fn push_environment_note(
         push_user_deduped(builder, &note);
     }
     *environment = Some(system_prompt::for_history(ctx));
+}
+
+/// The context `input` is rendered with, and saved with when the engine
+/// echoes it into the task. A resume attaches the block of the command the
+/// user handed back, which may still be running and can be long: like a
+/// running command's result, it shows only the end of its output
+/// ([`output_tail`]), which every later request repeats (#122).
+// `executed_shell_commands` is deprecated upstream but still what the client
+// attaches blocks as (see `lower_attached_context`).
+#[allow(deprecated)]
+pub(crate) fn input_context(input: &api::request::Input) -> Option<Cow<'_, api::InputContext>> {
+    use api::request::input::Type;
+    let context = input.context.as_ref()?;
+    if !matches!(input.r#type, Some(Type::ResumeConversation(_))) {
+        return Some(Cow::Borrowed(context));
+    }
+    let mut context = context.clone();
+    for block in &mut context.executed_shell_commands {
+        if let (shown, Some(cut)) = output_tail(&block.output) {
+            block.output = format!("({cut})\n{shown}");
+        }
+    }
+    Some(Cow::Owned(context))
 }
 
 /// Fold user-attached context (pinned terminal blocks, selected text, files)

@@ -46,6 +46,7 @@ fn simple_conversation() -> Conversation {
             description: "Read files".into(),
             schema: json!({ "type": "object" }),
         }],
+        ..Default::default()
     }
 }
 
@@ -453,6 +454,7 @@ fn conversation(text: Option<&str>, reasoning: Vec<Reasoning>) -> Conversation {
             }]),
         ],
         tools: Vec::new(),
+        ..Default::default()
     }
 }
 

@@ -939,8 +939,9 @@ pub fn running_command_brief(running: &api::RunningShellCommand) -> Option<(Stri
     ))
 }
 
-/// A finished CLI subagent, as the model sees it: one wait on the command,
-/// answered with the subagent's summary of how it ended.
+/// A finished CLI subagent whose subtask the request doesn't have, as the
+/// model sees it: one wait on the command, answered with the subagent's
+/// summary of how it ended.
 pub fn cli_subagent_as_tool_call(
     tool_call_id: &str,
     command_id: &str,
@@ -963,8 +964,33 @@ pub fn cli_subagent_as_tool_call(
 // ---- result formatters (Warp result proto -> human/model-readable text) ----
 
 /// How many trailing lines of a still-running command's output its result
-/// shows ([`format_snapshot`]).
+/// shows ([`output_tail`]).
 const SNAPSHOT_LINES: usize = 100;
+
+/// The most bytes of those lines it shows: a minified file or a progress bar
+/// can be one very long line.
+const SNAPSHOT_BYTES: usize = 16_000;
+
+/// The end of a running command's `output` that the model is shown, and if
+/// that isn't all of it, how much it is. Every later request repeats it, so
+/// it is kept short: the last [`SNAPSHOT_LINES`] lines, and of those the last
+/// [`SNAPSHOT_BYTES`] bytes.
+pub(crate) fn output_tail(output: &str) -> (String, Option<String>) {
+    let lines: Vec<&str> = output.lines().collect();
+    let shown = lines[lines.len().saturating_sub(SNAPSHOT_LINES)..].join("\n");
+    if shown.len() > SNAPSHOT_BYTES {
+        let mut cut_at = shown.len() - SNAPSHOT_BYTES;
+        while !shown.is_char_boundary(cut_at) {
+            cut_at += 1;
+        }
+        let shown = shown[cut_at..].to_string();
+        let cut = format!("the last {} bytes", shown.len());
+        return (shown, Some(cut));
+    }
+    let cut = (lines.len() > SNAPSHOT_LINES)
+        .then(|| format!("the last {SNAPSHOT_LINES} of {} lines", lines.len()));
+    (shown, cut)
+}
 
 fn format_shell_result(r: &api::RunShellCommandResult) -> (String, bool) {
     use api::run_shell_command_result::Result as R;
@@ -1159,17 +1185,11 @@ fn format_finished(command: &str, f: &api::ShellCommandFinished) -> (String, boo
 ///
 /// It reads the same on every request, from this one's input and from the
 /// history alike: a turn the model has answered must not change under it
-/// (#122). So the output is cut to its last [`SNAPSHOT_LINES`] lines, which
-/// every later request repeats; the full output comes when the command
-/// finishes.
+/// (#122). So the output is cut to its end ([`output_tail`]), which every
+/// later request repeats; the full output comes when the command finishes.
 fn format_snapshot(command: &str, s: &api::LongRunningShellCommandSnapshot) -> (String, bool) {
-    let lines: Vec<&str> = s.output.lines().collect();
-    let shown = lines[lines.len().saturating_sub(SNAPSHOT_LINES)..].join("\n");
-    let cut = if lines.len() > SNAPSHOT_LINES {
-        format!(" (the last {SNAPSHOT_LINES} of {} lines)", lines.len())
-    } else {
-        String::new()
-    };
+    let (shown, cut) = output_tail(&s.output);
+    let cut = cut.map(|cut| format!(" ({cut})")).unwrap_or_default();
     let screen = if s.is_alt_screen_active {
         "It is showing a full-screen program. Its screen"
     } else {

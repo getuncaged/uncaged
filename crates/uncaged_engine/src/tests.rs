@@ -1990,12 +1990,16 @@ fn following_up_on_a_command_reads_back_as_text() {
 
 /// Applies the engine's client actions to its tasks the way Warp's client
 /// does, and sends what the client would with the next request: the root task
-/// plus each subtask whose subagent call has no result yet.
+/// plus each subagent's subtask, ended ones included (#122).
+#[derive(Clone)]
 struct FakeClient {
     tasks: Vec<api::Task>,
     /// The ids the engine sent the model's tool calls under, by the model's
     /// id (it gives a subagent's calls fresh ones). Tests use the model's.
     ids: HashMap<String, String>,
+    /// Whether it sends a subtask whose subagent has ended. Warp's client
+    /// doesn't, nor does a conversation restored without it.
+    sends_ended_subtasks: bool,
 }
 
 impl FakeClient {
@@ -2007,6 +2011,16 @@ impl FakeClient {
                 ..Default::default()
             }],
             ids: HashMap::new(),
+            sends_ended_subtasks: true,
+        }
+    }
+
+    /// This client as one that doesn't send a subtask whose subagent has
+    /// ended.
+    fn without_ended_subtasks(&self) -> Self {
+        Self {
+            sends_ended_subtasks: false,
+            ..self.clone()
         }
     }
 
@@ -2123,7 +2137,7 @@ impl FakeClient {
         }
         let mut tasks = vec![self.tasks[0].clone()];
         for (subagent, answered) in self.subagent_calls() {
-            if !answered {
+            if !answered || self.sends_ended_subtasks {
                 tasks.push(self.task(&subagent.task_id).clone());
             }
         }
@@ -2379,7 +2393,7 @@ async fn a_new_message_from_the_user_ends_the_subagent() {
         .await;
     assert!(!client.subagent_calls()[0].1);
 
-    client
+    let ending = client
         .turn(follow_up_request(vec![], "never mind"), says_done())
         .await;
     assert!(
@@ -2387,10 +2401,17 @@ async fn a_new_message_from_the_user_ends_the_subagent() {
         "the subagent should have ended"
     );
     assert!(client.reply_is_in_root(), "{:#?}", client.tasks);
+    let mut older = client.without_ended_subtasks();
 
-    // From then on, the model sees it stopped following the command, as a
+    // From then on, the model sees the subtask where it was (#122).
+    let later = client
+        .turn(follow_up_request(vec![], "what next?"), says_done())
+        .await;
+    assert_repeats(&ending, &later);
+
+    // Without the subtask, it sees it stopped following the command, as a
     // short record: the command_id, no hint repeated on every request.
-    let conversation = client
+    let conversation = older
         .turn(follow_up_request(vec![], "what next?"), says_done())
         .await;
     let contents = result_contents(&conversation);
@@ -2663,10 +2684,19 @@ async fn a_message_to_the_subagent_stays_with_it() {
         tools.contains(&"write_to_long_running_shell_command"),
         "{tools:?}"
     );
-    let conversation = client
+    let mut older = client.without_ended_subtasks();
+    let later = client
+        .turn(
+            offering_transfer(follow_up_request(vec![], "thanks")),
+            says_done(),
+        )
+        .await;
+    assert_repeats(&conversation, &later);
+    // Without the subtask, its summary keeps what the user said.
+    let later = older
         .turn(follow_up_request(vec![], "thanks"), says_done())
         .await;
-    let contents = result_contents(&conversation);
+    let contents = result_contents(&later);
     assert!(
         contents.last().unwrap().contains("User: answer n instead"),
         "{contents:#?}"
@@ -2771,11 +2801,20 @@ async fn asking_about_a_running_command_starts_a_subagent_for_it() {
         "the subagent should have ended"
     );
 
-    // And after the subagent ends, the question is still in the conversation.
-    let conversation = client
+    // And after the subagent ends, the question is still where it was.
+    let mut older = client.without_ended_subtasks();
+    let later = client
+        .turn(
+            offering_transfer(follow_up_request(vec![], "thanks")),
+            says_done(),
+        )
+        .await;
+    assert_repeats(&conversation, &later);
+    // Without the subtask, it's in the subagent's summary.
+    let later = older
         .turn(follow_up_request(vec![], "thanks"), says_done())
         .await;
-    let contents = result_contents(&conversation);
+    let contents = result_contents(&later);
     assert!(
         contents.last().unwrap().contains("User: is it done yet?"),
         "{contents:#?}"
@@ -2829,7 +2868,7 @@ async fn a_conversation_that_starts_with_a_running_command_keeps_it() {
             )),
         )
         .await;
-    client
+    let ending = client
         .turn(
             offering_transfer(tool_results_request(
                 vec![],
@@ -2843,9 +2882,25 @@ async fn a_conversation_that_starts_with_a_running_command_keeps_it() {
         "the subagent should have ended"
     );
 
-    // Once the subagent has ended, the conversation still starts with the
-    // user's command, and the question is still in it.
-    let conversation = client
+    // Once the subagent has ended, the conversation reads as it did (#122):
+    // it starts with the user's command and the question.
+    let mut older = client.without_ended_subtasks();
+    let later = client
+        .turn(
+            offering_transfer(follow_up_request(vec![], "thanks")),
+            says_done(),
+        )
+        .await;
+    assert_repeats(&ending, &later);
+    let Some(NeutralMsg::User(first)) = later.messages.first() else {
+        panic!("expected the user first: {:#?}", later.messages);
+    };
+    assert!(first.contains("npm run build"), "{first}");
+    assert!(first.contains("is it done yet?"), "{first}");
+
+    // Without the subtask, it still starts with the user's command, and the
+    // question is in the subagent's summary.
+    let conversation = older
         .turn(follow_up_request(vec![], "thanks"), says_done())
         .await;
     let Some(NeutralMsg::User(first)) = conversation.messages.first() else {
@@ -3249,6 +3304,15 @@ async fn a_command_that_exits_while_the_user_has_it_ends_its_subagent() {
     );
     assert!(client.reply_is_in_root(), "{:#?}", client.tasks);
     assert_eq!(transfers(client.task(&subtask_id)).len(), 1);
+
+    // Later requests repeat it, the hand-over's result in the subtask (#122).
+    let later = client
+        .turn(
+            offering_transfer(follow_up_request(vec![], "thanks")),
+            says_done(),
+        )
+        .await;
+    assert_repeats(&conversation, &later);
 }
 
 #[tokio::test]
@@ -3354,6 +3418,16 @@ async fn a_command_that_exits_with_no_call_to_answer_still_closes_its_subagent()
     );
     assert!(client.reply_is_in_root(), "{:#?}", client.tasks);
     assert!(transfers(client.task(&subtask_id)).is_empty());
+
+    // Later requests tell the model how it ended where this one did, after
+    // the subtask, though no call in it was answered with it (#122).
+    let later = client
+        .turn(
+            offering_transfer(follow_up_request(vec![], "thanks")),
+            says_done(),
+        )
+        .await;
+    assert_repeats(&conversation, &later);
 }
 
 #[tokio::test]
@@ -4610,8 +4684,19 @@ async fn a_question_about_a_command_already_followed_keeps_its_fresh_output() {
         "the subagent should have ended"
     );
 
-    // The subagent's summary keeps the output the user asked about.
+    // Later requests repeat it (#122).
+    let mut older = client.without_ended_subtasks();
     let later = client
+        .turn(
+            offering_transfer(follow_up_request(vec![], "thanks")),
+            says_done(),
+        )
+        .await;
+    assert_repeats(&read, &later);
+
+    // Without the subtask, the subagent's summary keeps the output the user
+    // asked about.
+    let later = older
         .turn(
             offering_transfer(follow_up_request(vec![], "thanks")),
             says_done(),
@@ -4676,13 +4761,23 @@ async fn a_hand_backs_attached_block_stays_in_the_conversation() {
         .await;
     assert_repeats(&handed_back, &next);
 
-    // The build is done and the subagent has ended: its summary keeps the
-    // block the user handed back.
+    // The build is done and the subagent has ended: later requests repeat
+    // the subtask, hand-back and all (#122).
     assert!(
         client.subagent_calls()[0].1,
         "the subagent should have ended"
     );
+    let mut older = client.without_ended_subtasks();
     let later = client
+        .turn(
+            offering_transfer(follow_up_request(vec![], "thanks")),
+            says_done(),
+        )
+        .await;
+    assert_repeats(&next, &later);
+
+    // Without the subtask, its summary keeps the block the user handed back.
+    let later = older
         .turn(
             offering_transfer(follow_up_request(vec![], "thanks")),
             says_done(),
@@ -4697,9 +4792,67 @@ async fn a_hand_backs_attached_block_stays_in_the_conversation() {
 }
 
 #[tokio::test]
+async fn a_long_handed_back_block_shows_only_its_end_now_and_later() {
+    // Every later request repeats the block, so like a running command's
+    // result it keeps only the end of its output.
+    let (mut client, _) = handed_over_build().await;
+    let mut block = build_block(None);
+    block.output = (1..=150)
+        .map(|line| format!("compiling {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let handed_back = client
+        .turn(
+            resume_with(Some(block)),
+            then_done(tool_call(
+                "tc-5",
+                "read_shell_command_output",
+                json!({ "command_id": "block-7" }),
+            )),
+        )
+        .await;
+    let attached = user_turns(&handed_back).last().unwrap().to_string();
+    assert!(
+        attached.contains(
+            "[Attached terminal block]\n$ ./build.sh\n(the last 100 of 150 lines)\ncompiling 51\n"
+        ),
+        "{attached}"
+    );
+    assert!(!attached.contains("compiling 50\n"), "{attached}");
+
+    let next = client
+        .turn(
+            offering_transfer(tool_results_request(
+                vec![],
+                vec![read_finished("tc-5", "Build done.")],
+            )),
+            says_done(),
+        )
+        .await;
+    assert_repeats(&handed_back, &next);
+}
+
+#[test]
+fn a_running_commands_output_is_cut_to_its_last_lines_and_bytes() {
+    let (shown, cut) = crate::tools::output_tail("one\ntwo\n");
+    assert_eq!((shown.as_str(), cut), ("one\ntwo", None));
+
+    // One very long line, ending in a character of more than one byte.
+    let long = format!("{}é", "x".repeat(20_000));
+    let (shown, cut) = crate::tools::output_tail(&long);
+    assert!(shown.len() <= 16_000, "{}", shown.len());
+    assert!(shown.ends_with("xé"), "{shown}");
+    assert_eq!(
+        cut.as_deref(),
+        Some(format!("the last {} bytes", shown.len()).as_str())
+    );
+}
+
+#[tokio::test]
 async fn a_conversation_started_by_clone_keeps_its_prompt_and_its_first_turn() {
-    // #122 5: `/clone` saved no context, so the system prompt followed the
-    // terminal into the repository, and the URL left later requests.
+    // #122 5: a Clone repository request saved no context, so the system
+    // prompt followed the terminal into the repository, and the URL left
+    // later requests.
     let mut client = FakeClient::new(vec![]);
     let mut request = follow_up_request(vec![], "");
     let input = request.input.as_mut().unwrap();
@@ -4754,7 +4907,9 @@ async fn a_conversation_started_by_clone_keeps_its_prompt_and_its_first_turn() {
 #[tokio::test]
 async fn text_after_a_tool_call_is_sent_back_after_it() {
     // #122 7: the engine kept one text message per turn, sent before the
-    // turn's tool calls.
+    // turn's tool calls. (This checks the stored turn: Anthropic sends a
+    // message's thinking only when it comes first, see
+    // `anthropic::build_messages`.)
     use crate::model::AssistantPart;
     use crate::providers::ProviderEvent;
 
@@ -4813,8 +4968,10 @@ async fn text_after_a_tool_call_is_sent_back_after_it() {
 #[tokio::test]
 async fn a_skipped_call_goes_back_as_the_model_made_it() {
     // A call the engine doesn't send the client is kept with its note, and
-    // later requests replay it where it was, with an error result: the
-    // thinking after it stays bound to the turn the model made.
+    // later requests replay it where it was, with an error result, so the
+    // turn keeps the order the model made it in. (This checks the stored
+    // turn: Anthropic sends a message's thinking only when it comes first,
+    // see `anthropic::build_messages`.)
     use crate::model::AssistantPart;
     use crate::providers::ProviderEvent;
 
@@ -5044,15 +5201,62 @@ async fn a_subagents_skipped_call_keeps_the_models_id() {
             )),
         )
         .await;
+    // The engine waits for the build again; it finishes.
     let subtask_id = client.subagent_calls()[0].0.task_id.clone();
-    let skipped: Vec<_> = client
+    let wait_id = client
         .task(&subtask_id)
         .messages
         .iter()
-        .filter_map(|m| crate::tools::SkippedCall::from_server_data(&m.server_message_data))
-        .collect();
-    assert_eq!(skipped.len(), 1, "{:#?}", client.tasks);
-    assert_eq!(skipped[0].id, "toolu_9");
+        .rev()
+        .find_map(|m| match &m.message {
+            Some(api::message::Message::ToolCall(call)) => Some(call.tool_call_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let next = client
+        .turn(
+            offering_transfer(tool_results_request(
+                vec![],
+                vec![read_finished(&wait_id, "Built.")],
+            )),
+            says_done(),
+        )
+        .await;
+
+    // The skipped call goes back under the model's id, answered with why.
+    let at = next
+        .messages
+        .iter()
+        .position(|m| match m {
+            NeutralMsg::Assistant(turn) => turn.tool_uses().any(|call| call.id == "toolu_9"),
+            NeutralMsg::User(_) | NeutralMsg::ToolResults(_) => false,
+        })
+        .unwrap_or_else(|| panic!("{:#?}", next.messages));
+    let NeutralMsg::ToolResults(results) = &next.messages[at + 1] else {
+        panic!("{:#?}", next.messages);
+    };
+    let result = results.iter().find(|r| r.id == "toolu_9").unwrap();
+    assert!(result.is_error);
+    assert_eq!(
+        result.content,
+        "The call was skipped: it isn't available while you follow a running command."
+    );
+}
+
+#[test]
+fn a_subagents_mcp_call_is_skipped_with_why() {
+    // A subagent is offered the agent's MCP tools, so the tools stay the
+    // same, but can't call them while it follows a command.
+    let mut request = request_with_mcp(&[("srv-1", "docs", &["search"])]);
+    request.settings.as_mut().unwrap().supported_cli_agent_tools =
+        vec![api::ToolType::ReadShellCommandOutput as i32];
+    let registry = ToolRegistry::build(&request, true);
+    assert!(registry.offers("search"));
+    assert_eq!(
+        registry.unavailable_here("search"),
+        Some("it isn't available while you follow a running command")
+    );
+    assert!(registry.encode("search", &json!({})).is_none());
 }
 
 #[test]
@@ -5100,6 +5304,38 @@ async fn a_conversation_started_by_a_question_about_a_command_keeps_its_environm
     assert_eq!(later.system_prompt, asked.system_prompt);
 }
 
+#[tokio::test]
+async fn a_conversation_started_by_a_question_dropped_at_once_keeps_its_environment() {
+    // The subagent ends in the turn that starts it: with nothing to say and
+    // no hand-over to offer, its result is written before the client has
+    // ever sent the subtask, and still keeps its first context.
+    let no_hand_over = |mut request: api::Request| {
+        let tools = &mut request.settings.as_mut().unwrap().supported_cli_agent_tools;
+        tools.retain(|&t| t != api::ToolType::TransferShellCommandControlToUser as i32);
+        request
+    };
+    let mut client = FakeClient::new(vec![]);
+    let mut question = no_hand_over(question_about_build("is it done yet?", "Building..."));
+    question.input.as_mut().unwrap().context = Some(context_in("/work", "main", "", ""));
+    let asked = client
+        .turn(question, vec![crate::providers::ProviderEvent::Done])
+        .await;
+    assert!(
+        asked.system_prompt.contains("/work"),
+        "{}",
+        asked.system_prompt
+    );
+    assert!(
+        client.subagent_calls()[0].1,
+        "the subagent should have ended"
+    );
+
+    let mut later = no_hand_over(offering_transfer(follow_up_request(vec![], "and now?")));
+    later.input.as_mut().unwrap().context = Some(context_in("/elsewhere", "main", "", ""));
+    let later = client.turn(later, says_done()).await;
+    assert_eq!(later.system_prompt, asked.system_prompt);
+}
+
 /// A passive-suggestion request for `git stat` failing, allowing `tools`.
 fn passive_suggestion_request(tools: Vec<i32>) -> api::Request {
     use api::request::input::{GeneratePassiveSuggestions, generate_passive_suggestions as gps};
@@ -5129,6 +5365,26 @@ fn a_passive_suggestion_with_an_empty_list_is_offered_no_tools() {
     let registry = ToolRegistry::build(&passive_suggestion_request(vec![]), false);
     let names: Vec<_> = registry.specs.iter().map(|s| s.name.as_str()).collect();
     assert!(names.is_empty(), "{names:?}");
+}
+
+#[tokio::test]
+async fn a_passive_suggestion_offered_no_tools_doesnt_run_the_model() {
+    // It could make no call, and its calls are all the client reads.
+    let (actions, conversation) =
+        run_engine_turn(&passive_suggestion_request(vec![]), says_done()).await;
+    assert!(conversation.is_none(), "the model was run");
+    assert!(actions.is_empty(), "{actions:#?}");
+}
+
+#[tokio::test]
+async fn only_a_passive_suggestion_is_sent_as_one() {
+    // Its system prompt and tools are its own, which decides what a
+    // provider can send back of the conversation's turns.
+    let suggest = vec![api::ToolType::SuggestPrompt as i32];
+    let (_, passive) = run_engine_turn(&passive_suggestion_request(suggest), says_done()).await;
+    assert!(passive.expect("the model was run").passive_suggestion);
+    let (_, turn) = run_engine_turn(&follow_up_request(vec![], "hi"), says_done()).await;
+    assert!(!turn.expect("the model was run").passive_suggestion);
 }
 
 #[tokio::test]

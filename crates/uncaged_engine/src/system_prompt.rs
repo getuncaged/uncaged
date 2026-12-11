@@ -103,8 +103,9 @@ pub fn build(request: &api::Request, registry: &ToolRegistry) -> String {
                 .join(", ")
         };
         prompt.push_str(
-            "\n\nYou follow a command from when a result says it is still running until it \
-             finishes, you hand it over, or the user sends you a new message.",
+            "\n\nYou follow a command from when a result says it is still running, or the \
+             user asks you about one running in their terminal, until it finishes, you hand it \
+             over, or the user sends you a message that isn't about it.",
         );
         prompt.push_str(&format!(
             " While you follow one, you can use only {}; other calls are skipped.",
