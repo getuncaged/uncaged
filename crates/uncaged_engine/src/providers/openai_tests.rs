@@ -7,7 +7,9 @@ use crate::config::UncagedConfig;
 use crate::connections::Connection;
 use crate::effort::RequestEffort;
 use crate::effort_style::EffortStyle;
-use crate::model::{Conversation, NeutralMsg, ToolResult, ToolSpec, ToolUse};
+use crate::model::{
+    AssistantPart, AssistantTurn, Conversation, NeutralMsg, ToolResult, ToolSpec, ToolUse,
+};
 use crate::providers::fake_server::FakeServer;
 use crate::providers::retry::{MISSING_REASONING_NOTE, Omissions};
 use crate::providers::sse::SseDecoder;
@@ -44,6 +46,7 @@ fn simple_conversation() -> Conversation {
             description: "Read files".into(),
             schema: json!({ "type": "object" }),
         }],
+        ..Default::default()
     }
 }
 
@@ -423,8 +426,6 @@ fn reasoning(text: &str, replay: Option<ReasoningReplay>) -> Reasoning {
     Reasoning {
         text: text.into(),
         replay: replay.unwrap(),
-        after_tool_uses: 0,
-        after_text: false,
     }
 }
 
@@ -433,15 +434,19 @@ fn conversation(text: Option<&str>, reasoning: Vec<Reasoning>) -> Conversation {
         system_prompt: "system".into(),
         messages: vec![
             NeutralMsg::User("list files".into()),
-            NeutralMsg::Assistant {
-                text: text.map(str::to_string),
-                tool_uses: vec![ToolUse {
-                    id: "call_1".into(),
-                    name: "run_shell_command".into(),
-                    input: json!({ "command": "ls" }),
-                }],
-                reasoning,
-            },
+            NeutralMsg::Assistant({
+                let mut turn = AssistantTurn::new(
+                    text,
+                    vec![ToolUse {
+                        id: "call_1".into(),
+                        name: "run_shell_command".into(),
+                        input: json!({ "command": "ls" }),
+                    }],
+                );
+                turn.parts
+                    .extend(reasoning.into_iter().map(AssistantPart::Reasoning));
+                turn
+            }),
             NeutralMsg::ToolResults(vec![ToolResult {
                 id: "call_1".into(),
                 content: "a.txt".into(),
@@ -449,6 +454,7 @@ fn conversation(text: Option<&str>, reasoning: Vec<Reasoning>) -> Conversation {
             }]),
         ],
         tools: Vec::new(),
+        ..Default::default()
     }
 }
 

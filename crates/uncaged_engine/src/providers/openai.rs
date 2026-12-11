@@ -521,9 +521,9 @@ fn build_tools(conversation: &Conversation) -> Vec<Value> {
 /// `omissions` leaves out. When `reasoning_details` is left out, a block that
 /// also arrived with a text field goes back in that field, with the text as
 /// received (GH100 product invariant 11).
-fn add_reasoning(
+fn add_reasoning<'a>(
     message: &mut Value,
-    reasoning: &[Reasoning],
+    reasoning: impl IntoIterator<Item = &'a Reasoning>,
     origin: &ReasoningOrigin,
     omissions: &Omissions,
 ) {
@@ -602,36 +602,29 @@ fn build_messages(
     for message in &conversation.messages {
         match message {
             NeutralMsg::User(text) => out.push(json!({ "role": "user", "content": text })),
-            NeutralMsg::Assistant {
-                text,
-                tool_uses,
-                reasoning,
-            } => {
-                // A turn with no text or tool calls (only reasoning, from a
-                // reply that ended early) isn't sent at all.
-                if text.as_deref().is_none_or(str::is_empty) && tool_uses.is_empty() {
+            NeutralMsg::Assistant(turn) => {
+                if !turn.is_sendable() {
                     continue;
                 }
                 let mut msg = json!({ "role": "assistant" });
-                msg["content"] = json!(text.clone().unwrap_or_default());
-                if !tool_uses.is_empty() {
-                    msg["tool_calls"] = Value::Array(
-                        tool_uses
-                            .iter()
-                            .map(|call| {
-                                json!({
-                                    "id": call.id,
-                                    "type": "function",
-                                    "function": {
-                                        "name": call.name,
-                                        "arguments": call.input.to_string(),
-                                    }
-                                })
-                            })
-                            .collect(),
-                    );
+                msg["content"] = json!(turn.text());
+                let tool_calls: Vec<Value> = turn
+                    .tool_uses()
+                    .map(|call| {
+                        json!({
+                            "id": call.id,
+                            "type": "function",
+                            "function": {
+                                "name": call.name,
+                                "arguments": call.input.to_string(),
+                            }
+                        })
+                    })
+                    .collect();
+                if !tool_calls.is_empty() {
+                    msg["tool_calls"] = Value::Array(tool_calls);
                 }
-                add_reasoning(&mut msg, reasoning, origin, omissions);
+                add_reasoning(&mut msg, turn.reasoning(), origin, omissions);
                 out.push(msg);
             }
             NeutralMsg::ToolResults(results) => {

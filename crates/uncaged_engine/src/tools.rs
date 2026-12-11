@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::model::{ToolResult, ToolSpec, ToolUse};
@@ -30,9 +31,9 @@ const BUILTIN_FILE_GLOB: &str = "file_glob";
 // Follow up on a command still running after the client stopped waiting for it
 // (it reports a `LongRunningShellCommandSnapshot` with a `command_id`).
 pub(crate) const BUILTIN_READ_SHELL_OUTPUT: &str = "read_shell_command_output";
-const BUILTIN_WRITE_TO_SHELL: &str = "write_to_long_running_shell_command";
-/// Hand a running command to the user (offered only while the agent follows
-/// one, as a CLI subagent).
+pub(crate) const BUILTIN_WRITE_TO_SHELL: &str = "write_to_long_running_shell_command";
+/// Hand a running command to the user (only while the agent follows one, as a
+/// CLI subagent).
 pub(crate) const BUILTIN_TRANSFER_TO_USER: &str = "transfer_shell_command_control_to_user";
 /// The longest wait the client honours for one read.
 const MAX_WAIT_SECONDS: f64 = 120.0;
@@ -79,14 +80,22 @@ struct McpToolRef {
 ///   (`jira__get_issue_3f9a1c`). None of them takes the bare alias, so an alias
 ///   never moves from one installation to another between turns, whatever
 ///   order the servers arrive in.
+/// - A tool the model has called keeps the name it called it by, which the
+///   engine saved with the call ([`called_name_data`]), reserved before all
+///   of the above: a server that turns up later with a tool by the same name
+///   (from a directory the conversation moves to, say) gets the alias, and
+///   the past call and its tool keep their names (#122).
 /// - A past call to a tool that's no longer offered (its server disconnected)
-///   is replayed under a valid name that can't match a tool on offer.
+///   is replayed under the name it was called by or, without one, a valid
+///   name that can't match a tool on offer.
 ///
 /// Built from the request alone, so the registry and the history replay agree
 /// on every name.
 #[derive(Default)]
 pub(crate) struct McpToolNames {
     names: HashMap<(String, String), String>,
+    /// The names past calls were made by, offered or not.
+    called: HashMap<(String, String), String>,
     /// Every name in use this turn: the built-ins and the offered MCP tools.
     taken: HashSet<String>,
 }
@@ -95,9 +104,11 @@ impl McpToolNames {
     pub(crate) fn from_request(request: &api::Request) -> Self {
         let mut taken: HashSet<String> =
             BUILTIN_NAMES.iter().map(|name| name.to_string()).collect();
+        let called = called_names(request, &mut taken);
         let Some(ctx) = request.mcp_context.as_ref() else {
             return Self {
                 names: HashMap::new(),
+                called,
                 taken,
             };
         };
@@ -125,13 +136,25 @@ impl McpToolNames {
             *uses.entry(tool.as_str()).or_default() += 1;
         }
 
-        // 1. Tools that keep their own names reserve them.
+        // 1. Tools that keep their own names reserve them: the name they
+        //    were called by, or their own.
         let mut names = HashMap::new();
         let mut needs_alias = Vec::new();
+        // The aliases called tools would have had: they still count in
+        // step 2, so calling one installation renames no other.
+        let mut called_aliases = Vec::new();
         for (server_id, label, tool) in &tools {
+            let called_name = called.get(&(server_id.clone(), tool.clone()));
             let keeps_own_name = is_valid_tool_name(tool)
                 && uses.get(tool.as_str()) == Some(&1)
-                && !taken.contains(tool);
+                && (called_name == Some(tool) || !taken.contains(tool));
+            if let Some(name) = called_name {
+                names.insert((server_id.clone(), tool.clone()), name.clone());
+                if !keeps_own_name {
+                    called_aliases.push(clean_tool_name(&format!("{label}__{tool}")));
+                }
+                continue;
+            }
             if keeps_own_name {
                 taken.insert(tool.clone());
                 names.insert((server_id.clone(), tool.clone()), tool.clone());
@@ -144,7 +167,8 @@ impl McpToolNames {
         // 2. Aliases. One shared by several installations, or already taken,
         //    gets a per-server suffix for every installation using it.
         let mut alias_uses: HashMap<&str, usize> = HashMap::new();
-        for (_, _, alias) in &needs_alias {
+        let aliases = needs_alias.iter().map(|(_, _, alias)| alias);
+        for alias in aliases.chain(&called_aliases) {
             *alias_uses.entry(alias.as_str()).or_default() += 1;
         }
         let mut assigned = Vec::new();
@@ -169,11 +193,15 @@ impl McpToolNames {
             names.insert(((*server_id).clone(), (*tool).clone()), unique);
         }
 
-        Self { names, taken }
+        Self {
+            names,
+            called,
+            taken,
+        }
     }
 
     /// The name the tool `tool` on server `server_id` is offered under.
-    fn offered_name(&self, server_id: &str, tool: &str) -> Option<&str> {
+    pub(crate) fn offered_name(&self, server_id: &str, tool: &str) -> Option<&str> {
         self.names
             .get(&(server_id.to_string(), tool.to_string()))
             .map(String::as_str)
@@ -185,6 +213,9 @@ impl McpToolNames {
     fn replay_name(&self, server_id: &str, tool: &str) -> String {
         if let Some(name) = self.offered_name(server_id, tool) {
             return name.to_string();
+        }
+        if let Some(name) = self.called.get(&(server_id.to_string(), tool.to_string())) {
+            return name.clone();
         }
         if is_valid_tool_name(tool) && !self.taken.contains(tool) {
             return tool.to_string();
@@ -198,6 +229,66 @@ impl McpToolNames {
         }
         name
     }
+}
+
+/// Whether `request` asks for passive suggestions: a background request, not
+/// a turn of the conversation.
+pub(crate) fn is_passive_suggestion(request: &api::Request) -> bool {
+    matches!(
+        request
+            .input
+            .as_ref()
+            .and_then(|input| input.r#type.as_ref()),
+        Some(api::request::input::Type::GeneratePassiveSuggestions(_))
+    )
+}
+
+/// The key a call's `server_message_data` holds the name the model called an
+/// MCP tool by under ([`McpToolNames`]).
+const CALLED_NAME_KEY: &str = "uncaged_called_name_v1";
+
+/// The `server_message_data` of an MCP call the model made as `name`.
+pub(crate) fn called_name_data(name: &str) -> String {
+    json!({ CALLED_NAME_KEY: name }).to_string()
+}
+
+/// The names past MCP calls in `request` were made by, keyed by (server id,
+/// tool name), each reserved in `taken`. One that's no longer valid or
+/// free (practically never) isn't kept.
+fn called_names(
+    request: &api::Request,
+    taken: &mut HashSet<String>,
+) -> HashMap<(String, String), String> {
+    use api::message::Message as M;
+    use api::message::tool_call::Tool;
+    let mut found: Vec<(String, (String, String))> = request
+        .task_context
+        .iter()
+        .flat_map(|context| &context.tasks)
+        .flat_map(|task| &task.messages)
+        .filter_map(|message| {
+            let Some(M::ToolCall(call)) = &message.message else {
+                return None;
+            };
+            let Some(Tool::CallMcpTool(mcp)) = &call.tool else {
+                return None;
+            };
+            let data: Value = serde_json::from_str(&message.server_message_data).ok()?;
+            let name = data.get(CALLED_NAME_KEY)?.as_str()?;
+            Some((name.to_string(), (mcp.server_id.clone(), mcp.name.clone())))
+        })
+        .collect();
+    // The client may send tasks in any order.
+    found.sort();
+    let mut called = HashMap::new();
+    for (name, tool) in found {
+        if called.contains_key(&tool) || !is_valid_tool_name(&name) || taken.contains(&name) {
+            continue;
+        }
+        taken.insert(name.clone());
+        called.insert(tool, name);
+    }
+    called
 }
 
 /// `name` + `_<suffix>`, cut so the whole stays within the length limit.
@@ -253,22 +344,29 @@ fn truncate_chars(s: &str, max: usize) -> String {
 
 /// Everything the engine needs to present tools to a model and translate calls
 /// in both directions.
+///
+/// The agent and a CLI subagent following a running command are offered the
+/// same tools, so the tools and the system prompt that lists them stay the
+/// same when a subagent starts or ends (#122). A call that doesn't apply where
+/// the model is ([`ToolRegistry::unavailable_here`]) is skipped with a note
+/// saying why.
 pub struct ToolRegistry {
     pub specs: Vec<ToolSpec>,
     mcp: HashMap<String, McpToolRef>,
-    /// Whether the model may type into a running command: only in a CLI
-    /// subagent. The client shows the Allow / Take over approval for such a
-    /// write only in a subagent's view, so a write from the main conversation
-    /// waits forever for an approval nobody can give (#66). There the model
-    /// asks the user to answer or stop the command instead.
-    pub(crate) pty_writes: bool,
+    /// Whether this turn is a CLI subagent's.
+    in_cli_subagent: bool,
+    /// The offered tools a CLI subagent can call: the ones the client lists
+    /// for one, which are the ones its view can show. It can't call MCP tools.
+    cli_subagent_tools: HashSet<String>,
+    /// The offered tools only a CLI subagent can call.
+    cli_subagent_only: HashSet<String>,
 }
 
 impl ToolRegistry {
     /// Build the registry from the request's advertised tool capabilities and
-    /// MCP context. A CLI subagent (`for_cli_subagent`) gets the tools the
-    /// client lists for one, which are the ones its view can show.
-    pub fn build(request: &api::Request, for_cli_subagent: bool) -> Self {
+    /// MCP context, for the agent or for a CLI subagent (`in_cli_subagent`).
+    /// Both are offered every tool either can call.
+    pub fn build(request: &api::Request, in_cli_subagent: bool) -> Self {
         let mut specs = Vec::new();
         let mut mcp = HashMap::new();
 
@@ -279,65 +377,108 @@ impl ToolRegistry {
         let cli_agent_tools = settings
             .map(|s| s.supported_cli_agent_tools.as_slice())
             .unwrap_or_default();
-        // Handing a command to the user is only for a subagent following one.
-        // Without a list for subagents, one gets the agent's tools.
-        let (supported, supports_transfer) = if for_cli_subagent && !cli_agent_tools.is_empty() {
+        // Without a list for subagents, one gets the agent's tools. Handing
+        // a command to the user is only for a subagent following one.
+        let (subagent_list, supports_transfer) = if cli_agent_tools.is_empty() {
+            (agent_tools, false)
+        } else {
             let transfer = api::ToolType::TransferShellCommandControlToUser as i32;
             (cli_agent_tools, cli_agent_tools.contains(&transfer))
-        } else {
-            (agent_tools, false)
         };
 
         // Only expose a built-in if the client said it supports it. `ToolType`
         // values are proto enum i32s; compare against the known variants.
-        let supports = |t: api::ToolType| supported.is_empty() || supported.contains(&(t as i32));
+        // A passive suggestion's request is no conversational turn: its own
+        // list (just `suggest_prompt`) is all it gets, and no subagent ever
+        // follows from it. An empty list there means no tools (the client
+        // sends one when the user turned prompt suggestions off), not all.
+        let is_passive_suggestion = is_passive_suggestion(request);
+        let listed = |list: &[i32], t: api::ToolType| list.is_empty() || list.contains(&(t as i32));
+        let for_agent = |t: api::ToolType| {
+            if is_passive_suggestion {
+                agent_tools.contains(&(t as i32))
+            } else {
+                listed(agent_tools, t)
+            }
+        };
+        let for_subagent = |t: api::ToolType| !is_passive_suggestion && listed(subagent_list, t);
+        let mut cli_subagent_tools = HashSet::new();
+        let mut cli_subagent_only = HashSet::new();
+        // Offers `spec` when either can call it.
+        let mut offer = |spec: ToolSpec, agent: bool, subagent: bool| {
+            if subagent {
+                cli_subagent_tools.insert(spec.name.clone());
+                if !agent {
+                    cli_subagent_only.insert(spec.name.clone());
+                }
+            }
+            if agent || subagent {
+                specs.push(spec);
+            }
+        };
 
-        if supports(api::ToolType::RunShellCommand) {
-            specs.push(spec_run_shell());
-        }
-        if supports(api::ToolType::ReadFiles) {
-            specs.push(spec_read_files());
-        }
-        if supports(api::ToolType::SearchCodebase) {
-            specs.push(spec_search_codebase());
-        }
-        if supports(api::ToolType::ApplyFileDiffs) {
-            specs.push(spec_apply_diffs());
-        }
-        if supports(api::ToolType::Grep) {
-            specs.push(spec_grep());
-        }
-        if supports(api::ToolType::FileGlobV2) {
-            specs.push(spec_file_glob());
-        }
+        use api::ToolType as T;
+        offer(
+            spec_run_shell(),
+            for_agent(T::RunShellCommand),
+            for_subagent(T::RunShellCommand),
+        );
+        offer(
+            spec_read_files(),
+            for_agent(T::ReadFiles),
+            for_subagent(T::ReadFiles),
+        );
+        offer(
+            spec_search_codebase(),
+            for_agent(T::SearchCodebase),
+            for_subagent(T::SearchCodebase),
+        );
+        offer(
+            spec_apply_diffs(),
+            for_agent(T::ApplyFileDiffs),
+            for_subagent(T::ApplyFileDiffs),
+        );
+        offer(spec_grep(), for_agent(T::Grep), for_subagent(T::Grep));
+        offer(
+            spec_file_glob(),
+            for_agent(T::FileGlobV2),
+            for_subagent(T::FileGlobV2),
+        );
         // Only for the passive-suggestion request. The client treats a
         // suggestion from an ordinary turn as running until the user acts on
         // its chip, so the turn would look unfinished (#89).
-        let is_passive_suggestion = matches!(
-            request
-                .input
-                .as_ref()
-                .and_then(|input| input.r#type.as_ref()),
-            Some(api::request::input::Type::GeneratePassiveSuggestions(_))
+        if is_passive_suggestion {
+            offer(spec_suggest_prompt(), for_agent(T::SuggestPrompt), false);
+        }
+        offer(
+            spec_read_shell_output(),
+            for_agent(T::ReadShellCommandOutput),
+            for_subagent(T::ReadShellCommandOutput),
         );
-        if is_passive_suggestion && supports(api::ToolType::SuggestPrompt) {
-            specs.push(spec_suggest_prompt());
-        }
-        if supports(api::ToolType::ReadShellCommandOutput) {
-            specs.push(spec_read_shell_output());
-        }
-        let pty_writes = for_cli_subagent;
-        if pty_writes && supports(api::ToolType::WriteToLongRunningShellCommand) {
-            specs.push(spec_write_to_shell());
-        }
-        if supports_transfer {
-            specs.push(spec_transfer_to_user());
-        }
+        // Typing into a running command is only for a CLI subagent. The
+        // client shows the Allow / Take over approval for such a write only in
+        // a subagent's view, so a write from the main conversation waits
+        // forever for an approval nobody can give (#66).
+        offer(
+            spec_write_to_shell(),
+            false,
+            for_subagent(T::WriteToLongRunningShellCommand),
+        );
+        offer(
+            spec_transfer_to_user(),
+            false,
+            supports_transfer && !is_passive_suggestion,
+        );
 
         // MCP tools: forward name/description/schema verbatim, remember which
         // server each came from so we can populate `CallMCPTool.server_id`.
-        // (A CLI subagent can't call them.)
-        if let Some(ctx) = request.mcp_context.as_ref().filter(|_| !for_cli_subagent) {
+        // (A CLI subagent can't call them, and neither can a passive
+        // suggestion's request: its list is all it gets.)
+        if let Some(ctx) = request
+            .mcp_context
+            .as_ref()
+            .filter(|_| !is_passive_suggestion)
+        {
             let names = McpToolNames::from_request(request);
             // A stable order, whatever order the client lists servers in: the
             // tools and the system prompt that lists them stay the same from
@@ -381,7 +522,9 @@ impl ToolRegistry {
         Self {
             specs,
             mcp,
-            pty_writes,
+            in_cli_subagent,
+            cli_subagent_tools,
+            cli_subagent_only,
         }
     }
 
@@ -390,12 +533,55 @@ impl ToolRegistry {
         self.specs.iter().any(|spec| spec.name == name)
     }
 
+    /// Why the offered tool `name` can't be called where the model is now
+    /// (in a CLI subagent or not), if it can't.
+    pub fn unavailable_here(&self, name: &str) -> Option<&'static str> {
+        if !self.offers(name) {
+            return None;
+        }
+        if self.in_cli_subagent {
+            (!self.cli_subagent_tools.contains(name))
+                .then_some("it isn't available while you follow a running command")
+        } else {
+            self.cli_subagent_only
+                .contains(name)
+                .then_some("it works only while you follow a running command")
+        }
+    }
+
+    /// The offered tools a CLI subagent can call, and those only it can
+    /// call, in the order they're offered, when the two differ from what the
+    /// agent can call (for the system prompt). Nothing when a subagent can
+    /// call no tool at all (a passive suggestion's request, say).
+    pub(crate) fn cli_subagent_limits(&self) -> Option<(Vec<&str>, Vec<&str>)> {
+        let names = |set: &HashSet<String>| -> Vec<&str> {
+            self.specs
+                .iter()
+                .map(|spec| spec.name.as_str())
+                .filter(|name| set.contains(*name))
+                .collect()
+        };
+        let all_for_subagent = self
+            .specs
+            .iter()
+            .all(|spec| self.cli_subagent_tools.contains(&spec.name));
+        (!self.cli_subagent_tools.is_empty()
+            && (!all_for_subagent || !self.cli_subagent_only.is_empty()))
+        .then(|| {
+            (
+                names(&self.cli_subagent_tools),
+                names(&self.cli_subagent_only),
+            )
+        })
+    }
+
     /// Encode a model `tool_use` into the Warp `ToolCall` oneof payload, so the
-    /// client can execute it natively. Returns `None` for an unknown tool, or one
-    /// not offered this turn (a CLI subagent gets only some of them).
+    /// client can execute it natively. Returns `None` for an unknown tool, one
+    /// not offered this turn, or one that doesn't apply where the model is
+    /// ([`Self::unavailable_here`]).
     pub fn encode(&self, name: &str, input: &Value) -> Option<api::message::tool_call::Tool> {
         use api::message::tool_call as tc;
-        if !self.offers(name) {
+        if !self.offers(name) || self.unavailable_here(name).is_some() {
             return None;
         }
         match name {
@@ -455,8 +641,6 @@ impl ToolRegistry {
                     },
                 ))
             }
-            // Not offered (see `pty_writes`): a call is skipped with a note.
-            BUILTIN_WRITE_TO_SHELL if !self.pty_writes => None,
             BUILTIN_WRITE_TO_SHELL => {
                 use tc::write_to_long_running_shell_command::Mode;
                 use tc::write_to_long_running_shell_command::mode::Mode as M;
@@ -630,18 +814,16 @@ pub(crate) fn decode_tool_call_named(
 pub fn decode_history_result(result: &api::message::ToolCallResult) -> ToolResult {
     use api::message::tool_call_result::Result as R;
     let (content, is_error) = match &result.result {
-        Some(R::RunShellCommand(r)) => format_shell_result(r, Replay::History),
+        Some(R::RunShellCommand(r)) => format_shell_result(r),
         Some(R::ReadFiles(r)) => format_read_files(r),
         Some(R::SearchCodebase(r)) => format_search(r),
         Some(R::ApplyFileDiffs(r)) => format_apply_diffs(r),
         Some(R::Grep(r)) => format_grep(r),
         Some(R::FileGlobV2(r)) => format_file_glob(r),
         Some(R::CallMcpTool(r)) => format_mcp(r),
-        Some(R::ReadShellCommandOutput(r)) => format_read_shell_output(r, Replay::History),
-        Some(R::WriteToLongRunningShellCommand(r)) => format_write_to_shell(r, Replay::History),
-        Some(R::TransferShellCommandControlToUser(r)) => {
-            format_transfer_to_user(r, Replay::History)
-        }
+        Some(R::ReadShellCommandOutput(r)) => format_read_shell_output(r),
+        Some(R::WriteToLongRunningShellCommand(r)) => format_write_to_shell(r),
+        Some(R::TransferShellCommandControlToUser(r)) => format_transfer_to_user(r),
         Some(other) => (format!("{other:?}"), false),
         None => ("(no result)".to_string(), false),
     };
@@ -658,16 +840,16 @@ pub fn decode_history_result(result: &api::message::ToolCallResult) -> ToolResul
 pub fn decode_input_result(result: &api::request::input::ToolCallResult) -> ToolResult {
     use api::request::input::tool_call_result::Result as R;
     let (content, is_error) = match &result.result {
-        Some(R::RunShellCommand(r)) => format_shell_result(r, Replay::Live),
+        Some(R::RunShellCommand(r)) => format_shell_result(r),
         Some(R::ReadFiles(r)) => format_read_files(r),
         Some(R::SearchCodebase(r)) => format_search(r),
         Some(R::ApplyFileDiffs(r)) => format_apply_diffs(r),
         Some(R::Grep(r)) => format_grep(r),
         Some(R::FileGlobV2(r)) => format_file_glob(r),
         Some(R::CallMcpTool(r)) => format_mcp(r),
-        Some(R::ReadShellCommandOutput(r)) => format_read_shell_output(r, Replay::Live),
-        Some(R::WriteToLongRunningShellCommand(r)) => format_write_to_shell(r, Replay::Live),
-        Some(R::TransferShellCommandControlToUser(r)) => format_transfer_to_user(r, Replay::Live),
+        Some(R::ReadShellCommandOutput(r)) => format_read_shell_output(r),
+        Some(R::WriteToLongRunningShellCommand(r)) => format_write_to_shell(r),
+        Some(R::TransferShellCommandControlToUser(r)) => format_transfer_to_user(r),
         Some(other) => (format!("{other:?}"), false),
         None => ("(no result)".to_string(), false),
     };
@@ -743,25 +925,23 @@ fn ended(command_id: &str) -> CommandState {
 }
 
 /// The command the user asked about while it runs: its `command_id`, and what
-/// the model is told about it (the full snapshot when `replay` is `Live`, the
-/// short record kept in the subagent call otherwise).
-pub fn running_command_brief(
-    running: &api::RunningShellCommand,
-    replay: Replay,
-) -> Option<(String, String)> {
+/// the model is told about it, the same live and from the subagent call that
+/// keeps it (#122).
+pub fn running_command_brief(running: &api::RunningShellCommand) -> Option<(String, String)> {
     let snapshot = running.snapshot.as_ref()?;
     if snapshot.command_id.is_empty() {
         return None;
     }
-    let (text, _) = format_snapshot(&running.command, snapshot, replay);
+    let (text, _) = format_snapshot(&running.command, snapshot);
     Some((
         snapshot.command_id.clone(),
         format!("The user is asking about this command, running in their terminal:\n{text}"),
     ))
 }
 
-/// A finished CLI subagent, as the model sees it: one wait on the command,
-/// answered with the subagent's summary of how it ended.
+/// A finished CLI subagent whose subtask the request doesn't have, as the
+/// model sees it: one wait on the command, answered with the subagent's
+/// summary of how it ended.
 pub fn cli_subagent_as_tool_call(
     tool_call_id: &str,
     command_id: &str,
@@ -783,19 +963,36 @@ pub fn cli_subagent_as_tool_call(
 
 // ---- result formatters (Warp result proto -> human/model-readable text) ----
 
-/// Whether a result is being shown to the model for the first time (this
-/// request's input) or replayed from the conversation's history.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Replay {
-    Live,
-    History,
+/// How many trailing lines of a still-running command's output its result
+/// shows ([`output_tail`]).
+const SNAPSHOT_LINES: usize = 100;
+
+/// The most bytes of those lines it shows: a minified file or a progress bar
+/// can be one very long line.
+const SNAPSHOT_BYTES: usize = 16_000;
+
+/// The end of a running command's `output` that the model is shown, and if
+/// that isn't all of it, how much it is. Every later request repeats it, so
+/// it is kept short: the last [`SNAPSHOT_LINES`] lines, and of those the last
+/// [`SNAPSHOT_BYTES`] bytes.
+pub(crate) fn output_tail(output: &str) -> (String, Option<String>) {
+    let lines: Vec<&str> = output.lines().collect();
+    let shown = lines[lines.len().saturating_sub(SNAPSHOT_LINES)..].join("\n");
+    if shown.len() > SNAPSHOT_BYTES {
+        let mut cut_at = shown.len() - SNAPSHOT_BYTES;
+        while !shown.is_char_boundary(cut_at) {
+            cut_at += 1;
+        }
+        let shown = shown[cut_at..].to_string();
+        let cut = format!("the last {} bytes", shown.len());
+        return (shown, Some(cut));
+    }
+    let cut = (lines.len() > SNAPSHOT_LINES)
+        .then(|| format!("the last {SNAPSHOT_LINES} of {} lines", lines.len()));
+    (shown, cut)
 }
 
-/// How many trailing lines of a still-running command's output are replayed
-/// from history. The live result shows all of it.
-const HISTORY_SNAPSHOT_LINES: usize = 40;
-
-fn format_shell_result(r: &api::RunShellCommandResult, replay: Replay) -> (String, bool) {
+fn format_shell_result(r: &api::RunShellCommandResult) -> (String, bool) {
     use api::run_shell_command_result::Result as R;
     match &r.result {
         Some(R::CommandFinished(f)) => format_finished(&r.command, f),
@@ -803,41 +1000,32 @@ fn format_shell_result(r: &api::RunShellCommandResult, replay: Replay) -> (Strin
             format!("$ {}\n(permission denied by user)", r.command),
             true,
         ),
-        Some(R::LongRunningCommandSnapshot(s)) => format_snapshot(&r.command, s, replay),
+        Some(R::LongRunningCommandSnapshot(s)) => format_snapshot(&r.command, s),
         None => (format!("$ {}\n(no output)", r.command), false),
     }
 }
 
-fn format_read_shell_output(
-    r: &api::ReadShellCommandOutputResult,
-    replay: Replay,
-) -> (String, bool) {
+fn format_read_shell_output(r: &api::ReadShellCommandOutputResult) -> (String, bool) {
     use api::read_shell_command_output_result::Result as R;
     match &r.result {
         Some(R::CommandFinished(f)) => format_finished(&r.command, f),
-        Some(R::LongRunningCommandSnapshot(s)) => format_snapshot(&r.command, s, replay),
+        Some(R::LongRunningCommandSnapshot(s)) => format_snapshot(&r.command, s),
         Some(R::Error(e)) => format_shell_error(e),
         None => ("(no result)".to_string(), false),
     }
 }
 
-fn format_write_to_shell(
-    r: &api::WriteToLongRunningShellCommandResult,
-    replay: Replay,
-) -> (String, bool) {
+fn format_write_to_shell(r: &api::WriteToLongRunningShellCommandResult) -> (String, bool) {
     use api::write_to_long_running_shell_command_result::Result as R;
     match &r.result {
         Some(R::CommandFinished(f)) => format_finished("", f),
-        Some(R::LongRunningCommandSnapshot(s)) => format_snapshot("", s, replay),
+        Some(R::LongRunningCommandSnapshot(s)) => format_snapshot("", s),
         Some(R::Error(e)) => format_shell_error(e),
         None => ("(no result)".to_string(), false),
     }
 }
 
-fn format_transfer_to_user(
-    r: &api::TransferShellCommandControlToUserResult,
-    replay: Replay,
-) -> (String, bool) {
+fn format_transfer_to_user(r: &api::TransferShellCommandControlToUserResult) -> (String, bool) {
     use api::transfer_shell_command_control_to_user_result::Result as R;
     match &r.result {
         Some(R::CommandFinished(f)) => {
@@ -848,7 +1036,7 @@ fn format_transfer_to_user(
             )
         }
         Some(R::LongRunningCommandSnapshot(s)) => {
-            let (text, is_error) = format_snapshot("", s, replay);
+            let (text, is_error) = format_snapshot("", s);
             (
                 format!("The user handed the command back to you.\n{text}"),
                 is_error,
@@ -856,6 +1044,72 @@ fn format_transfer_to_user(
         }
         Some(R::Error(e)) => format_shell_error(e),
         None => ("(no result)".to_string(), false),
+    }
+}
+
+/// A tool call the engine didn't send the client: a tool that isn't offered,
+/// doesn't apply where the model is, or got arguments it can't use. The note
+/// the user sees keeps it in its `server_message_data` (which the client sends
+/// back unchanged), and later requests replay it as the model made it, with
+/// an error result: the turn the model made is the one it gets back (#122).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkippedCall {
+    pub id: String,
+    pub name: String,
+    pub input: Value,
+    /// Why it was skipped.
+    pub why: String,
+}
+
+/// The key `server_message_data` holds a [`SkippedCall`] under.
+const SKIPPED_CALL_KEY: &str = "uncaged_skipped_call_v1";
+
+impl SkippedCall {
+    /// What the user sees, in the note's text.
+    pub fn note(&self) -> String {
+        format!("(Skipped a `{}` call: {}.)", self.name, self.why)
+    }
+
+    pub fn to_server_data(&self) -> String {
+        json!({ SKIPPED_CALL_KEY: self }).to_string()
+    }
+
+    /// Reads back [`Self::to_server_data`]; anything else is `None`.
+    pub fn from_server_data(data: &str) -> Option<Self> {
+        if data.is_empty() {
+            return None;
+        }
+        let mut value: Value = serde_json::from_str(data).ok()?;
+        serde_json::from_value(value.get_mut(SKIPPED_CALL_KEY)?.take()).ok()
+    }
+
+    /// The call, as the model made it, and its result. A name or input
+    /// model APIs would reject in a past call (a name with a dot, arguments
+    /// that aren't an object) is made one they accept: kept as made, it would
+    /// fail every later request of the conversation.
+    pub fn as_tool_call(&self) -> (ToolUse, ToolResult) {
+        let name = if is_valid_tool_name(&self.name) {
+            self.name.clone()
+        } else {
+            clean_tool_name(&self.name)
+        };
+        let input = if self.input.is_object() {
+            self.input.clone()
+        } else {
+            json!({})
+        };
+        (
+            ToolUse {
+                id: self.id.clone(),
+                name,
+                input,
+            },
+            ToolResult {
+                id: self.id.clone(),
+                content: format!("The call was skipped: {}.", self.why),
+                is_error: true,
+            },
+        )
     }
 }
 
@@ -927,33 +1181,22 @@ fn format_finished(command: &str, f: &api::ShellCommandFinished) -> (String, boo
 
 /// A command the client stopped waiting for while it was still running. The
 /// terminal can't run another command until it finishes, so tell the model how
-/// to follow up on it. Replayed from history, it is only a short record: the
-/// command has usually finished since, and the full output and the hint would
-/// otherwise repeat on every later request.
-fn format_snapshot(
-    command: &str,
-    s: &api::LongRunningShellCommandSnapshot,
-    replay: Replay,
-) -> (String, bool) {
-    if replay == Replay::History {
-        let lines: Vec<&str> = s.output.lines().collect();
-        let tail = lines[lines.len().saturating_sub(HISTORY_SNAPSHOT_LINES)..].join("\n");
-        return (
-            format!(
-                "{}(was still running at this point, command_id: {})\n{tail}",
-                command_line(command),
-                s.command_id,
-            ),
-            false,
-        );
-    }
+/// to follow up on it.
+///
+/// It reads the same on every request, from this one's input and from the
+/// history alike: a turn the model has answered must not change under it
+/// (#122). So the output is cut to its end ([`output_tail`]), which every
+/// later request repeats; the full output comes when the command finishes.
+fn format_snapshot(command: &str, s: &api::LongRunningShellCommandSnapshot) -> (String, bool) {
+    let (shown, cut) = output_tail(&s.output);
+    let cut = cut.map(|cut| format!(" ({cut})")).unwrap_or_default();
     let screen = if s.is_alt_screen_active {
         "It is showing a full-screen program. Its screen"
     } else {
         "Its output so far"
     };
     // The client marks where the cursor is, which shows what's being typed into.
-    let cursor = if !s.cursor.is_empty() && s.output.contains(&s.cursor) {
+    let cursor = if !s.cursor.is_empty() && shown.contains(&s.cursor) {
         format!(" ({} marks the cursor)", s.cursor)
     } else {
         String::new()
@@ -961,13 +1204,12 @@ fn format_snapshot(
     (
         format!(
             "{}(still running, command_id: {id})\n\
-             {screen}{cursor}:\n{output}\n\n\
+             {screen}{cut}{cursor}:\n{shown}\n\n\
              The terminal can't run another command until this one finishes. Use \
              `{BUILTIN_READ_SHELL_OUTPUT}` with command_id \"{id}\" to wait for it or check on \
              it.",
             command_line(command),
             id = s.command_id,
-            output = s.output,
         ),
         false,
     )

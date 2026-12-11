@@ -735,3 +735,94 @@ fn restored_conversation_does_not_re_enter_waiting_for_events() {
 
     assert_eq!(conversation.status(), &ConversationStatus::Success);
 }
+
+/// A message in `task_id` holding `message`.
+fn message_in(task_id: &str, id: &str, message: api::message::Message) -> api::Message {
+    api::Message {
+        id: id.to_string(),
+        task_id: task_id.to_string(),
+        message: Some(message),
+        ..Default::default()
+    }
+}
+
+/// A tool result saved with the terminal's working directory `pwd`.
+fn result_in(task_id: &str, id: &str, tool_call_id: &str, pwd: &str) -> api::Message {
+    message_in(
+        task_id,
+        id,
+        api::message::Message::ToolCallResult(api::message::ToolCallResult {
+            tool_call_id: tool_call_id.to_string(),
+            context: Some(api::InputContext {
+                directory: Some(api::input_context::Directory {
+                    pwd: pwd.to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            result: None,
+        }),
+    )
+}
+
+#[test]
+fn an_ended_subtasks_directories_still_count() {
+    // The agent went to b only while a subagent followed a command there.
+    // The subagent has ended, so its subtask isn't sent with requests any
+    // more, but b's MCP servers stay on offer (#122).
+    let root = api::Task {
+        id: "root-task".to_string(),
+        messages: vec![
+            result_in("root-task", "m1", "tc-1", "/work/a"),
+            message_in(
+                "root-task",
+                "m2",
+                api::message::Message::ToolCall(api::message::ToolCall {
+                    tool_call_id: "call-sub".to_string(),
+                    tool: Some(api::message::tool_call::Tool::Subagent(
+                        api::message::tool_call::Subagent {
+                            task_id: "sub-task".to_string(),
+                            ..Default::default()
+                        },
+                    )),
+                }),
+            ),
+            message_in(
+                "root-task",
+                "m3",
+                api::message::Message::ToolCallResult(api::message::ToolCallResult {
+                    tool_call_id: "call-sub".to_string(),
+                    result: Some(api::message::tool_call_result::Result::Subagent(
+                        Default::default(),
+                    )),
+                    context: None,
+                }),
+            ),
+        ],
+        ..Default::default()
+    };
+    let subtask = api::Task {
+        id: "sub-task".to_string(),
+        messages: vec![result_in("sub-task", "s1", "tc-2", "/work/b")],
+        dependencies: Some(api::task::Dependencies {
+            parent_task_id: "root-task".to_string(),
+        }),
+        ..Default::default()
+    };
+    let conversation =
+        AIConversation::new_restored(AIConversationId::new(), vec![root, subtask], None).unwrap();
+
+    let active: Vec<_> = conversation
+        .compute_active_tasks()
+        .into_iter()
+        .map(|task| task.id)
+        .collect();
+    assert_eq!(active, ["root-task"]);
+    assert_eq!(
+        conversation
+            .saved_directories()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        ["/work/a", "/work/b"]
+    );
+}

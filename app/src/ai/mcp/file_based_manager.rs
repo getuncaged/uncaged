@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,12 @@ pub struct FileBasedMCPManager {
     file_based_servers: HashMap<u64, TemplatableMCPServerInstallation>,
     /// Reverse mapping: logical root path → provider → set of server hashes.
     file_based_servers_by_root: HashMap<PathBuf, HashMap<MCPProvider, HashSet<u64>>>,
+    /// The repository root of each directory looked up, if it has one. Finding
+    /// it resolves the path on the filesystem, which a stale network mount can
+    /// stall, and every agent request asks for each directory its conversation
+    /// has been in ([`Self::get_servers_for_saved_directory`]), so those are
+    /// looked up once.
+    repo_roots: RefCell<HashMap<PathBuf, Option<PathBuf>>>,
 }
 
 impl FileBasedMCPManager {
@@ -43,6 +50,7 @@ impl FileBasedMCPManager {
         Self {
             file_based_servers: Default::default(),
             file_based_servers_by_root: Default::default(),
+            repo_roots: Default::default(),
         }
     }
 
@@ -74,6 +82,38 @@ impl FileBasedMCPManager {
         let repo_root = DetectedRepositories::as_ref(app)
             .get_root_for_path(&LocalOrRemotePath::Local(cwd.to_path_buf()))
             .and_then(|r| PathBuf::try_from(r).ok());
+        self.repo_roots
+            .borrow_mut()
+            .insert(cwd.to_path_buf(), repo_root.clone());
+        self.servers_for_repo_root(repo_root)
+    }
+
+    /// Get file-based MCP servers in scope for a directory an agent
+    /// conversation has been in. Its repository root is looked up once, or
+    /// taken from when it was the working directory.
+    pub fn get_servers_for_saved_directory(
+        &self,
+        directory: &Path,
+        app: &AppContext,
+    ) -> Vec<&TemplatableMCPServerInstallation> {
+        let repo_root = self
+            .repo_roots
+            .borrow_mut()
+            .entry(directory.to_path_buf())
+            .or_insert_with(|| {
+                DetectedRepositories::as_ref(app)
+                    .get_root_for_path(&LocalOrRemotePath::Local(directory.to_path_buf()))
+                    .and_then(|r| PathBuf::try_from(r).ok())
+            })
+            .clone();
+        self.servers_for_repo_root(repo_root)
+    }
+
+    /// The servers of the user's home directory and of `repo_root`.
+    fn servers_for_repo_root(
+        &self,
+        repo_root: Option<PathBuf>,
+    ) -> Vec<&TemplatableMCPServerInstallation> {
         let candidate_roots = [dirs::home_dir(), repo_root];
 
         let mut servers = Vec::new();

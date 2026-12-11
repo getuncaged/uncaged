@@ -132,11 +132,6 @@ pub struct Reasoning {
     /// `reasoning_content` / `reasoning` block, this is also what is sent back.
     pub text: String,
     pub replay: ReasoningReplay,
-    /// How many of the turn's tool calls the model made before this block, so
-    /// a provider can send it back in its original place.
-    pub after_tool_uses: usize,
-    /// Whether the turn's text had started before this block.
-    pub after_text: bool,
 }
 
 impl Reasoning {

@@ -126,10 +126,14 @@ pub fn cli_subagent_call_message(
 
 /// The result that ends a subagent call. Once it's in the parent task, the
 /// client stops sending the subtask.
+///
+/// `context` is the first context saved in the subtask: the client stops
+/// sending the subtask, and the system prompt's environment may come from it.
 pub fn subagent_result_message(
     message_id: &str,
     tool_call_id: &str,
     payload: &str,
+    context: Option<api::InputContext>,
     request_id: &str,
 ) -> api::Message {
     api::Message {
@@ -142,7 +146,7 @@ pub fn subagent_result_message(
                         payload: payload.to_string(),
                     },
                 )),
-                ..Default::default()
+                context,
             },
         )),
         request_id: request_id.to_string(),
@@ -260,10 +264,15 @@ fn now_timestamp() -> prost_types::Timestamp {
 /// (`system_prompt::for_history`), in the field Warp's server filled: later
 /// requests render the turn from it word for word, so the history the model
 /// sees never changes under it (#121).
+///
+/// `running_command` is what the model was told about the command the user
+/// asked about, saved when a subagent already follows it
+/// (`request_parse::running_command_data`).
 pub fn user_query_message(
     message_id: &str,
     query: &str,
     context: Option<api::InputContext>,
+    running_command: Option<&str>,
     request_id: &str,
 ) -> api::Message {
     api::Message {
@@ -273,6 +282,35 @@ pub fn user_query_message(
             context,
             ..Default::default()
         })),
+        request_id: request_id.to_string(),
+        timestamp: Some(now_timestamp()),
+        server_message_data: running_command
+            .map(crate::request_parse::running_command_data)
+            .unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+/// A system query echoed into the task: an input the client sent in place of
+/// a message (a Clone repository or `/create-new-project` request, a resume,
+/// a request for a summary), as Warp's server saved it. The client restores
+/// the first two as the inputs it showed, and the others not at all.
+/// `context` is what the engine rendered the turn with, as in
+/// [`user_query_message`].
+pub fn system_query_message(
+    message_id: &str,
+    kind: api::message::system_query::Type,
+    context: Option<api::InputContext>,
+    request_id: &str,
+) -> api::Message {
+    api::Message {
+        id: message_id.to_string(),
+        message: Some(api::message::Message::SystemQuery(
+            api::message::SystemQuery {
+                r#type: Some(kind),
+                context,
+            },
+        )),
         request_id: request_id.to_string(),
         timestamp: Some(now_timestamp()),
         ..Default::default()
@@ -337,18 +375,30 @@ pub fn tool_call_message(
 ///
 /// It carries this request's id and a timestamp like every other message the
 /// engine adds: a restored conversation splits exchanges on the request id.
+/// And the terminal's working directory when the result came back, if known:
+/// with the directories saved with user turns, the client knows every
+/// directory the conversation has been in, and keeps offering their MCP
+/// servers (#122).
 pub fn tool_call_result_message(
     message_id: &str,
     result: &api::request::input::ToolCallResult,
+    directory: Option<&str>,
     request_id: &str,
 ) -> api::Message {
+    let context = directory.map(|pwd| api::InputContext {
+        directory: Some(api::input_context::Directory {
+            pwd: pwd.to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
     api::Message {
         id: message_id.to_string(),
         message: Some(api::message::Message::ToolCallResult(
             api::message::ToolCallResult {
                 tool_call_id: result.tool_call_id.clone(),
                 result: result.result.as_ref().map(history_result),
-                ..Default::default()
+                context,
             },
         )),
         request_id: request_id.to_string(),

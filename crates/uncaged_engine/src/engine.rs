@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use futures::stream::BoxStream;
+use futures::stream::{self, BoxStream};
 
 use crate::config::UncagedConfig;
 use crate::model::{Conversation, NeutralMsg};
@@ -19,7 +19,8 @@ use crate::proto::api;
 use crate::providers::ProviderEvent;
 use crate::tools::{
     ANSWERED_WAIT_ID_PREFIX, BUILTIN_TRANSFER_TO_USER, CommandState, SKIPPED_WAIT_ID_PREFIX,
-    ToolRegistry, command_state, decode_input_result, transfer_to_user, wait_for,
+    SkippedCall, ToolRegistry, called_name_data, command_state, decode_input_result,
+    is_passive_suggestion, transfer_to_user, wait_for,
 };
 use crate::{providers, request_parse, system_prompt, wire};
 
@@ -41,31 +42,68 @@ pub(crate) fn run_turn_with(
     build_provider: impl FnOnce(&str, Option<&str>) -> Box<dyn providers::Provider>,
 ) -> EngineStream {
     let parsed = request_parse::parse(request);
-    let subagents = plan_subagents(&parsed);
+    // A passive suggestion is a background request: it neither ends nor
+    // joins a subagent following a command. Its reply would go to the root,
+    // but the client reads only its calls and keeps none of it in the
+    // conversation (`passive_suggestions/maa.rs`), so nothing it says stands
+    // between a subagent's messages on later requests.
+    let passive_suggestion = is_passive_suggestion(request);
+    let subagents = if passive_suggestion {
+        SubagentPlan::default()
+    } else {
+        plan_subagents(&parsed)
+    };
     let registry = ToolRegistry::build(request, subagents.target.is_some());
-    let system = system_prompt::build(request, &registry.specs);
+    // Its calls are all a passive suggestion is for. Offered none (the client
+    // sends one when only passive code diffs are on and no file can be read),
+    // it can't make one, so the model isn't run.
+    if passive_suggestion && registry.specs.is_empty() {
+        let run_id = request_parse::new_id();
+        let request_id = request_parse::new_id();
+        return stream::iter([
+            Ok(wire::init_event(
+                &parsed.conversation_id,
+                &request_id,
+                &run_id,
+            )),
+            Ok(wire::finished_done()),
+        ])
+        .boxed();
+    }
+    let system = system_prompt::build(request, &registry);
 
     // Uncaged one-history: the user inputs of THIS turn, to echo into the task
     // so persisted tasks carry the full exchange (see wire::user_query_message).
     // The first keeps the context the turn was rendered with, so later
     // requests render it the same way (#121).
-    let echo_queries: Vec<(String, Option<api::InputContext>)> = request
+    let echo_queries: Vec<(request_parse::EchoedInput, Option<api::InputContext>)> = request
         .input
         .as_ref()
         .map(|input| {
-            let context = input.context.as_ref().map(system_prompt::for_history);
-            request_parse::echoed_queries(input)
+            let context =
+                request_parse::input_context(input).map(|ctx| system_prompt::for_history(&ctx));
+            request_parse::echoed_inputs(input)
                 .into_iter()
                 .enumerate()
-                .map(|(at, query)| (query, context.clone().filter(|_| at == 0)))
+                .map(|(at, echoed)| (echoed, context.clone().filter(|_| at == 0)))
                 .collect()
         })
         .unwrap_or_default();
+    // A question about a command a subagent already follows keeps what the
+    // model is told about the command with it, where later requests read it.
+    let asked_command = match (&parsed.user_query, &subagents.target) {
+        (
+            Some(request_parse::UserQueryTarget::NewCliSubagent { brief, .. }),
+            Some(SubagentTarget::Existing(_)),
+        ) => Some(brief.clone()),
+        _ => None,
+    };
 
     let conversation = Conversation {
         system_prompt: system,
         messages: parsed.messages,
         tools: registry.specs.clone(),
+        passive_suggestion,
     };
 
     let provider = build_provider(&parsed.conversation_id, parsed.working_directory.as_deref());
@@ -75,6 +113,7 @@ pub(crate) fn run_turn_with(
     let conversation_id = parsed.conversation_id.clone();
     let call_tasks = parsed.call_tasks;
     let new_tool_results = parsed.new_tool_results;
+    let directory = parsed.working_directory.clone();
 
     tokio::spawn(async move {
         drive(
@@ -85,8 +124,10 @@ pub(crate) fn run_turn_with(
             target_task_id,
             TurnTasks {
                 new_tool_results,
+                directory,
                 call_tasks,
                 echo_queries,
+                asked_command,
                 subagents,
             },
             tx,
@@ -100,11 +141,15 @@ pub(crate) fn run_turn_with(
 /// Which tasks a turn's messages go to.
 struct TurnTasks {
     new_tool_results: Vec<api::request::input::ToolCallResult>,
+    /// The terminal's working directory, saved with the results.
+    directory: Option<String>,
     /// The task each tool call is in, by tool-call id.
     call_tasks: HashMap<String, String>,
     /// This turn's user inputs, echoed into the task the reply goes to, the
     /// first with the turn's context.
-    echo_queries: Vec<(String, Option<api::InputContext>)>,
+    echo_queries: Vec<(request_parse::EchoedInput, Option<api::InputContext>)>,
+    /// The command the user asked about, saved with the first echoed query.
+    asked_command: Option<String>,
     subagents: SubagentPlan,
 }
 
@@ -115,8 +160,10 @@ struct TurnTasks {
 /// it.
 #[derive(Debug, Default, PartialEq)]
 struct SubagentPlan {
-    /// Subagents to end, each with how its command ended.
-    close: Vec<(request_parse::CliSubtask, String)>,
+    /// Subagents to end, each with how its command ended, and what the model
+    /// is told after its subtask, if anything: how a command that exited
+    /// while the user had it ended, when no call is answered with it.
+    close: Vec<(request_parse::CliSubtask, String, Option<String>)>,
     /// The subagent the reply goes to, if any.
     target: Option<SubagentTarget>,
     /// Whether the reply answers the user's message to that subagent (or the
@@ -199,18 +246,22 @@ fn plan_subagents(parsed: &request_parse::ParsedHistory) -> SubagentPlan {
                 .get(&subtask.command_id)
                 .map(String::as_str)
                 .unwrap_or("The command finished.");
+            let told = parsed
+                .finished_commands
+                .iter()
+                .find(|(command_id, _)| *command_id == subtask.command_id)
+                .map(|(_, how)| how.clone());
             plan.close
-                .push((subtask.clone(), ended_subagent(subtask, how)));
+                .push((subtask.clone(), ended_subagent(subtask, how), told));
         } else if to_agent {
-            // Like a snapshot replayed from history, a short record: the
-            // command_id is enough to pick it up again.
+            // A short record: the command_id is enough to pick it up again.
             let how = format!(
                 "Stopped following command {id} (it may still be running) when the user sent \
                  a new message.",
                 id = subtask.command_id,
             );
             plan.close
-                .push((subtask.clone(), ended_subagent(subtask, &how)));
+                .push((subtask.clone(), ended_subagent(subtask, &how), None));
         } else {
             kept.push(subtask);
         }
@@ -324,8 +375,10 @@ async fn drive(
     let run_id = request_parse::new_id();
     let TurnTasks {
         new_tool_results,
+        directory,
         call_tasks,
         echo_queries,
+        mut asked_command,
         subagents,
     } = turn;
 
@@ -355,7 +408,12 @@ async fn drive(
                 .unwrap_or(&root_task_id);
             wire::add_message(
                 task_id,
-                wire::tool_call_result_message(&message_id, result, &request_id),
+                wire::tool_call_result_message(
+                    &message_id,
+                    result,
+                    directory.as_deref(),
+                    &request_id,
+                ),
             )
         })
         .collect();
@@ -364,12 +422,21 @@ async fn drive(
     //    takes over from). Then hand a still-running command to a subagent.
     //    The reply goes to that subagent, or to the root, after the user's
     //    message.
-    for (subtask, payload) in &subagents.close {
+    for (subtask, payload, told) in &subagents.close {
         let message_id = request_parse::new_id();
-        actions.push(wire::add_message(
-            &root_task_id,
-            wire::subagent_result_message(&message_id, &subtask.call_id, payload, &request_id),
-        ));
+        let mut message = wire::subagent_result_message(
+            &message_id,
+            &subtask.call_id,
+            payload,
+            subtask.saved_context.as_deref().cloned(),
+            &request_id,
+        );
+        // The model reads the subtask in place later, so what it was told
+        // after it is kept to tell it there again (#122).
+        if let Some(told) = told {
+            message.server_message_data = request_parse::ended_note_data(told);
+        }
+        actions.push(wire::add_message(&root_task_id, message));
     }
     // The reply's task, and if it's a subagent's, the subagent call and the
     // command it follows.
@@ -403,20 +470,43 @@ async fn drive(
                 transcript: String::new(),
                 awaiting_answer: false,
                 waiting_after_skip: false,
+                saved_context: None,
             };
             (subtask_id, Some(subtask))
         }
         None => (root_task_id.clone(), None),
     };
+    // A subagent's result keeps its subtask's first saved context, for a
+    // request that doesn't have the subtask once it ends. A subtask with none
+    // yet gets this turn's, echoed into it below, in case it ends this turn
+    // too.
+    let subagent = subagent.map(|mut subtask| {
+        if subtask.saved_context.is_none() {
+            subtask.saved_context = echo_queries
+                .iter()
+                .find_map(|(_, context)| context.clone())
+                .map(Box::new);
+        }
+        subtask
+    });
     // Echo this turn's user inputs into that task so the persisted proto
     // carries the full exchange (inputs never enter the task otherwise -- the
     // app's live exchange is in-memory only).
-    for (query, context) in &echo_queries {
+    for (echoed, context) in echo_queries {
         let message_id = request_parse::new_id();
-        actions.push(wire::add_message(
-            &task_id,
-            wire::user_query_message(&message_id, query, context.clone(), &request_id),
-        ));
+        let message = match echoed {
+            request_parse::EchoedInput::Query(query) => wire::user_query_message(
+                &message_id,
+                &query,
+                context,
+                asked_command.take().as_deref(),
+                &request_id,
+            ),
+            request_parse::EchoedInput::System(kind) => {
+                wire::system_query_message(&message_id, kind, context, &request_id)
+            }
+        };
+        actions.push(wire::add_message(&task_id, message));
     }
     // 3b. The wait after an answer came back with the command still running
     //     (see `SubagentPlan::answered_wait_returned`): stop following it
@@ -438,8 +528,11 @@ async fn drive(
     }
 
     // 4. Stream the assistant turn.
-    let assistant_message_id = request_parse::new_id();
-    let mut started_text = false;
+    // The text message streaming now, if any. Text after a tool call or a
+    // reasoning block starts a new one, so the task keeps the turn's parts in
+    // the order the model produced them, and later requests send the turn back
+    // as it was (#122).
+    let mut open_text: Option<String> = None;
     let mut reply_text = String::new();
     let mut called_tool = false;
     let mut skipped_call = false;
@@ -460,6 +553,7 @@ async fn drive(
                 let action = match &open_reasoning {
                     Some((message_id, _)) => wire::append_reasoning(&task_id, message_id, &delta),
                     None => {
+                        open_text = None;
                         let message_id = request_parse::new_id();
                         let message =
                             wire::agent_reasoning_message(&message_id, &delta, &request_id);
@@ -474,6 +568,8 @@ async fn drive(
                 // message: it carries what's needed to send the block back.
                 let mut actions = Vec::new();
                 let (message_id, started) = open_reasoning.take().unwrap_or_else(|| {
+                    // Text after it is after it in the task too.
+                    open_text = None;
                     let message_id = request_parse::new_id();
                     actions.push(wire::add_message(
                         &task_id,
@@ -497,62 +593,78 @@ async fn drive(
                     continue;
                 }
                 reply_text.push_str(&delta);
-                let action = if started_text {
-                    wire::append_text(&task_id, &assistant_message_id, &delta)
-                } else {
-                    started_text = true;
-                    wire::add_message(
-                        &task_id,
-                        wire::agent_text_message(&assistant_message_id, &delta, &request_id),
-                    )
-                };
+                let action = text_action(&mut open_text, &task_id, &delta, &request_id);
                 let _ = tx.unbounded_send(Ok(wire::client_actions(vec![action])));
             }
-            ProviderEvent::ToolCall { id, name, input } => match registry.encode(&name, &input) {
-                Some(tool) => {
-                    // A subagent's calls leave the history once it ends, so an id
-                    // reused from one could collide; give them fresh ones.
-                    let id = if id.is_empty() || tool_call_ids.contains(&id) || subagent.is_some() {
-                        request_parse::new_id()
-                    } else {
-                        id
-                    };
-                    tool_call_ids.insert(id.clone());
-                    called_tool = true;
-                    let message_id = request_parse::new_id();
-                    let message = wire::tool_call_message(&message_id, &id, tool, &request_id);
-                    let _ = tx.unbounded_send(Ok(wire::client_actions(vec![wire::add_message(
-                        &task_id, message,
-                    )])));
+            ProviderEvent::ToolCall { id, name, input } => {
+                let tool = registry.encode(&name, &input);
+                // A subagent's calls leave the history once it ends, so an id
+                // reused from one could collide in the client; give them fresh
+                // ones. A skipped call never reaches the client, and keeps the
+                // model's id where it can: later requests replay it as made.
+                let fresh_for_client = tool.is_some() && subagent.is_some();
+                let id = if id.is_empty() || tool_call_ids.contains(&id) || fresh_for_client {
+                    request_parse::new_id()
+                } else {
+                    id
+                };
+                tool_call_ids.insert(id.clone());
+                match tool {
+                    Some(tool) => {
+                        called_tool = true;
+                        open_text = None;
+                        let is_mcp = matches!(tool, api::message::tool_call::Tool::CallMcpTool(_));
+                        let message_id = request_parse::new_id();
+                        let mut message =
+                            wire::tool_call_message(&message_id, &id, tool, &request_id);
+                        // The name the model called it by stays its name (see
+                        // `McpToolNames`).
+                        if is_mcp {
+                            message.server_message_data = called_name_data(&name);
+                        }
+                        let _ =
+                            tx.unbounded_send(Ok(wire::client_actions(vec![wire::add_message(
+                                &task_id, message,
+                            )])));
+                    }
+                    None => {
+                        // Say so instead of dropping the call silently: otherwise the
+                        // turn just ends and the agent looks stuck. The note is a
+                        // message of its own that keeps the call: later requests
+                        // replay the call where the model made it, with an error
+                        // result, so the model hears why (see `SkippedCall`).
+                        let why = match registry.unavailable_here(&name) {
+                            Some(why) => {
+                                tracing::warn!("uncaged: skipped a `{name}` call: {why}");
+                                why
+                            }
+                            None => {
+                                tracing::warn!(
+                                    "uncaged: model called unknown tool `{name}` or gave it invalid \
+                                 arguments, ignoring"
+                                );
+                                "that tool isn't available or its arguments were invalid"
+                            }
+                        };
+                        let skipped = SkippedCall {
+                            id,
+                            name,
+                            input,
+                            why: why.to_string(),
+                        };
+                        let message_id = request_parse::new_id();
+                        let mut message =
+                            wire::agent_text_message(&message_id, &skipped.note(), &request_id);
+                        message.server_message_data = skipped.to_server_data();
+                        open_text = None;
+                        let _ =
+                            tx.unbounded_send(Ok(wire::client_actions(vec![wire::add_message(
+                                &task_id, message,
+                            )])));
+                        skipped_call = true;
+                    }
                 }
-                None => {
-                    // Say so instead of dropping the call silently: otherwise the
-                    // turn just ends and the agent looks stuck. The note stays in
-                    // the conversation, so the model sees it on the next turn.
-                    tracing::warn!(
-                        "uncaged: model called unknown tool `{name}` or gave it invalid arguments, ignoring"
-                    );
-                    let note = format!(
-                        "\n\n(Skipped a `{name}` call: that tool isn't available or its \
-                         arguments were invalid.)"
-                    );
-                    let action = if started_text {
-                        wire::append_text(&task_id, &assistant_message_id, &note)
-                    } else {
-                        started_text = true;
-                        wire::add_message(
-                            &task_id,
-                            wire::agent_text_message(
-                                &assistant_message_id,
-                                note.trim_start(),
-                                &request_id,
-                            ),
-                        )
-                    };
-                    let _ = tx.unbounded_send(Ok(wire::client_actions(vec![action])));
-                    skipped_call = true;
-                }
-            },
+            }
             ProviderEvent::Done => break,
             ProviderEvent::Error(message) => {
                 let _ = tx.unbounded_send(Ok(wire::finished_error(message)));
@@ -615,6 +727,27 @@ async fn drive(
     let _ = tx.unbounded_send(Ok(wire::finished_done()));
 }
 
+/// Adds `text` to the text message streaming now, or starts one.
+fn text_action(
+    open_text: &mut Option<String>,
+    task_id: &str,
+    text: &str,
+    request_id: &str,
+) -> api::ClientAction {
+    match open_text {
+        Some(message_id) => wire::append_text(task_id, message_id, text),
+        None => {
+            let message_id = request_parse::new_id();
+            let action = wire::add_message(
+                task_id,
+                wire::agent_text_message(&message_id, text, request_id),
+            );
+            *open_text = Some(message_id);
+            action
+        }
+    }
+}
+
 /// Stops a subagent following its command: hands the command to the user,
 /// or, when the client doesn't offer that, ends the subagent with `reason`.
 fn stop_following(
@@ -645,6 +778,7 @@ fn stop_following(
                 &message_id,
                 &subtask.call_id,
                 &ended_subagent(subtask, reason),
+                subtask.saved_context.as_deref().cloned(),
                 request_id,
             ),
         )
@@ -663,10 +797,11 @@ fn used_tool_call_ids(conversation: &Conversation) -> HashSet<String> {
     conversation
         .messages
         .iter()
-        .flat_map(|message| match message {
-            NeutralMsg::Assistant { tool_uses, .. } => tool_uses.as_slice(),
-            NeutralMsg::User(_) | NeutralMsg::ToolResults(_) => &[],
+        .filter_map(|message| match message {
+            NeutralMsg::Assistant(turn) => Some(turn),
+            NeutralMsg::User(_) | NeutralMsg::ToolResults(_) => None,
         })
+        .flat_map(|turn| turn.tool_uses())
         .map(|call| call.id.clone())
         .collect()
 }
