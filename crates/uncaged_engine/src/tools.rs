@@ -730,6 +730,44 @@ fn encode_apply_diffs(input: &Value) -> api::message::tool_call::ApplyFileDiffs 
     }
 }
 
+fn decode_apply_diffs(call: &api::message::tool_call::ApplyFileDiffs) -> Value {
+    let mut input = json!({ "summary": call.summary });
+    // Protobuf stores omitted and empty lists alike. Replay only populated ones.
+    if !call.diffs.is_empty() {
+        input["diffs"] = call
+            .diffs
+            .iter()
+            .map(|diff| {
+                json!({
+                    "file_path": diff.file_path,
+                    "search": diff.search,
+                    "replace": diff.replace,
+                })
+            })
+            .collect();
+    }
+    if !call.new_files.is_empty() {
+        input["new_files"] = call
+            .new_files
+            .iter()
+            .map(|file| {
+                json!({
+                    "file_path": file.file_path,
+                    "content": file.content,
+                })
+            })
+            .collect();
+    }
+    if !call.deleted_files.is_empty() {
+        input["deleted_files"] = call
+            .deleted_files
+            .iter()
+            .map(|file| file.file_path.as_str())
+            .collect();
+    }
+    input
+}
+
 /// Recover a neutral `ToolUse` from a Warp `ToolCall` stored in history, so the
 /// provider sees a consistent prior-turn tool call.
 #[cfg(test)]
@@ -762,7 +800,7 @@ pub(crate) fn decode_tool_call_named(
             BUILTIN_FILE_GLOB,
             json!({ "patterns": g.patterns, "search_dir": g.search_dir }),
         ),
-        Some(Tool::ApplyFileDiffs(a)) => (BUILTIN_APPLY_DIFFS, json!({ "summary": a.summary })),
+        Some(Tool::ApplyFileDiffs(a)) => (BUILTIN_APPLY_DIFFS, decode_apply_diffs(a)),
         Some(Tool::ReadShellCommandOutput(r)) => {
             use api::message::tool_call::read_shell_command_output::Delay;
             let input = match r.delay {

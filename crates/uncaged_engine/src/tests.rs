@@ -537,6 +537,32 @@ fn encode_apply_file_diffs() {
 }
 
 #[test]
+fn apply_file_diffs_replays_the_edits_from_history() {
+    let registry = ToolRegistry::build(&api::Request::default(), false);
+    let new_files = json!([{ "file_path": "hello.sh", "content": "#!/bin/sh\necho \"hello\"\n" }]);
+    for input in [
+        json!({ "summary": "Create hello.sh", "new_files": new_files }),
+        json!({
+            "summary": "Replace the old greeting",
+            "diffs": [
+                { "file_path": "README.md", "search": "old.sh", "replace": "hello.sh" },
+                { "file_path": "README.md", "search": " (obsolete)", "replace": "" }
+            ],
+            "new_files": new_files,
+            "deleted_files": ["old.sh", "old.txt"]
+        }),
+    ] {
+        let call = api::message::ToolCall {
+            tool_call_id: "tc-1".into(),
+            tool: registry.encode("apply_file_diffs", &input),
+        };
+        let replayed = crate::tools::decode_tool_call(&call);
+        assert_eq!(replayed.name, "apply_file_diffs");
+        assert_eq!(replayed.input, input);
+    }
+}
+
+#[test]
 fn encode_unknown_tool_returns_none() {
     let registry = ToolRegistry::build(&api::Request::default(), false);
     assert!(
