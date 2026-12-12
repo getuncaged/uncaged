@@ -84,7 +84,7 @@ impl LaunchSplash {
         .with_height(56.)
         .finish();
 
-        let base: ColorU = internal_colors::text_sub(theme, background).into();
+        let base: ColorU = internal_colors::text_sub(theme, background);
         let ink: ColorU = theme.foreground().into();
         let title = ShimmeringTextElement::new(
             "Uncaged",

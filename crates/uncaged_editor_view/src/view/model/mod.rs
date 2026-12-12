@@ -1702,15 +1702,15 @@ impl EditorModel {
     /// This is necessary for two reasons:
     ///
     /// 1. The `DisplayMap` doesn't get updated until the current event handler
-    /// has finished running.
-    /// This means we can't call any function that relies on the `DisplayMap`
-    /// in an event handler if the buffer has been edited because it will be
-    /// out of date.
+    ///    has finished running.
+    ///    This means we can't call any function that relies on the `DisplayMap`
+    ///    in an event handler if the buffer has been edited because it will be
+    ///    out of date.
     ///
     /// 2. Functions that move the cursor, such as move_up and move_left, rely
-    /// on the `DisplayMap` to translate buffer offsets into `DisplayPoints`.
-    /// This means those movement functions don't work in unit tests,
-    /// unless the window is forcibly painted first.
+    ///    on the `DisplayMap` to translate buffer offsets into `DisplayPoints`.
+    ///    This means those movement functions don't work in unit tests,
+    ///    unless the window is forcibly painted first.
     ///
     /// Why stop at a line boundary? In Vim mode, moving sideways using h/l
     /// and the left/right arrow keys only navigates within a line, instead
@@ -1845,15 +1845,15 @@ impl EditorModel {
     /// This is necessary for two reasons:
     ///
     /// 1. The `DisplayMap` doesn't get updated until the current event handler
-    /// has finished running.
-    /// This means we can't call any function that relies on the `DisplayMap`
-    /// in an event handler if the buffer has been edited because it will be
-    /// out of date.
+    ///    has finished running.
+    ///    This means we can't call any function that relies on the `DisplayMap`
+    ///    in an event handler if the buffer has been edited because it will be
+    ///    out of date.
     ///
     /// 2. Functions that move the cursor, such as move_up and move_left, rely
-    /// on the `DisplayMap` to translate buffer offsets into `DisplayPoints`.
-    /// This means those movement functions don't work in unit tests,
-    /// unless the window is forcibly painted first.
+    ///    on the `DisplayMap` to translate buffer offsets into `DisplayPoints`.
+    ///    This means those movement functions don't work in unit tests,
+    ///    unless the window is forcibly painted first.
     pub fn move_up_by_offset(&mut self, count: u32, ctx: &mut ModelContext<Self>) {
         let buffer = self.buffer(ctx);
         let mut new_selections = self.selections(ctx).clone();
@@ -1886,15 +1886,15 @@ impl EditorModel {
     /// This is necessary for two reasons:
     ///
     /// 1. The `DisplayMap` doesn't get updated until the current event handler
-    /// has finished running.
-    /// This means we can't call any function that relies on the `DisplayMap`
-    /// in an event handler if the buffer has been edited because it will be
-    /// out of date.
+    ///    has finished running.
+    ///    This means we can't call any function that relies on the `DisplayMap`
+    ///    in an event handler if the buffer has been edited because it will be
+    ///    out of date.
     ///
     /// 2. Functions that move the cursor, such as move_up and move_left, rely
-    /// on the `DisplayMap` to translate buffer offsets into `DisplayPoints`.
-    /// This means those movement functions don't work in unit tests,
-    /// unless the window is forcibly painted first.
+    ///    on the `DisplayMap` to translate buffer offsets into `DisplayPoints`.
+    ///    This means those movement functions don't work in unit tests,
+    ///    unless the window is forcibly painted first.
     pub fn move_down_by_offset(&mut self, count: u32, ctx: &mut ModelContext<Self>) {
         let buffer = self.buffer(ctx);
         let max_point = buffer.max_point();

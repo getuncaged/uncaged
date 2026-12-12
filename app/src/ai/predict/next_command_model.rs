@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::stream::AbortHandle;
-use itertools::Itertools;
 #[cfg_attr(not(feature = "local_fs"), allow(unused_imports))]
 use parking_lot::Mutex;
 use uncaged_completer::completer::{
@@ -42,11 +41,6 @@ cfg_if::cfg_if! {
 #[cfg_attr(not(feature = "local_fs"), allow(dead_code))]
 const MAX_NUM_SIMILAR_HISTORY_CONTEXT: usize = 25;
 
-/// The number of additional preceding commands for each HistoryContext
-/// included in the LLM request.
-#[cfg_attr(not(feature = "local_fs"), allow(dead_code))]
-const NUM_ADDITIONAL_PREV_COMMAND_CONTEXT_LLM: usize = 2;
-
 #[cfg(feature = "local_fs")]
 const ARG_GENERATOR_VALIDATION_TIMEOUT: Duration = Duration::from_millis(150);
 
@@ -58,7 +52,6 @@ pub fn is_next_command_enabled(app: &uncaged_ui::AppContext) -> bool {
 pub enum NextCommandSuggestionState {
     #[default]
     None,
-    Cycling,
     Ready {
         response: GenerateAIInputSuggestionsResponseV2,
         /// If true, this suggestion came from the user explicitly cycling (is not the initial suggestion).
@@ -67,14 +60,6 @@ pub enum NextCommandSuggestionState {
 }
 
 impl NextCommandSuggestionState {
-    pub fn is_ready(&self) -> bool {
-        matches!(self, NextCommandSuggestionState::Ready { .. })
-    }
-
-    pub fn is_cycling(&self) -> bool {
-        matches!(self, NextCommandSuggestionState::Cycling)
-    }
-
     pub fn command_suggestion(&self) -> Option<&str> {
         match &self {
             // The server only returns one command suggestion as the most likely action.
@@ -86,7 +71,7 @@ impl NextCommandSuggestionState {
                 }
                 Some(command)
             }
-            _ => None,
+            NextCommandSuggestionState::None => None,
         }
     }
 }
@@ -98,7 +83,7 @@ pub struct NextCommandModel {
 
     next_command_state: NextCommandSuggestionState,
     /// Context used to generate the zero-state suggestion.
-    /// We reuse this but apply filtering on history_contexts as the user edits the input.
+    /// We reuse this but apply filtering on next_commands as the user edits the input.
     cached_zerostate_next_command_context: Option<NextCommandContext>,
     next_command_abort_handle: Option<AbortHandle>,
 }
@@ -131,17 +116,12 @@ impl NextCommandModel {
         }
     }
 
-    /// Returns snippets of command history (HistoryContext) that are similar to the completed_block.
-    /// Each HistoryContext contains some sequential commands run in the same session,
-    /// where the last element of HistoryContext.previous_commands is the same as completed_block.
-    /// Returns None if there was a connection issue, and Some(empty vec)
-    /// if there is no similar historical context.
+    /// Returns commands that followed matching history entries, oldest first.
     #[cfg(feature = "local_fs")]
-    pub fn get_similar_history_context(
+    pub fn next_commands_from_history(
         conn: &mut SqliteConnection,
         completed_block: &UserBlockCompleted,
-        num_additional_preceding_commands: usize,
-    ) -> Vec<crate::ai::predict::generate_ai_input_suggestions::HistoryContext> {
+    ) -> Vec<String> {
         // The number of commands from history affects how quickly we "learn" new patterns, the lower the faster.
         let Ok(same_commands_from_history) =
             crate::persistence::commands::get_same_commands_from_history(
@@ -157,31 +137,9 @@ impl NextCommandModel {
             .into_iter()
             .rev()
             .filter_map(|command| {
-                let next_command =
-                    crate::persistence::commands::get_next_command(conn, &command).ok()?;
-                if num_additional_preceding_commands == 0 {
-                    return Some(
-                        crate::ai::predict::generate_ai_input_suggestions::HistoryContext {
-                            previous_commands: vec![command],
-                            next_command,
-                        },
-                    );
-                }
-                // We know next_command comes after command.
-                // Get some more commands that came before command so there's additional context before next_command.
-                let mut previous_commands = crate::persistence::commands::get_previous_commands(
-                    conn,
-                    &command,
-                    num_additional_preceding_commands,
-                )
-                .ok()?;
-                previous_commands.push(command);
-                Some(
-                    crate::ai::predict::generate_ai_input_suggestions::HistoryContext {
-                        previous_commands,
-                        next_command,
-                    },
-                )
+                crate::persistence::commands::get_next_command(conn, &command)
+                    .ok()
+                    .map(|next| next.command)
             })
             .collect()
     }
@@ -212,17 +170,13 @@ impl NextCommandModel {
         block_completed: &UserBlockCompleted,
     ) -> NextCommandContext {
         #[cfg_attr(not(feature = "local_fs"), allow(unused_mut))]
-        let mut history_contexts = vec![];
+        let mut next_commands = vec![];
         #[cfg(feature = "local_fs")]
         if let Some(conn) = conn {
             let mut conn = conn.lock();
-            history_contexts = Self::get_similar_history_context(
-                &mut conn,
-                block_completed,
-                NUM_ADDITIONAL_PREV_COMMAND_CONTEXT_LLM,
-            );
+            next_commands = Self::next_commands_from_history(&mut conn, block_completed);
         }
-        NextCommandContext { history_contexts }
+        NextCommandContext { next_commands }
     }
 
     /// Generates a zero-state next command suggestion immediately after a block completes.
@@ -314,18 +268,14 @@ impl NextCommandModel {
                     };
                     // Filter history contexts for only cases where the next command matches our prefix.
                     if let Some(prefix) = &prefix {
-                        next_command_context.history_contexts = next_command_context
-                            .history_contexts
-                            .into_iter()
-                            .filter(|context| context.next_command.command.starts_with(prefix))
-                            .collect_vec();
+                        next_command_context.next_commands.retain(|command| command.starts_with(prefix));
                     }
                     // First, use rich history to find commands with a matching prefix that were run
                     // in a similar context, taking into account the most recent block run.
-                    if !next_command_context.history_contexts.is_empty() {
+                    if !next_command_context.next_commands.is_empty() {
                         let mut history_next_command_counts = counter::Counter::new();
-                        for history_context in &next_command_context.history_contexts {
-                            history_next_command_counts[&history_context.next_command.command] += 1;
+                        for command in &next_command_context.next_commands {
+                            history_next_command_counts[command] += 1;
                         }
 
                         let mut total_history_count = history_next_command_counts.total::<usize>();

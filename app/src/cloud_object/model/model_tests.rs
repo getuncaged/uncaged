@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use cloud_object_models::{ServerNotebook, ServerWorkflow};
 use cloud_objects::time::ServerTimestamp;
 use cloud_objects::UserUid;
 use uncaged_ui::{App, ModelHandle};
@@ -12,8 +11,7 @@ use crate::cloud_object::model::view::{
     CloudViewModel, EditorState, UpdateTimestamp, EDITOR_TIMEOUT_DURATION_MINUTES,
 };
 use crate::cloud_object::{
-    CloudObjectMetadata, CloudObjectPermissions, Owner, ServerMetadata, ServerPermissions,
-    LOCAL_USER_UID,
+    CloudObjectMetadata, CloudObjectPermissions, Owner, ServerMetadata, LOCAL_USER_UID,
 };
 use crate::drive::folders::CloudFolderModel;
 use crate::drive::DriveIndexVariant;
@@ -21,8 +19,6 @@ use crate::notebooks::CloudNotebookModel;
 use crate::server::ids::{ClientId, ServerId};
 use crate::server::shared_http_client::SharedHttpClient;
 use crate::system::SystemStats;
-use crate::workflows::workflow::Workflow;
-use crate::workflows::CloudWorkflowModel;
 use crate::workspaces::user_profiles::UserProfiles;
 use crate::{NetworkStatus, UpdateManager};
 
@@ -61,15 +57,6 @@ fn mock_server_metadata() -> ServerMetadata {
     }
 }
 
-fn mock_server_permissions(owner: Owner) -> ServerPermissions {
-    ServerPermissions {
-        space: owner,
-        guests: Vec::new(),
-        permissions_last_updated_ts: Utc::now().into(),
-        anyone_link_sharing: None,
-    }
-}
-
 fn mock_permissions() -> CloudObjectPermissions {
     CloudObjectPermissions {
         owner: Owner::mock_current_user(),
@@ -77,76 +64,6 @@ fn mock_permissions() -> CloudObjectPermissions {
         permissions_last_updated_ts: None,
         anyone_with_link: None,
     }
-}
-
-fn mock_server_workflows(
-    start_id: i64,
-    owner: Owner,
-    number_of_workflows: i64,
-) -> Vec<ServerWorkflow> {
-    (0..number_of_workflows)
-        .map(|idx| {
-            ServerWorkflow::new(
-                SyncId::ServerId((start_id + idx).into()),
-                CloudWorkflowModel::new(Workflow::new(
-                    format!("w{}", start_id + idx),
-                    format!("c{}", start_id + idx),
-                )),
-                mock_server_metadata(),
-                mock_server_permissions(owner),
-            )
-        })
-        .collect()
-}
-
-fn mock_server_notebooks() -> Vec<ServerNotebook> {
-    let owner = Owner::mock_current_user();
-    vec![
-        ServerNotebook::new(
-            SyncId::ServerId(1.into()),
-            CloudNotebookModel {
-                title: "t1".to_string(),
-                data: "d1".to_string(),
-                ai_document_id: None,
-                conversation_id: None,
-            },
-            mock_server_metadata(),
-            mock_server_permissions(owner),
-        ),
-        ServerNotebook::new(
-            SyncId::ServerId(2.into()),
-            CloudNotebookModel {
-                title: "t2".to_string(),
-                data: "d2".to_string(),
-                ai_document_id: None,
-                conversation_id: None,
-            },
-            mock_server_metadata(),
-            mock_server_permissions(owner),
-        ),
-        ServerNotebook::new(
-            SyncId::ServerId(3.into()),
-            CloudNotebookModel {
-                title: "t3".to_string(),
-                data: "d3".to_string(),
-                ai_document_id: None,
-                conversation_id: None,
-            },
-            mock_server_metadata(),
-            mock_server_permissions(owner),
-        ),
-        ServerNotebook::new(
-            SyncId::ServerId(4.into()),
-            CloudNotebookModel {
-                title: "t4".to_string(),
-                data: "d4".to_string(),
-                ai_document_id: None,
-                conversation_id: None,
-            },
-            mock_server_metadata(),
-            mock_server_permissions(owner),
-        ),
-    ]
 }
 
 fn mock_cloud_folder(id: SyncId, name: String, folder_id: Option<SyncId>) -> CloudFolder {

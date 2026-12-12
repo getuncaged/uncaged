@@ -7290,28 +7290,22 @@ impl Input {
                         if let Some(last_user_block_completed) =
                             &completer_data.last_user_block_completed
                         {
-                            let similar_history_contexts = {
+                            let next_commands = {
                                 let mut conn = conn.lock();
-                                NextCommandModel::get_similar_history_context(
+                                NextCommandModel::next_commands_from_history(
                                     &mut conn,
                                     last_user_block_completed,
-                                    0,
                                 )
                             };
-                            if !similar_history_contexts.is_empty() {
+                            if !next_commands.is_empty() {
                                 let mut history_next_command_counts =
                                     counter::Counter::<String>::new();
                                 // Find the most likely next command after a similar context, out of those that have a matching prefix and aren't ignored.
-                                for history_context in &similar_history_contexts {
-                                    if history_context
-                                        .next_command
-                                        .command
-                                        .starts_with(&buffer_text)
-                                        && !ignored_suggestions
-                                            .contains(&history_context.next_command.command)
+                                for command in &next_commands {
+                                    if command.starts_with(&buffer_text)
+                                        && !ignored_suggestions.contains(command)
                                     {
-                                        history_next_command_counts
-                                            [&history_context.next_command.command] += 1;
+                                        history_next_command_counts[command] += 1;
                                     }
                                 }
 

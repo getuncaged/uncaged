@@ -88,8 +88,7 @@ impl IntroSlide {
 
         // Start the shimmer from a readable secondary tone (was a 20%-opacity
         // ghost) so the title is legible at rest, then sweeps to full ink.
-        let base_color: ColorU =
-            internal_colors::text_sub(theme, theme.background().into_solid()).into();
+        let base_color: ColorU = internal_colors::text_sub(theme, theme.background().into_solid());
         let shimmer_color: ColorU = theme.foreground().into();
         let title = ShimmeringTextElement::new(
             "Welcome to Uncaged",

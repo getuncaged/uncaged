@@ -1,3 +1,4 @@
+use itertools::Itertools;
 use typed_path::TypedPathBuf;
 use uncaged_completer::meta::SpannedItem;
 use uncaged_completer::parsers::ParsedToken;
