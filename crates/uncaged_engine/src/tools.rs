@@ -732,6 +732,7 @@ fn encode_apply_diffs(input: &Value) -> api::message::tool_call::ApplyFileDiffs 
 
 fn decode_apply_diffs(call: &api::message::tool_call::ApplyFileDiffs) -> Value {
     let mut input = json!({ "summary": call.summary });
+    // Legacy v4a_updates have no representation in the engine’s tool schema.
     // Protobuf stores omitted and empty lists alike. Replay only populated ones.
     if !call.diffs.is_empty() {
         input["diffs"] = call
