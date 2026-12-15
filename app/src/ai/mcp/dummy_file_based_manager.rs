@@ -21,6 +21,14 @@ impl FileBasedMCPManager {
         vec![]
     }
 
+    pub fn get_servers_for_saved_directory(
+        &self,
+        _directory: &Path,
+        _app: &AppContext,
+    ) -> Vec<&TemplatableMCPServerInstallation> {
+        vec![]
+    }
+
     pub fn file_based_servers(&self) -> Vec<&TemplatableMCPServerInstallation> {
         vec![]
     }

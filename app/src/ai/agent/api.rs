@@ -3,6 +3,7 @@ mod convert_from;
 mod convert_to;
 mod r#impl;
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -16,6 +17,8 @@ use futures_lite::Stream;
 use mcp::TemplatableMCPServerInfo;
 pub use r#impl::generate_multi_agent_output;
 use serde::Serialize;
+use uncaged_agent_api::message::system_query::Type as SystemQueryType;
+use uncaged_agent_api::message::Message;
 use uncaged_core::execution_mode::AppExecutionMode;
 use uncaged_core::features::FeatureFlag;
 use uncaged_core::user_preferences::GetUserPreferences;
@@ -111,6 +114,10 @@ pub struct ConversationData {
     pub forked_from_conversation_token: Option<ServerConversationToken>,
     pub ambient_agent_task_id: Option<AmbientAgentTaskId>,
     pub existing_suggestions: Option<Suggestions>,
+    /// Every directory the conversation has been in
+    /// ([`AIConversation::saved_directories`]), ended subtasks included:
+    /// `tasks` holds only the active ones.
+    pub directories: BTreeSet<String>,
 }
 
 impl RequestParams {
@@ -172,14 +179,30 @@ impl RequestParams {
                 .collect();
 
             // If file-based MCP servers are enabled, add active servers in scope of
-            // the user's current working directory
-            if let Some(cwd) = session_context.current_working_directory() {
-                active_servers.extend(
-                    templatable_manager
-                        .get_active_file_based_servers(Path::new(cwd), app)
-                        .values(),
-                );
+            // the user's current working directory, and of every directory the
+            // conversation has been in. A `cd` (the agent's own included) then
+            // drops none of the servers the conversation was offered, so the
+            // tools offered, which providers bind earlier turns to, stay the
+            // same (#122).
+            // The earlier directories' repositories are looked up once (see
+            // `FileBasedMCPManager::repo_roots`).
+            let cwd = session_context.current_working_directory().as_ref();
+            let mut file_based_servers = HashMap::new();
+            for directory in &conversation.directories {
+                if Some(directory) != cwd {
+                    file_based_servers.extend(
+                        templatable_manager.get_active_file_based_servers_for_saved_directory(
+                            Path::new(directory),
+                            app,
+                        ),
+                    );
+                }
             }
+            if let Some(cwd) = cwd {
+                file_based_servers
+                    .extend(templatable_manager.get_active_file_based_servers(Path::new(cwd), app));
+            }
+            active_servers.extend(file_based_servers.into_values());
 
             // Include any ephemeral MCP servers started via the Uncaged CLI.
             active_servers.extend(
@@ -313,3 +336,58 @@ impl RequestParams {
         }
     }
 }
+
+/// Every directory the conversation has been in, as saved with the messages
+/// of `tasks`: the local engine saves the terminal's working directory with
+/// each user turn and each tool result it records, and with the system
+/// queries it saves (Warp's server saves others, such as a hand-off's, whose
+/// context the engine doesn't use).
+pub(crate) fn conversation_directories<'a>(
+    tasks: impl IntoIterator<Item = &'a uncaged_agent_api::Task>,
+) -> BTreeSet<String> {
+    tasks
+        .into_iter()
+        .flat_map(|task| &task.messages)
+        .filter_map(|message| match message.message.as_ref()? {
+            Message::UserQuery(query) => query.context.as_ref(),
+            Message::SystemQuery(query) => match query.r#type.as_ref()? {
+                SystemQueryType::CreateNewProject(_)
+                | SystemQueryType::CloneRepository(_)
+                | SystemQueryType::SummarizeConversation(_)
+                | SystemQueryType::ResumeConversation(_) => query.context.as_ref(),
+                SystemQueryType::AutoCodeDiff(_)
+                | SystemQueryType::GeneratePassiveSuggestions(_)
+                | SystemQueryType::FetchReviewComments(_)
+                | SystemQueryType::HandoffRehydration(_) => None,
+            },
+            Message::ToolCallResult(result) => result.context.as_ref(),
+            // The engine saves no other message with a context. A passive
+            // suggestion's result has one, but only Warp's server saved those.
+            Message::AgentOutput(_)
+            | Message::ToolCall(_)
+            | Message::ServerEvent(_)
+            | Message::UpdateTodos(_)
+            | Message::AgentReasoning(_)
+            | Message::Summarization(_)
+            | Message::CodeReview(_)
+            | Message::UpdateReviewComments(_)
+            | Message::WebSearch(_)
+            | Message::WebFetch(_)
+            | Message::DebugOutput(_)
+            | Message::ArtifactEvent(_)
+            | Message::InvokeSkill(_)
+            | Message::MessagesReceivedFromAgents(_)
+            | Message::ModelUsed(_)
+            | Message::EventsFromAgents(_)
+            | Message::PassiveSuggestionResult(_)
+            | Message::OrchestrationConfigSnapshot(_) => None,
+        })
+        .filter_map(|context| context.directory.as_ref())
+        .map(|directory| directory.pwd.clone())
+        .filter(|pwd| !pwd.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "api_tests.rs"]
+mod tests;

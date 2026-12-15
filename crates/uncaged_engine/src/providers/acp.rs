@@ -664,7 +664,7 @@ fn latest_prompt(conversation: &Conversation) -> String {
             .map(|result| result.content.as_str())
             .collect::<Vec<_>>()
             .join("\n\n"),
-        Some(NeutralMsg::User(_) | NeutralMsg::Assistant { .. }) | None => {
+        Some(NeutralMsg::User(_) | NeutralMsg::Assistant(_)) | None => {
             latest_user_text(conversation)
         }
     }

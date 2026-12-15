@@ -6,16 +6,20 @@
 use std::collections::{HashMap, HashSet};
 
 use uncaged_agent_api as api;
+use uncaged_agent_api::message::tool_call::subagent::Metadata;
 
 use crate::ai::agent::task::helper::TaskExt as _;
 
 /// Computes the set of "active" task IDs in a task tree.
 ///
-/// An active task is one that is still in progress. The algorithm:
+/// An active task is one that is still in progress, or the subtask of a CLI
+/// subagent, ended or not: the agent reads an ended one where it was, as the
+/// turns after it were made with it (#122). The algorithm:
 /// 1. Start with a queue containing the root task ID
 /// 2. For each task in the queue, walk through its messages:
 ///    - When encountering a subagent ToolCall, add the subtask to the queue
-///    - When encountering a ToolCallResult matching a subagent call, remove from queue
+///    - When encountering a ToolCallResult matching a subagent call that isn't
+///      a CLI subagent's, remove from queue
 /// 3. After processing all messages, add the task to the active set
 /// 4. Repeat until the queue is empty
 pub fn compute_active_task_ids<'a>(
@@ -51,8 +55,13 @@ pub fn compute_active_task_ids<'a>(
                             // Add subtask to the queue.
                             queue.push(subagent.task_id.as_str());
                             // Track this subagent call so we can remove it when we see the result.
-                            pending_subagents
-                                .insert(tool_call.tool_call_id.as_str(), subagent.task_id.as_str());
+                            // A CLI subagent's subtask stays once it ends.
+                            if !matches!(subagent.metadata, Some(Metadata::Cli(_))) {
+                                pending_subagents.insert(
+                                    tool_call.tool_call_id.as_str(),
+                                    subagent.task_id.as_str(),
+                                );
+                            }
                         }
                     }
                 }
