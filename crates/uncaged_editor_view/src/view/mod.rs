@@ -3567,6 +3567,7 @@ impl EditorView {
     /// 1. Suppose the buffer text starts as "a".
     /// 2. "b" is inserted.
     /// 3. Undo.
+    ///
     /// The last buffer text is now "ab".
     pub fn last_buffer_text<'a>(&self, ctx: &'a AppContext) -> &'a str {
         self.editor_model.as_ref(ctx).last_buffer_text()

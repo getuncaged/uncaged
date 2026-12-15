@@ -537,6 +537,78 @@ fn encode_apply_file_diffs() {
 }
 
 #[test]
+fn apply_file_diffs_replays_the_edits_from_history() {
+    let registry = ToolRegistry::build(&api::Request::default(), false);
+    let new_files = json!([{ "file_path": "hello.sh", "content": "#!/bin/sh\necho \"hello\"\n" }]);
+    for input in [
+        json!({ "summary": "Create hello.sh", "new_files": new_files }),
+        json!({
+            "summary": "Replace the old greeting",
+            "diffs": [
+                { "file_path": "README.md", "search": "Usage:\n  old.sh", "replace": "Exécution :\n  hello.sh" },
+                { "file_path": "README.md", "search": " (obsolete)", "replace": "" }
+            ],
+            "new_files": new_files,
+            "deleted_files": ["old.sh", "old.txt"]
+        }),
+    ] {
+        let call = api::message::ToolCall {
+            tool_call_id: "tc-1".into(),
+            tool: registry.encode("apply_file_diffs", &input),
+        };
+        let replayed = crate::tools::decode_tool_call(&call);
+        assert_eq!(replayed.name, "apply_file_diffs");
+        assert_eq!(replayed.input, input);
+    }
+}
+
+#[tokio::test]
+async fn created_file_contents_reach_the_provider_on_success_and_follow_up() {
+    let mut client = FakeClient::new(vec![]);
+    let expected = json!({
+        "summary": "Create hello.sh",
+        "new_files": [{ "file_path": "hello.sh", "content": "echo hello\n" }]
+    });
+    let mut input = expected.clone();
+    input["diffs"] = json!([]);
+    client
+        .turn(
+            follow_up_request(vec![], "Create hello.sh"),
+            then_done(tool_call("tc-1", "apply_file_diffs", input)),
+        )
+        .await;
+
+    let result = api::request::input::ToolCallResult {
+        tool_call_id: "tc-1".into(),
+        result: Some(
+            api::request::input::tool_call_result::Result::ApplyFileDiffs(
+                api::ApplyFileDiffsResult {
+                    result: Some(api::apply_file_diffs_result::Result::Success(
+                        Default::default(),
+                    )),
+                },
+            ),
+        ),
+    };
+    for request in [
+        tool_results_request(vec![], vec![result]),
+        follow_up_request(vec![], "What did you create?"),
+    ] {
+        let conversation = client.turn(request, says_done()).await;
+        let call = conversation
+            .messages
+            .iter()
+            .find_map(|message| match message {
+                NeutralMsg::Assistant(turn) => turn.tool_uses().next(),
+                _ => None,
+            })
+            .expect("the provider should see the saved edit");
+        assert_eq!(call.name, "apply_file_diffs");
+        assert_eq!(call.input, expected);
+    }
+}
+
+#[test]
 fn encode_unknown_tool_returns_none() {
     let registry = ToolRegistry::build(&api::Request::default(), false);
     assert!(

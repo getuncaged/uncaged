@@ -13,6 +13,7 @@ use super::onboarding_visual::{IconPct, OnboardingVisual, Pill, Rect, RectPct};
 ///   * tools panel  -> a file-TREE sidebar (folders + nested files) appears;
 ///   * code review  -> a right panel of file-diff CARDS (filename + `+N -N` badge
 ///     + line-numbered green/red rows), like the real review panel.
+///
 /// Around them sits a minimal agent conversation (avatar + prompt + command
 /// blocks) so it reads as the agentic terminal.
 pub(crate) fn customize_visual(

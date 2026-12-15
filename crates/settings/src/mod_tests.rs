@@ -1,18 +1,3 @@
-use crate::*;
-
-pub fn init_and_register_user_preferences(ctx: &mut AppContext) {
-    ctx.add_singleton_model(move |_| {
-        crate::PublicPreferences::new(Box::<
-            uncaged_ui_extras::user_preferences::in_memory::InMemoryPreferences,
-        >::default())
-    });
-    ctx.add_singleton_model(move |_| {
-        crate::PrivatePreferences::new(Box::<
-            uncaged_ui_extras::user_preferences::in_memory::InMemoryPreferences,
-        >::default())
-    });
-}
-
 mod reload_all_public_settings_tests {
     use uncaged_ui_core::SingletonEntity;
 

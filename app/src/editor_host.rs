@@ -209,7 +209,7 @@ pub fn next_command_source(model: ModelHandle<NextCommandModel>) -> NextCommandS
         snapshot: Rc::new(move |ctx| {
             let state = snapshot_model.as_ref(ctx).get_state();
             NextCommandSnapshot {
-                is_cycling: state.is_cycling(),
+                is_cycling: false,
                 command_suggestion: state.command_suggestion().map(str::to_owned),
             }
         }),

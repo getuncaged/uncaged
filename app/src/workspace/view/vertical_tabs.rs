@@ -1678,7 +1678,7 @@ fn render_vertical_tabs_panel(
     let inner = Hoverable::new(state.panel_right_click_mouse_state.clone(), |_| {
         super::rounded_panel(
             panel_with_popup,
-            Some(internal_colors::fg_overlay_1(theme).into()),
+            Some(internal_colors::fg_overlay_1(theme)),
             appearance,
         )
     })

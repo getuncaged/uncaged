@@ -425,7 +425,7 @@ pub const TOTAL_TAB_BAR_HEIGHT: f32 = TAB_BAR_HEIGHT + TAB_BAR_BORDER_HEIGHT;
 /// outline colour: on a curve a hard, high-contrast 1px line shows its stair-steps, while a
 /// soft one blends into the background.
 pub(crate) fn card_outline(appearance: &Appearance) -> Fill {
-    internal_colors::fg_overlay_2(appearance.theme()).into()
+    internal_colors::fg_overlay_2(appearance.theme())
 }
 
 /// Uncaged: the gap around a side panel's rounded card.
