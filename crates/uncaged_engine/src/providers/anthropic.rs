@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use super::retry::{self, Next, Omissions, ReplayedBlock, Retrier, SentEffort, SentRequest, Wire};
 use super::sse::SseDecoder;
 use super::{
-    Provider, ProviderEvent, StreamEnd, claude_effort, error_kind, next_turn, replay_fallback,
-    with_note,
+    Provider, ProviderEvent, StreamEnd, claude_effort, cut_off_message, error_kind, next_turn,
+    replay_fallback, with_note,
 };
 use crate::claude_thinking::{ADAPTIVE_MAX_TOKENS, ClaudeEffort, ThinkingMode, raise_max_tokens};
 use crate::effort::{self, ModelControls, RequestEffort, WithheldInputs};
@@ -542,20 +542,6 @@ impl StreamState {
         }
         Ok(false)
     }
-}
-
-/// What the user is told when a reply hit `max_tokens`, having dropped
-/// `dropped_calls` tool calls.
-fn cut_off_message(dropped_calls: usize) -> String {
-    let not_run = match dropped_calls {
-        0 => "",
-        1 => ", so its tool call wasn't run",
-        2.. => ", so its tool calls weren't run",
-    };
-    format!(
-        "The reply hit its output limit (max_tokens) before it finished{not_run}. Try again, \
-         or choose a lower effort level."
-    )
 }
 
 struct ToolAccum {

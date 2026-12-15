@@ -14,7 +14,10 @@ use serde_json::{Value, json};
 
 use super::retry::{self, Next, Omissions, Retrier, SentEffort, SentRequest, Wire};
 use super::sse::SseDecoder;
-use super::{Provider, ProviderEvent, StreamEnd, error_kind, next_turn, request_effort, with_note};
+use super::{
+    Provider, ProviderEvent, StreamEnd, cut_off_message, error_kind, next_turn, request_effort,
+    with_note,
+};
 use crate::effort::{self, ModelControls, RequestEffort, WithheldInputs};
 use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg};
@@ -290,6 +293,11 @@ struct StreamState {
     /// A `finish_reason` other than `"error"` arrived: the stream can end
     /// normally (product invariant 6c).
     finished_normally: bool,
+    /// The reply hit its output limit (`finish_reason` `"length"`): how many
+    /// tool calls it carried, which aren't run. A call cut off by the limit
+    /// has partial arguments. The turn ends with an error, not
+    /// [`ProviderEvent::Done`] (#124).
+    cut_off: Option<usize>,
     /// An error arrived inside the stream: an `error` payload, or a
     /// `finish_reason` of `"error"`.
     error: Option<StreamError>,
@@ -314,6 +322,7 @@ impl StreamState {
             flushed: false,
             reasoning: None,
             finished_normally: false,
+            cut_off: None,
             error: None,
         }
     }
@@ -367,9 +376,21 @@ impl StreamState {
         if finish_reason.is_some() {
             self.finished_normally = true;
         }
-        if finish_reason.is_some() && !self.flushed {
-            self.end_reasoning(out);
-            flush_tool_calls(&mut self.tools, out);
+        if let Some(reason) = finish_reason
+            && !self.flushed
+        {
+            if reason == "length" {
+                // Reasoning still open was cut off too: it's shown as
+                // finished, but can't be sent back.
+                if self.reasoning.take().is_some() {
+                    out.push(ProviderEvent::ReasoningEnd(None));
+                }
+                let calls = std::mem::take(&mut self.tools);
+                self.cut_off = Some(calls.values().filter(|call| !call.name.is_empty()).count());
+            } else {
+                self.end_reasoning(out);
+                flush_tool_calls(&mut self.tools, out);
+            }
             self.flushed = true;
         }
         false
@@ -381,7 +402,10 @@ impl StreamState {
         if !self.flushed {
             flush_tool_calls(&mut self.tools, out);
         }
-        out.push(ProviderEvent::Done);
+        out.push(match self.cut_off {
+            Some(dropped) => ProviderEvent::Error(cut_off_message(dropped)),
+            None => ProviderEvent::Done,
+        });
     }
 
     /// Reads a delta's reasoning fields. Servers name the text differently:

@@ -52,6 +52,20 @@ pub enum ProviderEvent {
     Error(String),
 }
 
+/// What the user is told when a reply hit its output limit (`max_tokens`,
+/// which both wires send), having dropped `dropped_calls` tool calls.
+fn cut_off_message(dropped_calls: usize) -> String {
+    let not_run = match dropped_calls {
+        0 => "",
+        1 => ", so its tool call wasn't run",
+        2.. => ", so its tool calls weren't run",
+    };
+    format!(
+        "The reply hit its output limit (max_tokens) before it finished{not_run}. Try again, \
+         or choose a lower effort level."
+    )
+}
+
 /// A backend that can stream a turn. Implementations spawn their own work and
 /// return a stream of events, so the engine just consumes.
 pub trait Provider: Send + Sync {
