@@ -1426,7 +1426,9 @@ fn spec_run_shell() -> ToolSpec {
     ToolSpec {
         name: BUILTIN_RUN_SHELL.into(),
         description: "Run a shell command in the user's terminal. The command runs on the user's \
-            machine in their current working directory; the user may be asked to approve it."
+            machine in their current working directory. In Bash and Zsh each call runs in a \
+            subshell. Keep directory changes, exports and commands that depend on them in \
+            the same call. The user may be asked to approve it."
             .into(),
         schema: json!({
             "type": "object",

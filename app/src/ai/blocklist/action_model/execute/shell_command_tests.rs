@@ -5,7 +5,7 @@ use futures::channel::oneshot;
 use parking_lot::FairMutex;
 use uncaged_ui::{App, EntityId};
 
-use super::{BlockSelector, ShellCommandExecutor};
+use super::{prepare_agent_command, BlockSelector, ShellCommandExecutor, ShellType};
 use crate::terminal::event::{BlockMetadataReceivedEvent, BlockWorkingDirectoryUpdatedEvent};
 use crate::terminal::model::block::{BlockId, BlockMetadata};
 use crate::terminal::model::session::active_session::ActiveSession;
@@ -88,4 +88,62 @@ fn block_working_directory_updated_does_not_drain_finish_senders() {
             "BlockMetadataReceived should drain the finish senders"
         );
     });
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn agent_command_exit_and_shell_options_stay_in_the_tool_call() {
+    use command::blocking::Command;
+
+    for (shell, executable) in [
+        (ShellType::Bash, "/bin/bash"),
+        #[cfg(target_os = "macos")]
+        (ShellType::Zsh, "/bin/zsh"),
+    ] {
+        for suppress_pager in [false, true] {
+            let prepare = |script| prepare_agent_command(script, Some(shell), suppress_pager);
+            let exit = prepare("echo stdout-line; echo stderr-line >&2; exit 3 # done");
+            let fail = prepare("set -eu; cd /; export TOOL_VAR=changed; false; echo unreachable");
+            let heredoc = prepare("cat <<'END'\nquoted ' ) $HOME\nEND");
+            let script = format!(
+                r#"before=$PWD
+TOOL_VAR=original
+{exit}
+echo "exit=$?"
+{fail}
+echo "failure=$?"
+false
+test "$before" = "$PWD" || exit 9
+echo "$TOOL_VAR"
+{heredoc}
+echo alive"#
+            );
+            let output = Command::new(executable)
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{shell:?}: {output:?}");
+            assert_eq!(output.stderr, b"stderr-line\n");
+            assert_eq!(
+                output.stdout,
+                b"stdout-line\nexit=3\nfailure=1\noriginal\nquoted ' ) $HOME\nalive\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn agent_commands_keep_other_shells_pager_behavior() {
+    for shell in [None, Some(ShellType::Fish), Some(ShellType::PowerShell)] {
+        assert_eq!(prepare_agent_command("ls", shell, false), "ls");
+    }
+    assert_eq!(prepare_agent_command("ls", None, true), "ls");
+    assert_eq!(
+        prepare_agent_command("ls", Some(ShellType::Fish), true),
+        "begin; ls ;end | command cat"
+    );
+    assert_eq!(
+        prepare_agent_command("ls", Some(ShellType::PowerShell), true),
+        r"(ls) | \Out-Host"
+    );
 }

@@ -30,6 +30,7 @@ use crate::terminal::model::block::{
     formatted_terminal_contents_for_input, Block, BlockId, CURSOR_MARKER,
 };
 use crate::terminal::model::session::active_session::ActiveSession;
+use crate::terminal::model::session::command_executor::shell_quote_arg;
 use crate::terminal::model_events::{ModelEvent, ModelEventDispatcher};
 use crate::terminal::shell::ShellType;
 use crate::terminal::TerminalModel;
@@ -45,6 +46,29 @@ pub struct ShellCommandExecutor {
     terminal_view_id: EntityId,
     /// Sender to notify when user hands control back to agent after TransferShellCommandControlToUser.
     control_handback_sender: Option<oneshot::Sender<()>>,
+}
+
+/// Run Bash and Zsh tools in a subshell of the live session, including over
+/// SSH. An exit or shell option change must not affect the interactive parent.
+/// Quote the script as one argument so even a trailing comment or heredoc
+/// cannot consume the wrapper. Only the subshell parses the script.
+fn prepare_agent_command(command: &str, shell: Option<ShellType>, suppress_pager: bool) -> String {
+    match shell {
+        Some(shell @ (ShellType::Bash | ShellType::Zsh)) => {
+            let script = shell_quote_arg(command, shell);
+            let isolated = format!("(builtin eval {script})");
+            if suppress_pager {
+                // Keep the tool's failure status even when cat succeeds. Zsh
+                // runs the last pipeline stage in the current shell.
+                format!("(set -o pipefail; {isolated} | command cat)")
+            } else {
+                isolated
+            }
+        }
+        Some(ShellType::Fish) if suppress_pager => format!("begin; {command} ;end | command cat"),
+        Some(ShellType::PowerShell) if suppress_pager => format!("({command}) | \\Out-Host"),
+        Some(ShellType::Fish | ShellType::PowerShell) | None => command.to_owned(),
+    }
 }
 
 impl ShellCommandExecutor {
@@ -172,23 +196,6 @@ impl ShellCommandExecutor {
         }
     }
 
-    /// Decorate the command so that we can turn off pager.
-    fn turn_off_pager_for_command(&self, command: &String, ctx: &mut ModelContext<Self>) -> String {
-        match self.active_session.as_ref(ctx).shell_type(ctx) {
-            // If it's a posix shell, we can use parentheses as the grouping character. Add command to
-            // avoid cases with aliases.
-            Some(ShellType::Zsh) | Some(ShellType::Bash) => format!("({command}) | command cat"),
-            // Fish doesn't have grouping characters. We need to use begin; and end; to ensure the command
-            // gets evaluated first.
-            Some(ShellType::Fish) => format!("begin; {command} ;end | command cat"),
-            // For powershell, we use Out-Host to send paged output to the
-            // console. Add a backslash to avoid executing an alias.
-            Some(ShellType::PowerShell) => format!("({command}) | \\Out-Host"),
-            // If we can't determine a shell type, run command as it is.
-            None => command.clone(),
-        }
-    }
-
     pub(super) fn execute(
         &mut self,
         input: ExecuteActionInput,
@@ -235,15 +242,11 @@ impl ShellCommandExecutor {
                         RequestCommandOutputResult::CancelledBeforeExecution,
                     ));
                 }
-                // If the command might use pager and can't be interacted with,
-                // we pipe its output to cat so we can prevent activating the altscreen.
-                // The parentheses here ensures the command always gets evaluated first.
-                let decorated_command =
-                    if uses_pager.is_some_and(|uses_pager| uses_pager) && *wait_until_completion {
-                        self.turn_off_pager_for_command(command, ctx)
-                    } else {
-                        command.clone()
-                    };
+                let decorated_command = prepare_agent_command(
+                    command,
+                    self.active_session.as_ref(ctx).shell_type(ctx),
+                    uses_pager.unwrap_or(false) && *wait_until_completion,
+                );
                 ctx.emit(ShellCommandExecutorEvent::ExecuteCommand {
                     action_id: action_id.clone(),
                     command: decorated_command,
