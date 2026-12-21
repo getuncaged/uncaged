@@ -79,6 +79,7 @@ pub fn parse(request: &api::Request) -> ParsedHistory {
         call_tasks: HashMap::new(),
         call_commands: HashMap::new(),
         environment: conversation_context(request).cloned(),
+        dropped_reasoning: 0,
         skipped_results: Vec::new(),
     };
     if let Some(root) = root {
@@ -89,6 +90,12 @@ pub fn parse(request: &api::Request) -> ParsedHistory {
         if !walk.lowered.contains(task.id.as_str()) {
             walk.lower_task(task);
         }
+    }
+    if walk.dropped_reasoning > 0 {
+        tracing::warn!(
+            count = walk.dropped_reasoning,
+            "Skipped reasoning messages without replay data"
+        );
     }
     let TaskWalk {
         cli_subtasks,
@@ -552,6 +559,7 @@ struct TaskWalk<'a, 'b> {
     /// The environment and project rules in effect so far: the system
     /// prompt's, then each user turn's that changed them.
     environment: Option<api::InputContext>,
+    dropped_reasoning: usize,
     /// The results of calls the engine skipped ([`SkippedCall`]).
     skipped_results: Vec<ToolResult>,
 }
@@ -578,6 +586,20 @@ impl<'a> TaskWalk<'a, '_> {
 
         for message in &task.messages {
             match &message.message {
+                // Reasoning goes back with the assistant turn that produced it, when
+                // the engine recorded how to replay it (see `reasoning.rs`). Without
+                // that (an unfinished block, or one from Warp's server) it can't be
+                // sent back, so it's left out.
+                Some(M::AgentReasoning(ar)) => {
+                    if let Some(replay) =
+                        ReasoningReplay::from_server_data(&message.server_message_data)
+                    {
+                        self.builder.push_reasoning(ar.reasoning.clone(), replay);
+                    } else {
+                        self.dropped_reasoning += 1;
+                    }
+                    continue;
+                }
                 Some(M::ToolCall(call)) => {
                     if let Some(subagent) = cli_subagent(call) {
                         let call_id = call.tool_call_id.as_str();
@@ -769,15 +791,6 @@ fn lower_history_message(
             let result = decode_history_result(tr);
             seen_result_ids.insert(result.id.clone());
             builder.push_tool_result(result);
-        }
-        // Reasoning goes back with the assistant turn that produced it, when
-        // the engine recorded how to replay it (see `reasoning.rs`). Without
-        // that (an unfinished block, or one from Warp's server) it can't be
-        // sent back, so it's left out.
-        Some(M::AgentReasoning(ar)) => {
-            if let Some(replay) = ReasoningReplay::from_server_data(&message.server_message_data) {
-                builder.push_reasoning(ar.reasoning.clone(), replay);
-            }
         }
         // Summaries, todos, server events, etc. are not replayed to the
         // model — they aren't part of the user-visible turn contract.
