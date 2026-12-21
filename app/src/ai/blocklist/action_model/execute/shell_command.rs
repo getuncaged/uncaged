@@ -58,9 +58,14 @@ fn prepare_agent_command(command: &str, shell: Option<ShellType>, suppress_pager
             let script = shell_quote_arg(command, shell);
             let isolated = format!("(builtin eval {script})");
             if suppress_pager {
-                // Keep the tool's failure status even when cat succeeds. Zsh
-                // runs the last pipeline stage in the current shell.
-                format!("(set -o pipefail; {isolated} | command cat)")
+                // Read the tool's pipeline status before another command resets it.
+                // Changing pipefail here would also change pipelines inside eval.
+                let statuses = if shell == ShellType::Bash {
+                    "PIPESTATUS"
+                } else {
+                    "pipestatus"
+                };
+                format!(r#"( {isolated} | command cat; set -- "${{{statuses}[@]}}"; exit "$1" )"#)
             } else {
                 isolated
             }

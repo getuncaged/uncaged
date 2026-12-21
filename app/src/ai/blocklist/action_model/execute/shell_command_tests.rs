@@ -102,12 +102,19 @@ fn agent_command_exit_and_shell_options_stay_in_the_tool_call() {
     ] {
         for suppress_pager in [false, true] {
             let prepare = |script| prepare_agent_command(script, Some(shell), suppress_pager);
+            let pipeline = prepare("false | true");
             let exit = prepare("echo stdout-line; echo stderr-line >&2; exit 3 # done");
             let fail = prepare("set -eu; cd /; export TOOL_VAR=changed; false; echo unreachable");
             let heredoc = prepare("cat <<'END'\nquoted ' ) $HOME\nEND");
             let script = format!(
                 r#"before=$PWD
 TOOL_VAR=original
+set -o pipefail
+{pipeline}
+echo "enabled=$?"
+set +o pipefail
+{pipeline}
+echo "disabled=$?"
 {exit}
 echo "exit=$?"
 {fail}
@@ -126,7 +133,7 @@ echo alive"#
             assert_eq!(output.stderr, b"stderr-line\n");
             assert_eq!(
                 output.stdout,
-                b"stdout-line\nexit=3\nfailure=1\noriginal\nquoted ' ) $HOME\nalive\n"
+                b"enabled=1\ndisabled=0\nstdout-line\nexit=3\nfailure=1\noriginal\nquoted ' ) $HOME\nalive\n"
             );
         }
     }
