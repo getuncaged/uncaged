@@ -175,6 +175,29 @@ impl OpenAiProvider {
                 anyhow::bail!("{message}");
             }
             let classified = retry::classify(wire, &error_body, &sent, &self.model);
+            if matches!(
+                classified,
+                retry::Classified::MissingRequired { reasoning: true }
+            ) {
+                // Diagnose replay gaps without logging prompts, reasoning, or tool data.
+                let mut tool_turns = 0;
+                let mut missing = 0;
+                let mut empty = 0;
+                for msg in body["messages"].as_array().into_iter().flatten() {
+                    if msg.get("tool_calls").is_some() {
+                        tool_turns += 1;
+                        match msg["reasoning_content"].as_str() {
+                            None => missing += 1,
+                            Some("") => empty += 1,
+                            Some(_) => {}
+                        }
+                    }
+                }
+                tracing::warn!(
+                    "Provider requires reasoning history: {tool_turns} tool turns, \
+                     {missing} missing reasoning_content, {empty} empty"
+                );
+            }
             let routed = rejections::routed(
                 self.router,
                 discovered_router,
@@ -538,13 +561,10 @@ fn build_tools(conversation: &Conversation) -> Vec<Value> {
         .collect()
 }
 
-/// Adds the reasoning `origin` (this connection's model) produced for this
-/// turn to its assistant message, in the field it arrived in: OpenRouter's
-/// `reasoning_details` as they came, otherwise the text as `reasoning_content`
-/// or `reasoning`. Reasoning from another model is dropped, and so is a field
-/// `omissions` leaves out. When `reasoning_details` is left out, a block that
-/// also arrived with a text field goes back in that field, with the text as
-/// received (GH100 product invariant 11).
+/// Replays this origin's reasoning on its assistant message, respecting
+/// omissions for each field. OpenRouter's details replace its `reasoning`
+/// summary, but DeepSeek requires `reasoning_content` even when a proxy
+/// also supplied structured details.
 fn add_reasoning<'a>(
     message: &mut Value,
     reasoning: impl IntoIterator<Item = &'a Reasoning>,
@@ -563,7 +583,11 @@ fn add_reasoning<'a>(
             }) => {
                 if !block_details.is_empty() && !details_out {
                     details.extend(block_details.iter().cloned());
-                } else if let Some(field) = text_field
+                    if matches!(text_field, Some(ChatTextField::Reasoning)) {
+                        continue;
+                    }
+                }
+                if let Some(field) = text_field
                     && !omissions.replay_field_out(&replay_path(field.key()))
                 {
                     // The field's text exactly as received: the block's
@@ -622,6 +646,8 @@ fn build_messages(
 ) -> Vec<Value> {
     let mut out = Vec::new();
     out.push(json!({ "role": "system", "content": conversation.system_prompt }));
+    let mut uses_reasoning_content = false;
+    let mut empty_tool_turns = Vec::new();
 
     for message in &conversation.messages {
         match message {
@@ -649,6 +675,15 @@ fn build_messages(
                     msg["tool_calls"] = Value::Array(tool_calls);
                 }
                 add_reasoning(&mut msg, turn.reasoning(), origin, omissions);
+                // A thinking model can call a tool without emitting any thinking
+                // tokens. The task then has no reasoning block for that turn.
+                // Infer the field from actual replay to this origin (including
+                // later turns), never from effort or another model's history.
+                if msg.get("reasoning_content").is_some() {
+                    uses_reasoning_content = true;
+                } else if msg.get("tool_calls").is_some() && turn.reasoning().next().is_none() {
+                    empty_tool_turns.push(out.len());
+                }
                 out.push(msg);
             }
             NeutralMsg::ToolResults(results) => {
@@ -660,6 +695,11 @@ fn build_messages(
                     }));
                 }
             }
+        }
+    }
+    if uses_reasoning_content {
+        for index in empty_tool_turns {
+            out[index]["reasoning_content"] = json!("");
         }
     }
     out

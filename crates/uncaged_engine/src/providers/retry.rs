@@ -578,6 +578,7 @@ pub(crate) fn classify(wire: Wire, body: &str, sent: &SentRequest, model: &str) 
             " are required",
             "field required",
             "required field",
+            "must be passed back to the api",
         ],
     );
     if missing_detail.is_some() || missing_text {

@@ -601,6 +601,65 @@ fn reasoning_content_goes_back_on_the_tool_turn() {
 }
 
 #[test]
+fn a_tool_turn_without_tokens_keeps_the_same_origins_reasoning_content_field() {
+    let mut history = conversation(None, vec![]);
+    let plain = build_messages(&history, &deepseek(), &Omissions::default());
+    assert!(plain[2].get("reasoning_content").is_none());
+
+    history.push_reasoning(
+        "Next.",
+        chat_replay(deepseek(), Some(ChatTextField::ReasoningContent), vec![]).unwrap(),
+    );
+    history.push_assistant_text("Done.");
+    let built = build_messages(&history, &deepseek(), &Omissions::default());
+    assert_eq!(built[2]["reasoning_content"], "");
+    assert!(built[3].get("reasoning_content").is_none());
+    assert_eq!(built[4]["reasoning_content"], "Next.");
+
+    let withheld = Omissions {
+        omit_replay: true,
+        ..Default::default()
+    };
+    for messages in [
+        build_messages(&history, &deepseek(), &withheld),
+        build_messages(&history, &openrouter(), &Omissions::default()),
+    ] {
+        assert!(
+            messages
+                .iter()
+                .all(|m| m.get("reasoning_content").is_none())
+        );
+    }
+}
+
+#[test]
+fn restored_tool_turn_replays_reasoning_content_alongside_proxy_details() {
+    let details = json!([{"type": "reasoning.text", "text": "Check files."}]);
+    let replay = chat_replay(
+        deepseek(),
+        Some(ChatTextField::ReasoningContent),
+        details.as_array().unwrap().clone(),
+    )
+    .unwrap();
+    let restored = ReasoningReplay::from_server_data(&replay.to_server_data());
+    let conversation = conversation(None, vec![reasoning("Check files.", restored)]);
+
+    let built = build_messages(&conversation, &deepseek(), &Omissions::default());
+    assert_eq!(built[2]["reasoning_content"], "Check files.");
+    assert_eq!(built[2]["reasoning_details"], details);
+    assert_eq!(built[2]["tool_calls"][0]["id"], built[3]["tool_call_id"]);
+    assert!(built[3].get("reasoning_content").is_none());
+
+    let omissions = Omissions {
+        replay_fields: vec!["messages[].reasoning_content".into()],
+        ..Default::default()
+    };
+    let built = build_messages(&conversation, &deepseek(), &omissions);
+    assert!(built[2].get("reasoning_content").is_none());
+    assert_eq!(built[2]["reasoning_details"], details);
+}
+
+#[test]
 fn reasoning_details_go_back_as_they_came() {
     let conversation = conversation(
         None,
@@ -1413,6 +1472,9 @@ async fn rejected_details_send_back_the_fields_own_text_after_a_details_only_chu
 
     assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
     let requests = server.requests();
+    // LiteLLM can return both fields. DeepSeek needs the original text
+    // on the first tool follow-up, even when the details are accepted.
+    assert_eq!(requests[0]["messages"][2]["reasoning_content"], "Genuine.");
     assert!(
         requests[0]["messages"][2]
             .get("reasoning_details")
