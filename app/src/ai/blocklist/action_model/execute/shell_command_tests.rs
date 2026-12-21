@@ -139,6 +139,44 @@ echo alive"#
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn agent_command_fires_parent_bash_debug_trap_before_execution() {
+    use command::blocking::Command;
+
+    for pager in [false, true] {
+        let wrapped = prepare_agent_command("echo running; exit 3", Some(ShellType::Bash), pager);
+        let script = format!("trap 'echo started' DEBUG\n{wrapped}");
+        let output = Command::new("/bin/bash")
+            .args(["--norc", "-c", &script])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.stdout, b"started\nrunning\n");
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn pager_status_uses_the_running_shell_even_when_session_metadata_is_stale() {
+    use command::blocking::Command;
+
+    for (reported, executable) in [
+        (ShellType::Zsh, "/bin/bash"),
+        #[cfg(target_os = "macos")]
+        (ShellType::Bash, "/bin/zsh"),
+    ] {
+        let wrapped = prepare_agent_command("exit 3", Some(reported), true);
+        let script = format!("set -u\n{wrapped}");
+        let output = Command::new(executable)
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+}
+
 #[test]
 fn agent_commands_keep_other_shells_pager_behavior() {
     for shell in [None, Some(ShellType::Fish), Some(ShellType::PowerShell)] {

@@ -57,18 +57,20 @@ fn prepare_agent_command(command: &str, shell: Option<ShellType>, suppress_pager
         Some(shell @ (ShellType::Bash | ShellType::Zsh)) => {
             let script = shell_quote_arg(command, shell);
             let isolated = format!("(builtin eval {script})");
-            if suppress_pager {
-                // Read the tool's pipeline status before another command resets it.
-                // Changing pipefail here would also change pipelines inside eval.
-                let statuses = if shell == ShellType::Bash {
-                    "PIPESTATUS"
-                } else {
-                    "pipestatus"
-                };
-                format!(r#"( {isolated} | command cat; set -- "${{{statuses}[@]}}"; exit "$1" )"#)
+            let wrapped = if suppress_pager {
+                // Read the first pipeline status before another command resets it.
+                // A nested shell can differ from the bootstrapped session. Use
+                // Bash's array when present, falling back to Zsh's at runtime.
+                let statuses = r#"${PIPESTATUS[@]-${pipestatus[@]}}"#;
+                format!(
+                    r#"( {isolated} | command cat; builtin set -- "{statuses}"; builtin exit "$1" )"#
+                )
             } else {
                 isolated
-            }
+            };
+            // Bash's preexec DEBUG trap runs in the parent only for a simple
+            // command. A bare subshell would skip the command-started hook.
+            format!("builtin : && {wrapped}")
         }
         Some(ShellType::Fish) if suppress_pager => format!("begin; {command} ;end | command cat"),
         Some(ShellType::PowerShell) if suppress_pager => format!("({command}) | \\Out-Host"),
