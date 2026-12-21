@@ -95,11 +95,7 @@ fn block_working_directory_updated_does_not_drain_finish_senders() {
 fn agent_command_exit_and_shell_options_stay_in_the_tool_call() {
     use command::blocking::Command;
 
-    for (shell, executable) in [
-        (ShellType::Bash, "/bin/bash"),
-        #[cfg(target_os = "macos")]
-        (ShellType::Zsh, "/bin/zsh"),
-    ] {
+    fn assert_isolation(shell: ShellType, executable: &str) {
         for suppress_pager in [false, true] {
             let prepare = |script| prepare_agent_command(script, Some(shell), suppress_pager);
             let pipeline = prepare("false | true");
@@ -137,6 +133,10 @@ echo alive"#
             );
         }
     }
+
+    assert_isolation(ShellType::Bash, "/bin/bash");
+    #[cfg(target_os = "macos")]
+    assert_isolation(ShellType::Zsh, "/bin/zsh");
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -161,11 +161,7 @@ fn agent_command_fires_parent_bash_debug_trap_before_execution() {
 fn pager_status_uses_the_running_shell_even_when_session_metadata_is_stale() {
     use command::blocking::Command;
 
-    for (reported, executable) in [
-        (ShellType::Zsh, "/bin/bash"),
-        #[cfg(target_os = "macos")]
-        (ShellType::Bash, "/bin/zsh"),
-    ] {
+    fn assert_pager_status(reported: ShellType, executable: &str) {
         let wrapped = prepare_agent_command("exit 3", Some(reported), true);
         let script = format!("set -u\n{wrapped}");
         let output = Command::new(executable)
@@ -175,6 +171,10 @@ fn pager_status_uses_the_running_shell_even_when_session_metadata_is_stale() {
         assert_eq!(output.status.code(), Some(3), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
     }
+
+    assert_pager_status(ShellType::Zsh, "/bin/bash");
+    #[cfg(target_os = "macos")]
+    assert_pager_status(ShellType::Bash, "/bin/zsh");
 }
 
 #[test]
