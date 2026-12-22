@@ -628,3 +628,52 @@ fn generator_uses_requested_directory_without_running_cd_hooks() {
     #[cfg(target_os = "macos")]
     check(ShellType::Zsh, "/bin/zsh");
 }
+
+#[cfg(unix)]
+#[test]
+fn fish_generator_preserves_quoted_directory_and_arguments_through_queue() {
+    // Fish is optional on the build hosts.
+    if !std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .any(|path| path.join("fish").is_file())
+    {
+        return;
+    }
+    App::test((), |_app| async move {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join(r"src 'quoted' \");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join(r"it's \here"), "ok").unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let executor =
+            InBandCommandExecutor::new(SessionId::from(1), tx, async_channel::unbounded().0);
+        let shell = Shell::new(ShellType::Fish, None, None, Default::default(), None);
+        let mut result = executor.execute_command(
+            r"cat 'it\'s \\here'",
+            &shell,
+            target.to_str(),
+            None,
+            Default::default(),
+        );
+        assert!(futures::poll!(&mut result).is_pending());
+        let ExecutorCommandEvent::ExecuteCommand { command, .. } = rx.try_recv().unwrap() else {
+            panic!("expected generator")
+        };
+        // Mirror the Fish bootstrap's handoff to the background Fish process.
+        let line = format!(
+            r#"
+            function warp_run_generator_command
+                set -l script (string escape $argv[2])
+                fish --no-config -c "set -l script $script; eval \$script"
+            end
+            {}
+        "#,
+            command.command
+        );
+        let out = command::blocking::Command::new("fish")
+            .args(["--no-config", "-c", &line])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"ok");
+    });
+}

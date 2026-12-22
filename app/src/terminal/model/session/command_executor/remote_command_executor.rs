@@ -3,17 +3,21 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use command::r#async::Command;
 use itertools::Itertools as _;
 use tokio::sync::OnceCell;
+use uncaged_ui::r#async::Timer;
 
 use super::shared::shell_escape_single_quotes;
 use super::{CommandExecutor, CommandOutput, ExecuteCommandOptions, InBandCommandExecutor};
 use crate::env_vars::{serialize_variables_for_shell, EnvVarValue};
 use crate::terminal::shell::Shell;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `CommandExecutor` implementation that executes the given `command` in a forked process
 /// that establishes a one-off SSH session with the same remote host as the active SSH session
@@ -46,18 +50,26 @@ impl RemoteCommandExecutor {
     async fn fallback_for(
         &self,
         probe: impl Future<Output = Result<CommandOutput>>,
+        timeout: Duration,
     ) -> Result<Option<&InBandCommandExecutor>> {
         let Some(fallback) = self.fallback.as_deref() else {
             return Ok(None);
         };
-        let refused = self.channel_refused.get_or_try_init(|| async {
+        let decision = self.channel_refused.get_or_try_init(|| async {
             let output = probe.await?;
             let refused = channel_refused(&output);
             if refused {
                 log::info!("SSH master refused a session channel, using in-band generators for this session");
             }
             Ok::<_, anyhow::Error>(refused)
-        }).await?;
+        });
+        // Bound the wait for every caller. Dropping an unfinished initializer
+        // kills its SSH child and leaves the cell available for a later probe.
+        let refused = futures_lite::future::or(decision, async {
+            Timer::after(timeout).await;
+            Err(anyhow!("SSH session channel probe timed out"))
+        })
+        .await?;
         Ok(refused.then_some(fallback))
     }
 
@@ -70,7 +82,11 @@ impl RemoteCommandExecutor {
                 "LogLevel=QUIET"
             },
             "-o",
-            "PasswordAuthentication=no",
+            "BatchMode=yes",
+            // Only the existing master can reach the intended host. If the
+            // socket fails, prevent SSH from connecting directly to placeholder.
+            "-o",
+            "ProxyCommand=false",
             // Disable X11 forwarding, as none of our background commands
             // should need it, and it can cause warnings to appear in the
             // user's session.
@@ -129,7 +145,10 @@ impl CommandExecutor for RemoteCommandExecutor {
         environment_variables: Option<HashMap<String, String>>,
         execute_command_options: ExecuteCommandOptions,
     ) -> Result<CommandOutput> {
-        if let Some(fallback) = self.fallback_for(self.run_ssh("true", true)).await? {
+        if let Some(fallback) = self
+            .fallback_for(self.run_ssh("true", true), PROBE_TIMEOUT)
+            .await?
+        {
             return fallback
                 .execute_command(
                     command,
