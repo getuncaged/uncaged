@@ -170,3 +170,32 @@ fn cancelling_a_master_request_releases_only_its_session_slot() {
         assert!(!session.uses_in_band());
     });
 }
+
+#[test]
+fn stalled_helper_times_out_and_the_next_request_uses_the_master() {
+    uncaged_ui::r#async::block_on(async {
+        let mut session = new_session();
+        session.helper_timeout = Duration::from_millis(10);
+        let success = || async {
+            Ok(CommandOutput {
+                stdout: vec![],
+                stderr: vec![],
+                status: CommandExitStatus::Success,
+                exit_code: Some(ExitCode::from(0)),
+            })
+        };
+        let mut stalled = Box::pin(session.try_master(success(), std::future::pending()));
+        assert!(futures::poll!(&mut stalled).is_pending());
+        let mut queued = Box::pin(session.try_master(
+            async { panic!("the successful probe should still be cached") },
+            success(),
+        ));
+        assert!(futures::poll!(&mut queued).is_pending());
+        assert_eq!(
+            stalled.await.unwrap_err().to_string(),
+            "Background SSH command timed out"
+        );
+        assert!(queued.await.unwrap().unwrap().success());
+        assert!(!session.uses_in_band());
+    });
+}

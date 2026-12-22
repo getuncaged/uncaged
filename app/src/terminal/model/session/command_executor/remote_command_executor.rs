@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use command::r#async::Command;
+use futures_lite::future::or;
 use itertools::Itertools as _;
 use tokio::sync::{Mutex, OnceCell};
 use uncaged_ui::r#async::Timer;
@@ -31,6 +32,7 @@ pub struct RemoteCommandExecutor {
     fallback: Option<Arc<InBandCommandExecutor>>,
     channel_refused: OnceCell<AtomicBool>,
     master_slot: Mutex<()>,
+    helper_timeout: Duration,
 }
 
 impl RemoteCommandExecutor {
@@ -45,6 +47,7 @@ impl RemoteCommandExecutor {
             fallback,
             channel_refused: OnceCell::new(),
             master_slot: Mutex::new(()),
+            helper_timeout: Duration::from_secs(30),
         }
     }
 
@@ -68,7 +71,7 @@ impl RemoteCommandExecutor {
         });
         // Bound the wait for every caller. Dropping an unfinished initializer
         // kills its SSH child and leaves the cell available for a later probe.
-        let refused = futures_lite::future::or(decision, async {
+        let refused = or(decision, async {
             Timer::after(timeout).await;
             Err(anyhow!("SSH session channel probe timed out"))
         })
@@ -91,7 +94,14 @@ impl RemoteCommandExecutor {
         if self.uses_in_band() {
             return Ok(None);
         }
-        let output = command.await?;
+        // Start the deadline only once this helper owns the slot. Dropping
+        // run_ssh kills the local child. A timeout says nothing about whether
+        // the remote command ran, so do not retry it or change transports.
+        let output = or(command, async {
+            Timer::after(self.helper_timeout).await;
+            Err(anyhow!("Background SSH command timed out"))
+        })
+        .await?;
         if let Some(refused) = self
             .channel_refused
             .get()
