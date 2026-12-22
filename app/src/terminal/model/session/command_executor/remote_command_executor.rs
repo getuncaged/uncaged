@@ -2,6 +2,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use command::r#async::Command;
 use itertools::Itertools as _;
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 use uncaged_ui::r#async::Timer;
 
 use super::shared::shell_escape_single_quotes;
@@ -28,7 +29,8 @@ pub struct RemoteCommandExecutor {
     control_socket_path: PathBuf,
     wsl_distro: Option<String>,
     fallback: Option<Arc<InBandCommandExecutor>>,
-    channel_refused: OnceCell<bool>,
+    channel_refused: OnceCell<AtomicBool>,
+    master_slot: Mutex<()>,
 }
 
 impl RemoteCommandExecutor {
@@ -42,6 +44,7 @@ impl RemoteCommandExecutor {
             wsl_distro,
             fallback,
             channel_refused: OnceCell::new(),
+            master_slot: Mutex::new(()),
         }
     }
 
@@ -61,7 +64,7 @@ impl RemoteCommandExecutor {
             if refused {
                 log::info!("SSH master refused a session channel, using in-band generators for this session");
             }
-            Ok::<_, anyhow::Error>(refused)
+            Ok::<_, anyhow::Error>(AtomicBool::new(refused))
         });
         // Bound the wait for every caller. Dropping an unfinished initializer
         // kills its SSH child and leaves the cell available for a later probe.
@@ -70,17 +73,43 @@ impl RemoteCommandExecutor {
             Err(anyhow!("SSH session channel probe timed out"))
         })
         .await?;
-        Ok(refused.then_some(fallback))
+        Ok(refused.load(Ordering::Relaxed).then_some(fallback))
     }
 
-    async fn run_ssh(&self, command_str: &str, probe: bool) -> Result<CommandOutput> {
+    // Completions, prompt chips and agent tools can all submit work independently.
+    // Serialize just the SSH children. Never hold the slot while waiting on the PTY.
+    async fn try_master(
+        &self,
+        probe: impl Future<Output = Result<CommandOutput>>,
+        command: impl Future<Output = Result<CommandOutput>>,
+    ) -> Result<Option<CommandOutput>> {
+        if self.fallback_for(probe, PROBE_TIMEOUT).await?.is_some() {
+            return Ok(None);
+        }
+        let _slot = self.master_slot.lock().await;
+        // A preceding request may have switched this session while we waited.
+        if self.uses_in_band() {
+            return Ok(None);
+        }
+        let output = command.await?;
+        if let Some(refused) = self
+            .channel_refused
+            .get()
+            .filter(|_| channel_refused(&output))
+        {
+            refused.store(true, Ordering::Relaxed);
+            log::info!("SSH master refused a later session channel, switching future generators to in-band");
+            // Returning an error preserves the last listing. Never replay a
+            // command based on stderr that could also come from the command.
+            return Err(anyhow!("SSH master refused a session channel"));
+        }
+        Ok(Some(output))
+    }
+
+    async fn run_ssh(&self, command_str: &str) -> Result<CommandOutput> {
         let ssh_args = [
             "-o",
-            if probe {
-                "LogLevel=ERROR"
-            } else {
-                "LogLevel=QUIET"
-            },
+            "LogLevel=ERROR",
             "-o",
             "BatchMode=yes",
             // Only the existing master can reach the intended host. If the
@@ -125,8 +154,7 @@ impl RemoteCommandExecutor {
     }
 }
 
-// Only trust OpenSSH's own mux refusal on a fixed, side-effect-free probe.
-// Never retry an arbitrary command based on its output or exit code.
+// A generic PTY channel error or exit 255 alone does not identify a mux refusal.
 fn channel_refused(output: &CommandOutput) -> bool {
     output.exit_code.is_some_and(|code| code.value() == 255)
         && output.stdout.is_empty()
@@ -145,29 +173,14 @@ impl CommandExecutor for RemoteCommandExecutor {
         environment_variables: Option<HashMap<String, String>>,
         execute_command_options: ExecuteCommandOptions,
     ) -> Result<CommandOutput> {
-        if let Some(fallback) = self
-            .fallback_for(self.run_ssh("true", true), PROBE_TIMEOUT)
-            .await?
-        {
-            return fallback
-                .execute_command(
-                    command,
-                    shell,
-                    current_directory_path,
-                    environment_variables,
-                    execute_command_options,
-                )
-                .await;
-        }
-
         // We can't use `.env` and `.current_dir` here to set the PATH and current dir respectively
         // since this is run locally. We just need the subprocess to send the bytes over the
         // ssh connection. That's why we explicitly set the path and cwd as part of command_str.
         let mut command_str = String::new();
-        if let Some(environment_variables) = environment_variables {
+        if let Some(environment_variables) = &environment_variables {
             let env_vars = environment_variables
-                .into_iter()
-                .map(|(key, value)| (key, EnvVarValue::Constant(value)))
+                .iter()
+                .map(|(key, value)| (key, EnvVarValue::Constant(value.clone())))
                 .collect_vec();
             let env_vars_str = serialize_variables_for_shell(
                 env_vars.iter().map(|(key, value)| (key.as_str(), value)),
@@ -184,15 +197,33 @@ impl CommandExecutor for RemoteCommandExecutor {
         }
         command_str.push_str(command);
 
-        self.run_ssh(&command_str, false).await
+        if let Some(output) = self
+            .try_master(self.run_ssh("true"), self.run_ssh(&command_str))
+            .await?
+        {
+            return Ok(output);
+        }
+        self.fallback
+            .as_ref()
+            .ok_or_else(|| anyhow!("Missing in-band SSH fallback"))?
+            .execute_command(
+                command,
+                shell,
+                current_directory_path,
+                environment_variables,
+                execute_command_options,
+            )
+            .await
     }
 
     fn uses_in_band(&self) -> bool {
-        self.channel_refused.get() == Some(&true)
+        self.channel_refused
+            .get()
+            .is_some_and(|refused| refused.load(Ordering::Relaxed))
     }
 
     fn has_in_band_fallback(&self) -> bool {
-        self.fallback.is_some() && self.channel_refused.get() != Some(&false)
+        self.fallback.is_some()
     }
 
     fn cancel_active_commands(&self) {

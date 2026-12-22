@@ -113,3 +113,60 @@ fn interrupted_ssh_probe_leaves_the_session_undecided() {
             .is_some());
     });
 }
+
+#[test]
+fn later_refusal_moves_waiting_requests_to_the_shell_without_replaying() {
+    uncaged_ui::r#async::block_on(async {
+        let session = new_session();
+        let healthy = async {
+            Ok(CommandOutput {
+                stdout: vec![],
+                stderr: vec![],
+                status: CommandExitStatus::Success,
+                exit_code: Some(ExitCode::from(0)),
+            })
+        };
+        let unexpected = || async { panic!("unexpected SSH request") };
+        let (release, wait) = futures::channel::oneshot::channel();
+        let mut first = Box::pin(session.try_master(healthy, async {
+            wait.await.unwrap();
+            Ok(refusal())
+        }));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(session.has_in_band_fallback());
+        assert!(!session.uses_in_band());
+        let mut queued = Box::pin(session.try_master(unexpected(), unexpected()));
+        assert!(futures::poll!(&mut queued).is_pending());
+        release.send(()).unwrap();
+        assert!(first.await.is_err());
+        assert!(queued.await.unwrap().is_none());
+        assert!(session.uses_in_band());
+        assert!(session
+            .try_master(unexpected(), unexpected())
+            .await
+            .unwrap()
+            .is_none());
+    });
+}
+
+#[test]
+fn cancelling_a_master_request_releases_only_its_session_slot() {
+    uncaged_ui::r#async::block_on(async {
+        let session = new_session();
+        let other = new_session();
+        let ordinary_failure = || async {
+            let mut output = refusal();
+            output.stderr = b"command failed".to_vec();
+            Ok(output)
+        };
+        let mut first = Box::pin(session.try_master(ordinary_failure(), std::future::pending()));
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut queued = Box::pin(session.try_master(ordinary_failure(), ordinary_failure()));
+        assert!(futures::poll!(&mut queued).is_pending());
+        let mut independent = Box::pin(other.try_master(ordinary_failure(), ordinary_failure()));
+        assert!(futures::poll!(&mut independent).is_ready());
+        drop(first);
+        assert!(queued.await.unwrap().is_some());
+        assert!(!session.uses_in_band());
+    });
+}

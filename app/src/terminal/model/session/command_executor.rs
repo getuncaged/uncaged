@@ -83,7 +83,7 @@ pub trait CommandExecutor: Send + Sync + Debug {
         false
     }
 
-    /// The master can print a channel error before a capability probe returns.
+    /// A channel error can arrive before a probe or a later request reports refusal.
     fn has_in_band_fallback(&self) -> bool {
         false
     }
