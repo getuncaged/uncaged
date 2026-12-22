@@ -61,3 +61,55 @@ fn powershell_command_execution_normalizes_linefeeds_to_carriage_returns() {
     assert_eq!(bytes, expected);
     assert!(!bytes.contains(&b'\n'));
 }
+
+#[test]
+fn ssh_bootstrap_accepts_completion_requests_before_parent_ssh_exits() {
+    use uncaged_ui::App;
+
+    use crate::terminal::model::session::BootstrapSessionType;
+
+    struct IdlePty;
+    impl EventLoopSender for IdlePty {
+        fn send(&self, _: Message) -> Result<(), EventLoopSendError> {
+            panic!("must wait for the remote line editor before writing")
+        }
+    }
+
+    App::test((), |mut app| async move {
+        let sessions = app.add_model(|_| Sessions::new_for_test());
+        let info =
+            SessionInfo::new_for_test().with_session_type(BootstrapSessionType::WarpifiedRemote);
+        let session_id = info.session_id;
+        sessions.update(&mut app, |sessions, _| {
+            sessions.register_session_for_test(info)
+        });
+        let (_events, rx) = async_channel::unbounded();
+        let dispatcher = app.add_model(|ctx| ModelEventDispatcher::new(rx, sessions.clone(), ctx));
+        let editor =
+            app.add_model(|ctx| LineEditorStatus::new(dispatcher.clone(), sessions.clone(), ctx));
+        let (_commands, rx) = async_channel::unbounded();
+        let controller = app.add_model(|ctx| {
+            PtyController::new(
+                IdlePty,
+                dispatcher.clone(),
+                editor,
+                sessions,
+                rx,
+                Arc::new(FairMutex::new(TerminalModel::mock(None, None))),
+                ctx,
+            )
+        });
+        controller.update(&mut app, |pty, _| pty.is_user_command_executing = true);
+        dispatcher.update(&mut app, |_, ctx| {
+            ctx.emit(ModelEvent::Handler(AnsiHandlerEvent::Bootstrapped {
+                session_id,
+            }));
+        });
+        controller.update(&mut app, |pty, ctx| {
+            let (cancel, cancelled) = async_channel::unbounded();
+            pty.queue_in_band_command("ls", ShellType::Bash, "1".into(), cancel, ctx);
+            assert!(cancelled.is_empty());
+            assert_eq!(pty.pending_writes.len(), 1);
+        });
+    });
+}

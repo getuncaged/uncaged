@@ -75,15 +75,11 @@ impl ModelEventDispatcher {
             }
             Event::Handler(HandlerEvent::Bootstrapped(bootstrapped_event)) => {
                 let session_id = bootstrapped_event.session_info.session_id;
-                let is_subshell = bootstrapped_event.session_info.subshell_info.is_some();
 
                 // Always initialize the session synchronously.
                 self.complete_bootstrapped_session(bootstrapped_event, ctx);
 
-                ModelEvent::Handler(AnsiHandlerEvent::Bootstrapped {
-                    session_id,
-                    is_subshell,
-                })
+                ModelEvent::Handler(AnsiHandlerEvent::Bootstrapped { session_id })
             }
             Event::Handler(HandlerEvent::PromptStart) => {
                 self.last_start_prompt_marker = Some(PromptKind::Left);
@@ -351,7 +347,6 @@ pub enum AnsiHandlerEvent {
     },
     Bootstrapped {
         session_id: SessionId,
-        is_subshell: bool,
     },
     Precmd,
     Preexec,

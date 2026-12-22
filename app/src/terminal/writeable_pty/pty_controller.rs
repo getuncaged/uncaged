@@ -117,8 +117,12 @@ impl<T: EventLoopSender> PtyController<T> {
             }) => {
                 me.initialize_shell(pending_session_info.as_ref(), ctx);
             }
-            ModelEvent::Handler(AnsiHandlerEvent::Bootstrapped { is_subshell, .. }) => {
-                me.shell_bootstrapped(*is_subshell);
+            ModelEvent::Handler(AnsiHandlerEvent::Bootstrapped { session_id }) => {
+                // The parent command (e.g. ssh) is still running, but the new
+                // shell can accept generators once its line editor is ready.
+                let nested = me.sessions.as_ref(ctx).get(*session_id)
+                    .is_some_and(|session| session.is_subshell_or_ssh());
+                me.shell_bootstrapped(nested);
             }
             ModelEvent::Handler(AnsiHandlerEvent::SetBracketedPaste) => {
                 me.is_bracketed_paste_enabled = true;
@@ -489,8 +493,8 @@ impl<T: EventLoopSender> PtyController<T> {
     }
 
     /// Handles the shell having finished bootstrapping.
-    fn shell_bootstrapped(&mut self, is_subshell: bool) {
-        if is_subshell {
+    fn shell_bootstrapped(&mut self, nested: bool) {
+        if nested {
             self.is_user_command_executing = false;
         }
 

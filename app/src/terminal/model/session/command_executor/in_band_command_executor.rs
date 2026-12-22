@@ -2,6 +2,7 @@ use std::any::Any;
 use std::cmp::min;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -255,21 +256,14 @@ impl InBandCommandExecutor {
             log::warn!("Failed to cancel in band command: {e:?}");
         }
 
-        // Clear the running command if it corresponds to the command we want to cancel.
-        let cmd_is_running = self
-            .running_command
-            .lock()
-            .iter()
-            .any(|item| item.id == command_id);
-
-        if cmd_is_running {
-            self.running_command.lock().take();
-        }
-
-        // Remove the command from the set of pending commands.
-        self.pending_commands
-            .lock()
-            .retain(|item| item.id != command_id);
+        // Match and remove under the same locks as the queue pump. Otherwise
+        // a late cancellation can remove the next command after it starts.
+        let cmd_is_running = {
+            let mut running = self.running_command.lock();
+            let mut pending = self.pending_commands.lock();
+            pending.retain(|item| item.id != command_id);
+            running.take_if(|item| item.id == command_id).is_some()
+        };
 
         // If the current command was removed, we need to restart
         // the execute_command loop to queue up another command
@@ -392,7 +386,10 @@ impl CommandExecutor for InBandCommandExecutor {
         _environment_variables: Option<HashMap<String, String>>,
         _execute_command_options: ExecuteCommandOptions,
     ) -> Result<CommandOutput> {
-        let command_id = chrono::Local::now().timestamp_micros().to_string();
+        // Concurrent completions can start in the same microsecond. IDs must
+        // stay distinct across executors sharing a PTY, including nested SSH.
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+        let command_id = NEXT_ID.fetch_add(1, Ordering::Relaxed).to_string();
 
         // If the future is aborted (via a call to `AbortHandle#abort`) we need to make sure to
         // remove the command from the in-band generator pending command queue to ensure that

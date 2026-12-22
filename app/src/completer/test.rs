@@ -434,3 +434,29 @@ pub fn test_session_context_refresh_directory_entries_bypasses_cache() {
         );
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn remote_listing_retries_after_failure_and_caches_successful_empty_directories() {
+    App::test((), |app| async move {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("remote");
+        let dir = TypedPathBuf::from(path.to_string_lossy().as_bytes());
+        let ctx = test_session_context(Session::test_remote(), dir.clone(), &app);
+
+        assert!(ctx.list_directory_entries(dir.clone()).await.is_empty());
+        assert!(!ctx.cached_directory_entries.contains_key(&dir));
+
+        std::fs::create_dir(&path).unwrap();
+        assert!(ctx.list_directory_entries(dir.clone()).await.is_empty());
+        assert!(ctx.cached_directory_entries.contains_key(&dir));
+
+        std::fs::write(path.join("entry"), "").unwrap();
+        let entries = ctx.refresh_directory_entries(dir.clone()).await;
+        assert_eq!(entries.as_slice(), &[EngineDirEntry::test_file("entry")]);
+
+        std::fs::rename(&path, root.path().join("moved")).unwrap();
+        let after = ctx.refresh_directory_entries(dir).await;
+        assert!(Arc::ptr_eq(&entries, &after));
+    });
+}

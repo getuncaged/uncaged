@@ -54,10 +54,20 @@ impl SessionContext {
         &self,
         directory: TypedPathBuf,
     ) -> Arc<Vec<EngineDirEntry>> {
-        let result = Arc::new(
-            self.list_directory_entries_internal(&directory.to_path())
-                .await,
-        );
+        // A foreground command can cancel a pending SSH listing. A cancelled
+        // request says nothing about the directory, so keep the last good
+        // result or let the next completion retry a cache miss.
+        let Some(entries) = self
+            .list_directory_entries_internal(&directory.to_path())
+            .await
+        else {
+            return self
+                .cached_directory_entries
+                .get(&directory)
+                .map(|entries| entries.clone())
+                .unwrap_or_default();
+        };
+        let result = Arc::new(entries);
         self.cached_directory_entries
             .insert(directory, result.clone());
         result
@@ -66,14 +76,14 @@ impl SessionContext {
     async fn list_directory_entries_internal(
         &self,
         directory: &TypedPath<'_>,
-    ) -> Vec<EngineDirEntry> {
+    ) -> Option<Vec<EngineDirEntry>> {
         match self.session.session_type() {
             SessionType::Local => {
                 let dir = match self.session.maybe_convert_to_native_path(directory) {
                     Ok(dir) => dir,
                     Err(err) => {
                         log::warn!("Failed to convert path: {err:#}");
-                        return Vec::new();
+                        return Some(Vec::new());
                     }
                 };
                 // We intentionally use the synchronous `std::fs::read_dir`,
@@ -88,12 +98,14 @@ impl SessionContext {
                 // `async_fs::read_dir` if the directory is on a network mount,
                 // but I don't think it's worth optimizing for that case.
                 let Some(read_dir) = std::fs::read_dir(dir.as_path()).ok() else {
-                    return vec![];
+                    return Some(Vec::new());
                 };
 
-                read_dir
-                    .filter_map(|res| res.and_then(EngineDirEntry::try_from).ok())
-                    .collect::<Vec<_>>()
+                Some(
+                    read_dir
+                        .filter_map(|res| res.and_then(EngineDirEntry::try_from).ok())
+                        .collect::<Vec<_>>(),
+                )
             }
             SessionType::WarpifiedRemote => {
                 let env_vars = self
@@ -102,9 +114,7 @@ impl SessionContext {
                     .as_deref()
                     .map(|path| HashMap::from_iter([("PATH".to_string(), path.to_string())]));
 
-                let Some(ls_command) = ls_script_for_dir(directory) else {
-                    return vec![];
-                };
+                let ls_command = ls_script_for_dir(directory)?;
 
                 // The in-band command executor doesn't support executing from
                 // from an arbitrary directory, so we need to cd into the
@@ -125,7 +135,7 @@ impl SessionContext {
                             "Executing `ls` on remote box returned unparsable bytes: `{:?}`",
                             AsciiDebug(command_output.output())
                         );
-                        return vec![];
+                        return None;
                     };
 
                     match command_output.status {
@@ -164,21 +174,27 @@ impl SessionContext {
                             });
                             entries.extend(files);
 
-                            entries
+                            Some(entries)
                         }
                         CommandExitStatus::Failure => {
+                            if command_output.exit_code.is_none()
+                                && self.session.is_using_in_band_command_execution()
+                            {
+                                // The PTY cancelled this request before it ran.
+                                return None;
+                            }
                             safe_warn!(
                                 safe: ("Executing `ls` on remote box failed with non-zero status code."),
                                 full: ("Executing `ls` on remote box failed with error: {}", &String::from_utf8_lossy(command_output.output()))
                             );
-                            vec![]
+                            None
                         }
                     }
                 } else {
                     log::warn!(
                         "Executing `ls` on remote box failed with error {command_output_result:?}"
                     );
-                    vec![]
+                    None
                 }
             }
         }
@@ -208,14 +224,7 @@ impl PathCompletionContext for SessionContext {
             return entries.clone();
         }
 
-        let result = self
-            .list_directory_entries_internal(&directory.to_path())
-            .await;
-
-        let result = Arc::new(result);
-        self.cached_directory_entries
-            .insert(directory, result.clone());
-        result
+        self.refresh_directory_entries(directory).await
     }
 
     fn path_separators(&self) -> PathSeparators {
