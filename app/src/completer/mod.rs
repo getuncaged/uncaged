@@ -49,7 +49,8 @@ pub struct SessionContext {
 }
 
 impl SessionContext {
-    /// Lists `directory` fresh from disk and caches the results.
+    /// Refresh this context's cache. A cancelled or interrupted request
+    /// leaves any previous listing intact. A definite failure clears it.
     pub(crate) async fn refresh_directory_entries(
         &self,
         directory: TypedPathBuf,
@@ -116,9 +117,6 @@ impl SessionContext {
 
                 let ls_command = ls_script_for_dir(directory)?;
 
-                // The in-band command executor doesn't support executing from
-                // from an arbitrary directory, so we need to cd into the
-                // directory we want within the ls script.
                 let command_output_result = self
                     .session
                     .execute_command(
@@ -187,7 +185,7 @@ impl SessionContext {
                                 safe: ("Executing `ls` on remote box failed with non-zero status code."),
                                 full: ("Executing `ls` on remote box failed with error: {}", &String::from_utf8_lossy(command_output.output()))
                             );
-                            None
+                            Some(Vec::new())
                         }
                     }
                 } else {
@@ -452,31 +450,25 @@ impl CompletionContext for EmptyCompletionContext {
 /// unusual file names (e.g.: ones including newlines).
 /// We intentionally ignore '.' and '..' here as we add those suggestions manually.
 fn ls_script_for_dir(directory: &TypedPath) -> Option<String> {
-    // We need to cd into the directory we want completions for
-    let Some(dir_str) = directory.to_str() else {
-        log::warn!("Non-unicode character found in path: `{directory:?}`");
+    let dir = directory.to_str()?;
+    // Avoid invoking interactive cd hooks. Prefix relative operands that
+    // find could parse as an option or expression and follow the root symlink
+    // only. A trailing slash also rejects non-directory roots.
+    if dir.is_empty() || dir.chars().any(char::is_control) {
         return None;
+    }
+    let prefix = if dir.starts_with(['-', '!', '(']) {
+        "./"
+    } else {
+        ""
     };
-    let escaped_dir = uncaged_util::path::ShellFamily::Posix.shell_escape(dir_str);
-
-    // Get all directories with -print0, which makes all items end in `\0` (null character)
-    // Get all files with -print0, which makes all items end in `\0`
-    // Separate the two lists with `\0`
-    // Ex: `a\0b\0\c\0\0d.txt\0e.txt\0f.txt\0`
-    // Then do the same for anything that is not a directory, and call it a 'File'.
-    let command = format!(
-        r#"
-cd {escaped_dir} && 
-find . -maxdepth 1 -type d -print0 &&
-printf '%b' '\0' &&
-find . -maxdepth 1 -not -type d -print0
-            "#
-    )
-    // Ensure all newlines are escaped, and that the command is a single line, since some
-    // in-band executors run commands a single line at a time.
-    .replace("\n", " ");
-
-    Some(command)
+    let dir = ShellFamily::Posix.shell_escape(dir);
+    let find = format!("find -H {prefix}{dir}/ -mindepth 1 -maxdepth 1");
+    // NUL delimiters preserve spaces and newlines inside entry names. The
+    // extra NUL separates directories from files, even with no directories.
+    Some(format!(
+        r"{find} -type d -print0 && printf '%b' '\0' && {find} -not -type d -print0"
+    ))
 }
 
 #[cfg(test)]

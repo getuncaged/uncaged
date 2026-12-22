@@ -1,4 +1,7 @@
+use uncaged_ui::App;
+
 use super::*;
+use crate::terminal::model::session::BootstrapSessionType;
 
 #[test]
 #[cfg(windows)]
@@ -64,14 +67,11 @@ fn powershell_command_execution_normalizes_linefeeds_to_carriage_returns() {
 
 #[test]
 fn ssh_bootstrap_accepts_completion_requests_before_parent_ssh_exits() {
-    use uncaged_ui::App;
-
-    use crate::terminal::model::session::BootstrapSessionType;
-
-    struct IdlePty;
-    impl EventLoopSender for IdlePty {
-        fn send(&self, _: Message) -> Result<(), EventLoopSendError> {
-            panic!("must wait for the remote line editor before writing")
+    struct RecordingPty(Sender<Message>);
+    impl EventLoopSender for RecordingPty {
+        fn send(&self, message: Message) -> Result<(), EventLoopSendError> {
+            assert!(self.0.try_send(message).is_ok());
+            Ok(())
         }
     }
 
@@ -88,9 +88,10 @@ fn ssh_bootstrap_accepts_completion_requests_before_parent_ssh_exits() {
         let editor =
             app.add_model(|ctx| LineEditorStatus::new(dispatcher.clone(), sessions.clone(), ctx));
         let (_commands, rx) = async_channel::unbounded();
+        let (writes, sent) = async_channel::unbounded();
         let controller = app.add_model(|ctx| {
             PtyController::new(
-                IdlePty,
+                RecordingPty(writes),
                 dispatcher.clone(),
                 editor,
                 sessions,
@@ -100,16 +101,44 @@ fn ssh_bootstrap_accepts_completion_requests_before_parent_ssh_exits() {
             )
         });
         controller.update(&mut app, |pty, _| pty.is_user_command_executing = true);
-        dispatcher.update(&mut app, |_, ctx| {
+        dispatcher.update(&mut app, |dispatcher, ctx| {
+            dispatcher.set_active_session_id(session_id);
             ctx.emit(ModelEvent::Handler(AnsiHandlerEvent::Bootstrapped {
                 session_id,
             }));
         });
+        let (cancel, cancelled) = async_channel::unbounded();
+        let queue = |pty: &mut PtyController<RecordingPty>,
+                     id: &str,
+                     ctx: &mut ModelContext<PtyController<RecordingPty>>| {
+            pty.queue_in_band_command(
+                InBandCommand {
+                    session_id,
+                    command: "ls".into(),
+                    shell_type: ShellType::Bash,
+                    command_id: id.into(),
+                },
+                cancel.clone(),
+                ctx,
+            );
+        };
         controller.update(&mut app, |pty, ctx| {
-            let (cancel, cancelled) = async_channel::unbounded();
-            pty.queue_in_band_command("ls", ShellType::Bash, "1".into(), cancel, ctx);
+            queue(pty, "1", ctx);
             assert!(cancelled.is_empty());
             assert_eq!(pty.pending_writes.len(), 1);
+            assert!(sent.is_empty());
+            pty.flush_ready_writes(ctx);
+            assert!(matches!(sent.try_recv(), Ok(Message::Input(_))));
+            queue(pty, "2", ctx);
+        });
+        dispatcher.update(&mut app, |dispatcher, _| {
+            dispatcher.set_active_session_id(SessionId::from(42));
+        });
+        controller.update(&mut app, |pty, ctx| {
+            pty.flush_ready_writes(ctx);
+            assert!(sent.is_empty());
+            assert_eq!(cancelled.try_recv().unwrap().command_id, "2");
+            assert!(pty.pending_writes.is_empty());
         });
     });
 }

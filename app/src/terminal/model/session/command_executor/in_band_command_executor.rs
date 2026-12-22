@@ -8,9 +8,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_channel::{self, Receiver, Sender};
 use async_trait::async_trait;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 use uncaged_completer::completer::{CommandExitStatus, CommandOutput};
 use uncaged_core::command::ExitCode;
+use uncaged_core::SessionId;
 use uncaged_terminal::model::Point;
 use uncaged_ui::r#async::block_on;
 use uncaged_util::on_cancel::OnCancelFutureExt;
@@ -26,6 +27,7 @@ use crate::terminal::SizeInfo;
 
 #[derive(Clone, Debug)]
 pub struct InBandCommand {
+    pub session_id: SessionId,
     pub command: String,
     pub shell_type: ShellType,
     pub command_id: String,
@@ -44,6 +46,19 @@ struct CommandExecutionInfo {
     output_tx: Option<Sender<CommandOutput>>,
 }
 
+impl CommandExecutionInfo {
+    fn notify_cancelled(&self) {
+        if let Some(output) = &self.output_tx {
+            let _ = output.try_send(CommandOutput {
+                stdout: vec![],
+                stderr: vec![],
+                status: CommandExitStatus::Failure,
+                exit_code: None,
+            });
+        }
+    }
+}
+
 /// A `Session`-scoped executor for "in-band" commands.
 ///
 /// "In-band" commands are commands that are executed _within_ the active terminal session -- that
@@ -59,6 +74,7 @@ struct CommandExecutionInfo {
 ///
 /// For more context, see the "In-band generators" TDD: https://docs.google.com/document/d/15GO1p9WHNnDsV2Nb-O-FW4c38QpWDuIyb7wmnKxmOrE/edit?usp=sharing.
 pub struct InBandCommandExecutor {
+    session_id: SessionId,
     executor_command_tx: Sender<ExecutorCommandEvent>,
     cancel_command_tx: Sender<InBandCommandCancelledEvent>,
     running_command: Arc<Mutex<Option<CommandExecutionInfo>>>,
@@ -145,10 +161,12 @@ impl fmt::Debug for InBandCommandExecutor {
 
 impl InBandCommandExecutor {
     pub fn new(
+        session_id: SessionId,
         executor_command_tx: Sender<ExecutorCommandEvent>,
         cancel_command_tx: Sender<InBandCommandCancelledEvent>,
     ) -> Self {
         Self {
+            session_id,
             executor_command_tx,
             cancel_command_tx,
             running_command: Arc::new(Mutex::new(None)),
@@ -177,19 +195,7 @@ impl InBandCommandExecutor {
             if cmd.id != command_id {
                 return;
             }
-            if let Some(output_tx) = cmd.output_tx.clone() {
-                if !output_tx.is_closed() {
-                    // TODO: we should consider turning this into a Result::Err
-                    if let Err(error) = output_tx.try_send(CommandOutput {
-                        stdout: vec![],
-                        stderr: vec![],
-                        status: CommandExitStatus::Failure,
-                        exit_code: None,
-                    }) {
-                        log::warn!("Error occurred when sending generator command output: {error}");
-                    }
-                }
-            }
+            cmd.notify_cancelled();
             *lock = None;
         }
         self.execute_command_internal();
@@ -233,7 +239,7 @@ impl InBandCommandExecutor {
                         }
                     }
                 } else {
-                    log::warn!("Cached in-band command ID {} does not match ID of executed in-band command output {}", cmd.id, &event.command_id);
+                    log::debug!("Cached in-band command ID {} does not match ID of executed in-band command output {}", cmd.id, &event.command_id);
                     // If the command event that we received is not for the current running command,
                     // we need to restore the command as the currently running command.
                     *current_command = Some(cmd);
@@ -338,6 +344,7 @@ impl InBandCommandExecutor {
                     self.executor_command_tx
                         .try_send(ExecutorCommandEvent::ExecuteCommand {
                             command: InBandCommand {
+                                session_id: self.session_id,
                                 command: in_band_command,
                                 shell_type: shell.shell_type(),
                                 command_id: id.into(),
@@ -350,20 +357,31 @@ impl InBandCommandExecutor {
             }
         }
     }
+}
 
-    /// Clears the `CommandExecutionInfo` from the given `running_command` and `pending_commands`.
-    ///
-    /// This method exists just to unify the cancellation logic in `execute_command_internal()` and
-    /// the public implementation of `cancel_active_commands`. `execute_command_internal()` cannot
-    /// call `self.cancel_active_commands()` directly; this would cause a deadlock on
-    /// `self.running_command`.
-    fn cancel_active_commands(
-        running_command: &mut MutexGuard<Option<CommandExecutionInfo>>,
-        pending_commands: &mut MutexGuard<VecDeque<CommandExecutionInfo>>,
-    ) {
-        **running_command = None;
-        pending_commands.clear();
-    }
+/// Generators normally inherit the prompt directory. Git-based tools also
+/// request a specific search root, and interpret relative output against it.
+/// Keep the entire script behind the directory check, including command lists.
+fn command_in_directory(command: &str, directory: &str, shell: ShellType) -> Result<String> {
+    anyhow::ensure!(
+        !directory.chars().any(char::is_control),
+        "Unsupported control character in generator directory"
+    );
+    let path = shared::shell_quote_arg(directory, shell);
+    let script = shared::shell_quote_arg(command, shell);
+    Ok(match shell {
+        ShellType::Bash | ShellType::Zsh => {
+            // Bypass cd aliases and Zsh chpwd hooks. Neither should contribute
+            // output to the tool or change the interactive shell's directory.
+            let quiet = if shell == ShellType::Zsh { "-q " } else { "" };
+            format!("(CDPATH= builtin cd {quiet}-- {path} && builtin eval {script})")
+        }
+        // Fish and PowerShell generators already run in a separate process or runspace.
+        ShellType::Fish => format!("builtin cd {path}; and builtin eval {script}"),
+        ShellType::PowerShell => {
+            format!("Set-Location -LiteralPath {path} -ErrorAction Stop; {command}")
+        }
+    })
 }
 
 #[async_trait]
@@ -382,10 +400,17 @@ impl CommandExecutor for InBandCommandExecutor {
         &self,
         command: &str,
         shell: &Shell,
-        _current_directory_path: Option<&str>,
+        current_directory_path: Option<&str>,
         _environment_variables: Option<HashMap<String, String>>,
         _execute_command_options: ExecuteCommandOptions,
     ) -> Result<CommandOutput> {
+        let scoped;
+        let command = if let Some(directory) = current_directory_path {
+            scoped = command_in_directory(command, directory, shell.shell_type())?;
+            &scoped
+        } else {
+            command
+        };
         // Concurrent completions can start in the same microsecond. IDs must
         // stay distinct across executors sharing a PTY, including nested SSH.
         static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -405,17 +430,26 @@ impl CommandExecutor for InBandCommandExecutor {
         future.await
     }
 
-    /// "Cancels" active in-band commands.
-    ///
-    /// In reality, this does not cancel command execution (that is, however, actually done on the
-    /// shell side in `warp_preexec`). This merely clears the running and pending command IDs from
-    /// the executor's, such that subsequently calling `handle_executed_command_event` with
-    /// a cleared command ID is a no-op.
+    /// Withdraw the queued PTY write and resolve all waiters explicitly.
+    /// Already-written commands may still finish and return a stale ID.
     fn cancel_active_commands(&self) {
-        Self::cancel_active_commands(
-            &mut self.running_command.lock(),
-            &mut self.pending_commands.lock(),
-        );
+        let (running, pending) = {
+            let mut running = self.running_command.lock();
+            let mut pending = self.pending_commands.lock();
+            (running.take(), std::mem::take(&mut *pending))
+        };
+        if let Some(cmd) = &running {
+            let _ = self
+                .executor_command_tx
+                .try_send(ExecutorCommandEvent::CancelCommand { id: cmd.id.clone() });
+        }
+        for cmd in running.into_iter().chain(pending) {
+            cmd.notify_cancelled();
+        }
+    }
+
+    fn uses_in_band(&self) -> bool {
+        true
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -911,12 +911,12 @@ impl Session {
 
     /// Returns true if the session is employing in-band command execution to run generators.
     pub fn is_using_in_band_command_execution(&self) -> bool {
-        self.command_executor
-            .read()
-            .as_ref()
-            .as_any()
-            .downcast_ref::<InBandCommandExecutor>()
-            .is_some()
+        self.command_executor.read().uses_in_band()
+    }
+
+    pub fn can_complete_without_control_master(&self) -> bool {
+        let executor = self.command_executor.read();
+        executor.uses_in_band() || executor.has_in_band_fallback()
     }
 
     /// Returns `true` if already attempted to load external commands for the `Session`.
@@ -1384,6 +1384,15 @@ impl Session {
         self.command_executor
             .read()
             .supports_parallel_command_execution()
+    }
+
+    /// Dropping an in-band request already cancels its own command by ID.
+    /// Clearing the whole queue here would also cancel unrelated agent and
+    /// startup work whenever the user types another character.
+    pub fn cancel_completion_commands(&self) {
+        if !self.is_using_in_band_command_execution() {
+            self.cancel_active_commands();
+        }
     }
 
     pub fn cancel_active_commands(&self) {

@@ -7535,7 +7535,7 @@ impl TerminalView {
         // channel. In-band completions don't rely on ControlMaster channels.
         if active_session_id
             .and_then(|id| self.sessions.as_ref(ctx).get(id))
-            .is_some_and(|session| session.is_using_in_band_command_execution())
+            .is_some_and(|session| session.can_complete_without_control_master())
         {
             return;
         }
