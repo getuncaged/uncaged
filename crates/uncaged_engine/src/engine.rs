@@ -505,6 +505,9 @@ async fn drive(
             request_parse::EchoedInput::System(kind) => {
                 wire::system_query_message(&message_id, kind, context, &request_id)
             }
+            request_parse::EchoedInput::Skill(invoked) => {
+                wire::invoke_skill_message(&message_id, *invoked, context, &request_id)
+            }
         };
         actions.push(wire::add_message(&task_id, message));
     }

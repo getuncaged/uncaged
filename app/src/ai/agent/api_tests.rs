@@ -35,6 +35,18 @@ fn result_in(pwd: &str) -> api::Message {
     ))
 }
 
+fn skill_run_in(pwd: &str) -> api::Message {
+    message(api::message::Message::InvokeSkill(
+        api::message::InvokeSkill {
+            user_query: Some(api::message::UserQuery {
+                context: context_in(pwd),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    ))
+}
+
 fn task(id: &str, messages: Vec<api::Message>) -> api::Task {
     api::Task {
         id: id.to_string(),
@@ -62,13 +74,13 @@ fn every_directory_the_conversation_has_been_in_counts() {
                 result_in(""),
             ],
         ),
-        task("sub", vec![query_in("/work/c")]),
+        task("sub", vec![query_in("/work/c"), skill_run_in("/work/d")]),
     ];
     assert_eq!(
         conversation_directories(&tasks)
             .into_iter()
             .collect::<Vec<_>>(),
-        ["/work/a", "/work/b", "/work/c"]
+        ["/work/a", "/work/b", "/work/c", "/work/d"]
     );
 }
 
