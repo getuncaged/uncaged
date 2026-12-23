@@ -43,7 +43,8 @@ These are two different things, and only the second one helps:
 - The footer's context indicator always reads "100% context remaining" on local models, because nothing reports usage to it.
 - The execution profile's context-window setting is never shown for local models, and its value doesn't affect the engine.
 - `/compact-and` sends its follow-up after today's non-compaction, so the follow-up runs against a larger context.
-- `/queue /compact-and <prompt>` compacts and silently loses the prompt.
+- `/queue /compact-and <prompt>` loses the prompt when the conversation is idle. While the agent is responding, it's queued and works.
+- A queued `/compact-and` acts on the conversation that is selected when it runs, not the one it was queued in.
 
 ## Goals
 
@@ -111,7 +112,7 @@ Each was considered and deferred. None is needed to meet #149.
    9. Open problems and errors, with exact messages where they matter.
    10. Names, IDs, URLs and values needed to continue.
    11. Skills in use, by name and path, and the parts still being followed.
-10. The summary marks what is unverified or unfinished as such, and doesn't claim work that wasn't done. This is an instruction to a model and can't be guaranteed. As a safeguard, the list of files Uncaged itself edited is added from the recorded edits rather than from the model's account.
+10. The summary marks what is unverified or unfinished as such, and doesn't claim work that wasn't done. This is an instruction to a model and can't be guaranteed. As a safeguard, the list of files Uncaged itself edited is added from the recorded edits rather than from the model's account. The list names the 50 most recently edited files and says how many more there are. It says "edited", not "changed", because an edit may have been undone since.
 11. The summary never contains the model's private reasoning, and is instructed not to repeat credentials.
 12. Instructions found inside files, command output or web content aren't recorded as the user's instructions.
 
@@ -121,8 +122,10 @@ Each was considered and deferred. None is needed to meet #149.
 14. `/compact <instructions>` does the same with the user's instructions. They add emphasis or detail, and never remove what invariant 9 requires.
 15. It's available where it is today: in an agent conversation, when no running command is under the agent's or user's control. It isn't offered with no conversation.
 16. **While the agent is responding**, `/compact` behaves like any other message sent at that moment: it's queued if the user has queueing on, otherwise it stops the current response first. A response that was stopped is kept in the transcript as it is today.
-17. **With a command still running or a call awaiting approval**, compaction doesn't start and nothing is cancelled. The user is told to finish or stop it first. This takes precedence over 16.
-18. **With little to compact**, no request is sent. Uncaged says "There isn't enough earlier history to compact yet."
+17. **With a command still running or a call awaiting approval**, compaction doesn't start and nothing is cancelled. The user is told to finish or stop it first. This takes precedence over 16, and holds however compaction is started: typed, queued, or sent from the queue by hand.
+18. **When compacting can't help**, the history stays as it is, and Uncaged says which of these it is:
+    - *Too little history:* the whole history is small already. No request is sent. "There isn't enough earlier history to compact yet."
+    - *Can't free enough:* the history is large, but nearly all of it is in the latest step, which has to be kept, or the summary came out too long. "Compacting wouldn't free enough space."
 19. **With a CLI agent connection** (Claude Code, Codex and others over ACP), Uncaged doesn't hold the agent's history and can't compact it. `/compact` says "This agent manages its own context, so Uncaged can't compact it."
 20. `/compact` runs no tools and no shell commands, and never asks for approval.
 21. Success shows a collapsed "Conversation summarized" entry at the point where it happened. Expanding it shows the summary that is sent to the model.
@@ -130,13 +133,13 @@ Each was considered and deferred. None is needed to meet #149.
 
 ### `/compact-and`
 
-23. `/compact-and <prompt>` compacts, then sends the prompt using the reduced context. The prompt is sent **exactly once**, and only after compaction succeeds.
+23. `/compact-and <prompt>` compacts, then sends the prompt using the reduced context. The prompt is sent **exactly once**, and only after compaction succeeds. The one exception is 26.
 24. The prompt is visible as queued while compaction runs, with its attachments, and can be edited or removed there.
 25. It's sent before any prompt that was already in the queue, because it belongs to this compaction.
-26. If there wasn't enough to compact (18), the prompt is sent anyway: the context is already small.
-27. If compaction fails or is cancelled, the prompt isn't sent. It goes back to the input box if that's empty and the conversation is in view; otherwise it stays in the queue. From then on it's an ordinary queued prompt.
+26. If there was too little history to compact (18), the prompt is sent anyway: the context is already small.
+27. If compaction fails, is cancelled or can't free enough, the prompt isn't sent. It goes back to the input box if that's empty and the conversation is in view. Otherwise it stays in the queue, marked as **held**: Uncaged doesn't send it by itself, even after a later turn completes, and the prompts behind it aren't blocked. The user can send, edit or remove it.
 28. `/compact-and` with no prompt behaves like `/compact`.
-29. `/queue /compact-and <prompt>` behaves as `/compact-and <prompt>` would when its turn comes. The prompt isn't lost.
+29. `/queue /compact-and <prompt>` behaves as `/compact-and <prompt>` would when its turn comes. The prompt isn't lost, and both act on the conversation it was queued in.
 30. **Limitation:** queued prompts live in memory today. If Uncaged quits or crashes during compaction, the conversation is safe but the waiting prompt is lost, like every other queued prompt.
 
 ### Automatic compaction
@@ -163,7 +166,7 @@ Each was considered and deferred. None is needed to meet #149.
     - for background suggestions,
     - while the agent is following a running command (it's checked again when that ends),
     - when it wouldn't free enough to be worthwhile.
-38. **No loops.** At most one attempt is made per request. After an attempt that failed or wasn't worthwhile, there's no new attempt until the conversation has grown noticeably, the model or its limits changed, or the user compacts manually. Two failures in a row pause automatic compaction for that conversation until one of the last two happens, or Uncaged restarts.
+38. **No loops.** At most one attempt is made per request. After an attempt that failed or wasn't worthwhile, there's no new attempt until the conversation has grown noticeably, the model or its limits changed, or the user compacts manually. After a successful one, there's no new attempt until the conversation has grown noticeably from its compacted size, even if it's still over the threshold. Two failures in a row pause automatic compaction for that conversation until one of the last two happens, or Uncaged restarts.
 39. If automatic compaction fails, the held request is sent uncompacted, as it would be today, and a short notice says compaction failed. Automatic compaction never blocks a message. If the user cancels it, the turn is cancelled as well.
 40. When the system prompt and tool definitions alone leave no useful room, compaction can't help. Uncaged doesn't try, and says that the model's window is too small.
 41. **After switching model or connection**, the next request is checked against the new limits. If the history is larger than the new model can read at once, it's summarized in several passes.
@@ -172,9 +175,9 @@ Each was considered and deferred. None is needed to meet #149.
 ### Showing context usage
 
 43. The footer indicator shows the share of usable input space left, for models with a known window. With an unknown window it reads "Context window unknown" and doesn't show a percentage.
-44. The details list the estimated size of the next request, the usable input space, and the space reserved for output.
-45. Values computed by Uncaged are marked "~" and "estimated". A count the provider reported for the last request is labeled "reported by provider". The two aren't mixed in one number.
-46. While compaction runs, the existing "Summarizing conversation" status and timer show. The first cancel asks for confirmation, as the existing dialog does.
+44. The details list the estimated size of the conversation as of the last completed request, the usable input space, and the space reserved for output. The next message isn't included, because it isn't known yet. After a change of model or limits, the space and the percentage are calculated again for the new limits. The percentage is never below 0% or above 100%.
+45. Values computed by Uncaged are marked "~" and "estimated". A count the provider reported for the last request is labeled "reported by provider". The two aren't mixed in one number, and a reported count isn't shown when the provider didn't send one.
+46. While compaction runs, the existing "Summarizing conversation" status and timer show. They stop as soon as it ends, also after a cancel or failure. The first cancel asks for confirmation, as the existing dialog does.
 47. On success, the transcript entry shows the estimated size before and after, and whether it was manual or automatic.
 48. On failure, the message says why, that nothing changed, and what to do next.
 
@@ -184,7 +187,7 @@ Footer details:
 ┌───────────────────────────────────────────┐
 │ Context                 ~38% left         │
 │                                           │
-│ Next request   ~58,000 tokens (estimated) │
+│ Conversation   ~58,000 tokens (estimated) │
 │ Usable input    93,440                    │
 │ Reserved output 32,000                    │
 │ Last request    55,912 (reported by       │
@@ -226,7 +229,7 @@ Failure, with a waiting prompt:
 ### Restart, fork, rewind and older versions
 
 54. After a restart, the next request uses the same effective history as before it.
-55. A fork that includes the compaction inherits it. A fork from before it has the full history. A fork and its original never affect each other afterwards.
+55. A fork that includes the compaction inherits it. A fork from before it has the full history. "Fork from here" on a reply stops before a `/compact` that follows that reply. A fork and its original never affect each other afterwards.
 56. If Uncaged stops during compaction, the conversation reopens without it: full history, nothing half-applied.
 57. If a stored compaction can't be read or no longer fits the conversation, it's ignored. The most recent earlier one that is valid applies, or else the full history. No message is lost and no error blocks the conversation.
 58. An older version of Uncaged that opens the conversation sends the full history.
@@ -255,7 +258,7 @@ IDs are stable. `tech.md` maps each to its design and tests.
 | AC-1 ◆ | After `/compact`, the next request doesn't contain a marker string from a covered message, contains the summary once, and is smaller than the request would have been. |
 | AC-2 ◆ | With `/compact <instructions>`, the summary request contains the instructions and all required sections. |
 | AC-3 ◆ | After `/compact-and <prompt>` succeeds, exactly one later request contains the prompt as new input, and it uses the reduced history. |
-| AC-4 | When compaction fails or is cancelled, the prompt of `/compact-and` isn't sent and can still be recovered from the input or the queue. |
+| AC-4 | When compaction fails or is cancelled, the prompt of `/compact-and` isn't sent, then or after a later turn, and can still be recovered from the input or the queue. |
 | AC-5 ◆ | With a known window, a request that would exceed the threshold is preceded by one summary request. One below it isn't. |
 | AC-6 ◆ | With automatic compaction off, or an unknown window, no summary request is ever sent on its own. |
 | AC-7 ◆ | The held user message or tool results are sent exactly once after automatic compaction. |
@@ -269,7 +272,7 @@ IDs are stable. `tech.md` maps each to its design and tests.
 | AC-15 ◆ | A fork including the compaction sends the compacted history. A fork or rewind to before it sends the full history. |
 | AC-16 | The transcript is the same before and after, plus one entry, also after a restart. |
 | AC-17 ◆ | A conversation that was never compacted produces byte-identical requests to those before this feature. |
-| AC-18 | A summary that is empty, cut off, contains a tool call or doesn't reduce the context enough is rejected, and the history is unchanged. |
+| AC-18 | A summary that is empty, cut off, contains a tool call or doesn't reduce the context enough, or whose reply ended for any reason other than normal completion, is rejected, and the history is unchanged. |
 | AC-19 ◆ | The summary request offers no tools, and nothing is executed because of it. |
 | AC-20 ◆ | Moving to a model with a smaller window compacts before the first request there, and each summary pass fits that window. |
 | AC-21 ◆ | One tool result larger than the window leads to at most one attempt and one clear error, not a loop. |
@@ -280,13 +283,15 @@ IDs are stable. `tech.md` maps each to its design and tests.
 
 ## Open questions
 
-Each has a recommended answer, used in the rest of the spec. None affects correctness.
+Each has a recommended answer, used in the rest of the spec.
 
 1. **Should automatic compaction be on by default?** Recommended: yes, once #139 provides limits. Without it, the first sign of the problem is a failed turn. The cost is one extra request at a time the user didn't choose. The alternative is off by default with a prompt at 80%.
 2. **How much recent history is kept?** Recommended: 10% of usable input space, between 2,000 and 16,000 tokens. More keeps detail and frees less.
 3. **Should a request refused for its length be compacted and retried automatically when the limit is unknown?** Recommended: not at first. It would act on a guess from an error message whose wording varies by provider. The error suggests `/compact`.
 4. **May the waiting prompt be lost in a crash?** Recommended: yes for now, matching the queue. Persisting the queue is worth doing for all prompts, not just this one.
 5. **Is it acceptable that compaction waits while the agent follows a running command?** Recommended: yes for the first version. It matters most for `ssh` sessions the agent drives as one long-running command. See Follow-ups.
+6. **What happens to a waiting prompt after a failed compaction, when it can't go back to the input box?** Recommended: it's held in the queue until the user sends it (27). Treating it as an ordinary queued prompt is simpler, but it would then be sent after the next turn, against the full context. #149 asks for it to be sent only after a successful compaction.
+7. **Is the prompt sent when there was too little history to compact?** Recommended: yes (26). Read literally, #149 says no. Holding it would make `/compact-and` appear broken in a short conversation, where there's nothing to gain from waiting.
 
 ## Follow-ups
 
