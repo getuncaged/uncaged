@@ -1,3 +1,5 @@
+use std::fmt;
+
 use anyhow::anyhow;
 use uncaged_terminal::model::grid::Dimensions;
 use uncaged_terminal::model::Point;
@@ -235,6 +237,7 @@ impl Block {
             long_running_control_state: None,
             has_agent_written_to_block: false,
             should_hide_block: true,
+            requested_command: None,
         })
     }
 
@@ -346,13 +349,16 @@ impl InteractionMode {
         task_id: &TaskId,
         conversation_id: AIConversationId,
     ) -> Result<Self, UpdateInteractionModeError> {
-        let requested_command_action_id = match self {
-            InteractionMode::User(_) => None,
+        let (requested_command_action_id, requested_command) = match self {
+            InteractionMode::User(_) => (None, None),
             InteractionMode::Agent(metadata) => {
                 if metadata.conversation_id != conversation_id {
                     return Err(UpdateInteractionModeError::UnexpectedConversationId);
                 }
-                metadata.requested_command_action_id.clone()
+                (
+                    metadata.requested_command_action_id.clone(),
+                    metadata.requested_command.clone(),
+                )
             }
         };
 
@@ -366,6 +372,7 @@ impl InteractionMode {
             }),
             has_agent_written_to_block: false,
             should_hide_block: false,
+            requested_command,
         }))
     }
 
@@ -469,7 +476,7 @@ impl Default for InteractionMode {
 }
 
 /// Blocklist AI metadata associated with this block.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AgentInteractionMetadata {
     /// The ID of the `AIAgentAction` associated with this block's requested command execution.
     /// This is optional because not all AI-related blocks are associated with a requested command.
@@ -490,6 +497,34 @@ pub struct AgentInteractionMetadata {
     /// `true` if this block should be hidden from the user (as is the case with AI-requested
     /// commands, for example).
     should_hide_block: bool,
+
+    /// The command as the agent requested it. The PTY, and so the block's grid, may hold a wrapped
+    /// form of it that nothing outside the shell should read.
+    requested_command: Option<String>,
+}
+
+impl fmt::Debug for AgentInteractionMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            requested_command_action_id,
+            conversation_id,
+            subagent_task_id,
+            long_running_control_state,
+            has_agent_written_to_block,
+            should_hide_block,
+            requested_command,
+        } = self;
+        f.debug_struct("AgentInteractionMetadata")
+            .field("requested_command_action_id", requested_command_action_id)
+            .field("conversation_id", conversation_id)
+            .field("subagent_task_id", subagent_task_id)
+            .field("long_running_control_state", long_running_control_state)
+            .field("has_agent_written_to_block", has_agent_written_to_block)
+            .field("should_hide_block", should_hide_block)
+            // This is logged when a handoff fails. The command can contain secrets.
+            .field("has_requested_command", &requested_command.is_some())
+            .finish()
+    }
 }
 
 impl AgentInteractionMetadata {
@@ -509,7 +544,13 @@ impl AgentInteractionMetadata {
             long_running_control_state,
             has_agent_written_to_block,
             should_hide_block,
+            requested_command: None,
         }
+    }
+
+    pub fn with_requested_command(mut self, requested_command: Option<String>) -> Self {
+        self.requested_command = requested_command;
+        self
     }
 
     /// Convenience constructor for the common "hidden by default" case used for requested commands.
@@ -555,6 +596,11 @@ impl AgentInteractionMetadata {
 
     pub fn should_hide_block(&self) -> bool {
         self.should_hide_block
+    }
+
+    /// The unredacted command as the agent requested it, if it was recorded.
+    pub fn requested_command(&self) -> Option<&str> {
+        self.requested_command.as_deref()
     }
 }
 

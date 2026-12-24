@@ -18,6 +18,38 @@ pwd";
 }
 
 #[test]
+fn test_parse_history_bash_keeps_wrapped_agent_commands_whole() {
+    let heredoc = r##"builtin : && (builtin eval 'cat <<'"'"'EOF'"'"'
+# heading
+
+it'"'"'s (done'"'"')
+EOF')"##;
+    let paged =
+        format!("builtin : && ( (builtin eval 'git log\ngit diff'){AGENT_COMMAND_PAGER_SUFFIX}");
+    let history = format!("ls\n#1618089175\n{heredoc}\n#1618089176\n{paged}\npwd\n");
+    assert_eq!(
+        ShellType::Bash.parse_history(history.as_bytes()),
+        vec!["ls", heredoc, paged.as_str(), "pwd"]
+    );
+
+    // Lines that only resemble the wrapper, or never close it, stay separate. Bash keeps the first
+    // line of a command that was interrupted with Ctrl+C.
+    for history in [
+        "builtin : && echo\necho 'a'",
+        "builtin : && (builtin eval 'cut\npwd",
+        "builtin : && (builtin eval 'cut\npwd\necho 'ok'\nls",
+        "builtin : && (builtin eval 'cut\necho it\\'s\nls",
+        "builtin : && ( (builtin eval 'cut\npwd\n(echo 'ok')\nls",
+    ] {
+        assert_eq!(
+            ShellType::Bash.parse_history(history.as_bytes()),
+            history.lines().collect::<Vec<_>>(),
+            "{history}"
+        );
+    }
+}
+
+#[test]
 fn test_strip_zsh_extended_prefix() {
     // Extended history format.
     assert_eq!(

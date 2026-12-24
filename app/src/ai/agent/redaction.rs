@@ -33,9 +33,14 @@ pub(crate) fn redact_inputs(inputs: &mut [AIAgentInput]) {
                 query,
                 context,
                 referenced_attachments,
+                running_command,
                 ..
             } => {
                 redact_secrets(query);
+                if let Some(running_command) = running_command {
+                    redact_secrets(&mut running_command.command);
+                    redact_secrets(&mut running_command.grid_contents);
+                }
                 redact_context(Arc::make_mut(context));
                 referenced_attachments
                     .values_mut()
@@ -107,11 +112,26 @@ pub(crate) fn redact_inputs(inputs: &mut [AIAgentInput]) {
             AIAgentInput::ActionResult { result, context } => {
                 redact_context(Arc::make_mut(context));
                 match &mut result.result {
-                    AIAgentActionResultType::RequestCommandOutput(output) => {
-                        if let RequestCommandOutputResult::Completed { output, .. } = output {
+                    AIAgentActionResultType::RequestCommandOutput(result) => match result {
+                        RequestCommandOutputResult::Completed {
+                            command, output, ..
+                        } => {
+                            redact_secrets(command);
                             redact_secrets(output);
                         }
-                    }
+                        RequestCommandOutputResult::LongRunningCommandSnapshot {
+                            command,
+                            grid_contents,
+                            ..
+                        } => {
+                            redact_secrets(command);
+                            redact_secrets(grid_contents);
+                        }
+                        RequestCommandOutputResult::Denylisted { command } => {
+                            redact_secrets(command)
+                        }
+                        RequestCommandOutputResult::CancelledBeforeExecution => {}
+                    },
                     AIAgentActionResultType::WriteToLongRunningShellCommand(result) => {
                         use crate::ai::agent::WriteToLongRunningShellCommandResult::*;
                         match result {
@@ -123,9 +143,19 @@ pub(crate) fn redact_inputs(inputs: &mut [AIAgentInput]) {
                     AIAgentActionResultType::ReadShellCommandOutput(result) => {
                         use crate::ai::agent::ReadShellCommandOutputResult::*;
                         match result {
-                            CommandFinished { output, .. } => redact_secrets(output),
-                            LongRunningCommandSnapshot { grid_contents, .. } => {
-                                redact_secrets(grid_contents)
+                            CommandFinished {
+                                command, output, ..
+                            } => {
+                                redact_secrets(command);
+                                redact_secrets(output);
+                            }
+                            LongRunningCommandSnapshot {
+                                command,
+                                grid_contents,
+                                ..
+                            } => {
+                                redact_secrets(command);
+                                redact_secrets(grid_contents);
                             }
                             Error(_) | Cancelled => {}
                         }
@@ -404,3 +434,7 @@ fn redact_attachment(attachment: &mut AIAgentAttachment) {
         AIAgentAttachment::FilePathReference { .. } => {}
     }
 }
+
+#[cfg(test)]
+#[path = "redaction_tests.rs"]
+mod tests;

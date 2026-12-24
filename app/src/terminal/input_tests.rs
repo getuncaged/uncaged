@@ -27,7 +27,7 @@ use workflows::workflow::{Argument, ArgumentType, Workflow};
 
 use super::*;
 use crate::ai::active_agent_views_model::ActiveAgentViewsModel;
-use crate::ai::agent::conversation::ConversationStatus;
+use crate::ai::agent::conversation::{AIConversationId, ConversationStatus};
 use crate::ai::agent::task::TaskId;
 use crate::ai::agent::{
     AIAgentActionId, AIAgentExchange, AIAgentInput, AIAgentOutputStatus, UserQueryMode,
@@ -76,7 +76,7 @@ use crate::terminal::input::slash_commands::SlashCommandsEvent;
 use crate::terminal::keys::TerminalKeybindings;
 use crate::terminal::local_shell::LocalShellState;
 use crate::terminal::model::ansi::{Handler, PrecmdValue};
-use crate::terminal::model::block::{BlockId, SerializedBlock};
+use crate::terminal::model::block::{AgentInteractionMetadata, BlockId, SerializedBlock};
 use crate::terminal::model::blocks::{insert_block, BlockListPoint};
 use crate::terminal::model::grid::Dimensions as _;
 use crate::terminal::model::index::Side;
@@ -2258,6 +2258,60 @@ fn test_histignorespace_support_in_zsh() {
                 vec!["cd"]
             );
         });
+    });
+}
+
+#[test]
+fn agent_command_history_stores_the_requested_command() {
+    let session_id: SessionId = 1.into();
+    let session_info = SessionInfo::new_for_test()
+        .with_id(session_id)
+        .with_shell_type(ShellType::Zsh);
+
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let terminal =
+            add_window_with_bootstrapped_terminal(&mut app, None, Some(session_info)).await;
+        let (model, sessions) = terminal.read(&app, |terminal, _| {
+            (terminal.model.clone(), terminal.sessions_model().clone())
+        });
+        let (events_tx, events_rx) = std::sync::mpsc::sync_channel(1);
+
+        app.update(|ctx| {
+            let metadata = AgentInteractionMetadata::new_hidden(
+                String::from("action").into(),
+                AIConversationId::new(),
+            )
+            .with_requested_command(Some("make test".to_owned()));
+            update_command_history(
+                &ExecuteCommandEvent {
+                    command: "builtin : && (builtin eval 'make test')".into(),
+                    session_id,
+                    workflow_id: None,
+                    workflow_command: None,
+                    should_add_command_to_history: true,
+                    source: CommandExecutionSource::AI { metadata },
+                },
+                &model,
+                Some(&events_tx),
+                &sessions,
+                ctx,
+            );
+        });
+
+        History::handle(&app).read(&app, |history, _| {
+            let commands = history.commands(session_id).unwrap();
+            let entry = commands.last().unwrap();
+            assert_eq!(entry.command, "make test");
+            assert!(entry.is_agent_executed);
+        });
+        let event = events_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let crate::persistence::ModelEvent::InsertCommand { metadata } = event else {
+            panic!("expected the command to be saved");
+        };
+        assert_eq!(metadata.command, "make test");
     });
 }
 

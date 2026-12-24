@@ -1019,3 +1019,39 @@ fn is_appendable_vs_is_queryable() {
         });
     });
 }
+
+#[test]
+fn history_file_shows_agent_commands_without_their_wrapper() {
+    App::test((), |mut app| async move {
+        let mut history_handle = app.add_model(|_| History::new(vec![]));
+        let session = Arc::new(Session::new(
+            SessionInfo::new_for_test().with_id(0),
+            Arc::new(TestCommandExecutor::default()),
+        ));
+        let session_id = session.id();
+        initialize_history_for_testing(
+            &mut history_handle,
+            session,
+            async {
+                vec![
+                    "make test".to_owned(),
+                    "pwd".to_owned(),
+                    "builtin : && (builtin eval 'make test')".to_owned(),
+                ]
+            },
+            vec![],
+            &mut app,
+        )
+        .await;
+
+        history_handle.read(&app, |history, _| {
+            let commands = history
+                .commands(session_id)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.command.as_str())
+                .collect_vec();
+            assert_eq!(commands, vec!["pwd", "make test"]);
+        });
+    });
+}

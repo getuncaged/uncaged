@@ -8,11 +8,14 @@ use futures_lite::stream::StreamExt;
 use uncaged_core::features::FeatureFlag;
 
 use super::*;
+use crate::ai::agent::conversation::AIConversationId;
+use crate::ai::agent::task::TaskId;
 use crate::ai::blocklist::agent_view::AgentViewState;
 use crate::terminal::model::ansi::{Attr, Handler};
 use crate::terminal::model::cell::Flags;
 use crate::terminal::model::header_grid::PromptEndPoint;
 use crate::terminal::model::session::SessionInfo;
+use crate::terminal::model::terminal_model::TerminalModel;
 use crate::terminal::model::test_utils::{
     create_test_block_with_grids, test_iterm_image, TestBlockBuilder,
 };
@@ -1730,4 +1733,92 @@ fn ps1_prompt_is_never_drawn_inline() {
 
     assert_eq!(block.inline_prompt_label(), None);
     assert_eq!(block.prompt_and_command_column_offset(), 0);
+}
+
+const WRAPPED_AGENT_COMMAND: &str = "builtin : && (builtin eval 'deploy ABCD')";
+
+/// A model whose active block is running an agent command that was wrapped for the shell.
+fn model_with_wrapped_agent_command(
+    conversation_id: AIConversationId,
+    obfuscate_secrets: ObfuscateSecrets,
+) -> TerminalModel {
+    let mut model = TerminalModel::mock(None, None);
+    // A command that finished while redaction was off stays readable, so set the mode first.
+    model.set_obfuscate_secrets(obfuscate_secrets);
+    model.simulate_long_running_block(WRAPPED_AGENT_COMMAND, "output");
+    model
+        .block_list_mut()
+        .active_block_mut()
+        .set_agent_interaction_mode(
+            AgentInteractionMetadata::new_hidden(String::from("action").into(), conversation_id)
+                .with_requested_command(Some("deploy ABCD".to_owned())),
+        );
+    model
+}
+
+#[test]
+fn agent_command_text_survives_monitoring_and_restore() {
+    let conversation_id = AIConversationId::new();
+    let mut model = model_with_wrapped_agent_command(conversation_id, ObfuscateSecrets::No);
+    let block = model.block_list_mut().active_block_mut();
+    assert_eq!(block.command_to_string(), "deploy ABCD");
+
+    block
+        .set_agent_interaction_mode_for_agent_monitored_command(
+            &TaskId::new("task".to_owned()),
+            conversation_id,
+        )
+        .unwrap();
+    assert_eq!(block.command_to_string(), "deploy ABCD");
+
+    let block_id = block.id().clone();
+    model.finish_block();
+    let block = model.block_list().block_with_id(&block_id).unwrap();
+    let serialized = SerializedBlock::from(block);
+
+    let restored = TerminalModel::mock(Some(&[serialized.into()]), None);
+    let block = restored.block_list().block_with_id(&block_id).unwrap();
+    // The styled text is replayed into the grid, so it keeps what the shell echoed.
+    assert_eq!(block.header_grid.command_to_string(), WRAPPED_AGENT_COMMAND);
+    assert_eq!(block.command_to_string(), "deploy ABCD");
+    assert_eq!(
+        block.command_with_secrets_unobfuscated(false),
+        "deploy ABCD"
+    );
+}
+
+#[test]
+fn agent_command_text_respects_secret_redaction() {
+    crate::terminal::model::secrets::set_user_secret_regexes([&regex::Regex::new("ABCD").unwrap()]);
+
+    for (mode, expected) in [
+        (ObfuscateSecrets::No, "deploy ABCD"),
+        (ObfuscateSecrets::Strikethrough, "deploy ABCD"),
+        (ObfuscateSecrets::AlwaysShow, "deploy ABCD"),
+        (ObfuscateSecrets::Yes, "deploy ****"),
+    ] {
+        let model = model_with_wrapped_agent_command(AIConversationId::new(), mode);
+        let block = model.block_list().active_block();
+        assert_eq!(block.command_to_string(), expected, "{mode:?}");
+        // The grid hides the secret in the same modes.
+        assert_eq!(
+            block.header_grid.command_to_string().contains("ABCD"),
+            expected.contains("ABCD"),
+            "{mode:?}"
+        );
+        assert_eq!(block.command_with_secrets_obfuscated(false), "deploy ****");
+        assert_eq!(
+            block.command_with_secrets_unobfuscated(false),
+            "deploy ABCD"
+        );
+    }
+}
+
+#[test]
+fn agent_command_text_stays_out_of_debug_output() {
+    let model =
+        model_with_wrapped_agent_command(AIConversationId::new(), ObfuscateSecrets::default());
+    let debug = format!("{:?}", model.block_list().active_block().interaction_mode());
+    assert!(debug.contains("has_requested_command: true"), "{debug}");
+    assert!(!debug.contains("ABCD"), "{debug}");
 }

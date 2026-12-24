@@ -12,6 +12,7 @@ use itertools::Itertools;
 use parking_lot::FairMutex;
 use uncaged_core::command::ExitCode;
 use uncaged_core::execution_mode::AppExecutionMode;
+use uncaged_terminal::shell::{AGENT_COMMAND_PAGER_SUFFIX, AGENT_COMMAND_PREFIX};
 use uncaged_ui::r#async::{Spawnable, Timer};
 use uncaged_ui::{Entity, EntityId, ModelContext, ModelHandle, SingletonEntity};
 use uncaged_util::path::ShellFamily;
@@ -30,6 +31,7 @@ use crate::terminal::model::block::{
     formatted_terminal_contents_for_input, Block, BlockId, CURSOR_MARKER,
 };
 use crate::terminal::model::session::active_session::ActiveSession;
+use crate::terminal::model::session::command_executor::shell_quote_arg;
 use crate::terminal::model_events::{ModelEvent, ModelEventDispatcher};
 use crate::terminal::shell::ShellType;
 use crate::terminal::TerminalModel;
@@ -45,6 +47,53 @@ pub struct ShellCommandExecutor {
     terminal_view_id: EntityId,
     /// Sender to notify when user hands control back to agent after TransferShellCommandControlToUser.
     control_handback_sender: Option<oneshot::Sender<()>>,
+}
+
+/// Run Bash and Zsh tools in a subshell of the live session, including over
+/// SSH. An exit or shell option change must not affect the interactive parent.
+/// Quote the script as one argument so even a trailing comment or heredoc
+/// cannot consume the wrapper. Only the subshell parses the script.
+fn prepare_agent_command(command: &str, shell: Option<ShellType>, suppress_pager: bool) -> String {
+    match shell {
+        Some(shell @ (ShellType::Bash | ShellType::Zsh)) => {
+            let script = shell_quote_arg(command, shell);
+            let isolated = format!("(builtin eval {script})");
+            let wrapped = if suppress_pager {
+                format!("( {isolated}{AGENT_COMMAND_PAGER_SUFFIX}")
+            } else {
+                isolated
+            };
+            // Bash's preexec DEBUG trap runs in the parent only for a simple
+            // command. A bare subshell would skip the command-started hook.
+            // Shells can be set to leave commands with a leading space out of history. Keep the
+            // space in front so that still applies.
+            let leading_space = if command.starts_with(' ') { " " } else { "" };
+            format!("{leading_space}{AGENT_COMMAND_PREFIX}{wrapped}")
+        }
+        Some(ShellType::Fish) if suppress_pager => format!("begin; {command} ;end | command cat"),
+        Some(ShellType::PowerShell) if suppress_pager => format!("({command}) | \\Out-Host"),
+        Some(ShellType::Fish | ShellType::PowerShell) | None => command.to_owned(),
+    }
+}
+
+/// Recover the script from a command wrapped by [`prepare_agent_command`] for Bash or Zsh. The shell
+/// saves the wrapped form in its own history file, which later sessions load.
+pub(crate) fn unwrap_agent_command(command: &str) -> Option<String> {
+    let wrapped = command
+        .strip_prefix(' ')
+        .unwrap_or(command)
+        .strip_prefix(AGENT_COMMAND_PREFIX)?;
+    let (isolated, suppress_pager) = match wrapped.strip_suffix(AGENT_COMMAND_PAGER_SUFFIX) {
+        Some(isolated) => (isolated.strip_prefix("( ")?, true),
+        None => (wrapped, false),
+    };
+    let script = isolated
+        .strip_prefix("(builtin eval '")?
+        .strip_suffix("')")?
+        .replace(r#"'"'"'"#, "'");
+    // Only accept text the wrapper would have produced. Bash and Zsh quote alike.
+    (prepare_agent_command(&script, Some(ShellType::Bash), suppress_pager) == command)
+        .then_some(script)
 }
 
 impl ShellCommandExecutor {
@@ -172,23 +221,6 @@ impl ShellCommandExecutor {
         }
     }
 
-    /// Decorate the command so that we can turn off pager.
-    fn turn_off_pager_for_command(&self, command: &String, ctx: &mut ModelContext<Self>) -> String {
-        match self.active_session.as_ref(ctx).shell_type(ctx) {
-            // If it's a posix shell, we can use parentheses as the grouping character. Add command to
-            // avoid cases with aliases.
-            Some(ShellType::Zsh) | Some(ShellType::Bash) => format!("({command}) | command cat"),
-            // Fish doesn't have grouping characters. We need to use begin; and end; to ensure the command
-            // gets evaluated first.
-            Some(ShellType::Fish) => format!("begin; {command} ;end | command cat"),
-            // For powershell, we use Out-Host to send paged output to the
-            // console. Add a backslash to avoid executing an alias.
-            Some(ShellType::PowerShell) => format!("({command}) | \\Out-Host"),
-            // If we can't determine a shell type, run command as it is.
-            None => command.clone(),
-        }
-    }
-
     pub(super) fn execute(
         &mut self,
         input: ExecuteActionInput,
@@ -198,12 +230,6 @@ impl ShellCommandExecutor {
 
         // Determine the action we want to take based on the input.
         let action_id = input.action.id.clone();
-
-        let command = model
-            .block_list()
-            .active_block()
-            .command_with_secrets_unobfuscated(false)
-            .clone();
 
         let handle = ctx.handle();
         match &input.action.action {
@@ -235,18 +261,15 @@ impl ShellCommandExecutor {
                         RequestCommandOutputResult::CancelledBeforeExecution,
                     ));
                 }
-                // If the command might use pager and can't be interacted with,
-                // we pipe its output to cat so we can prevent activating the altscreen.
-                // The parentheses here ensures the command always gets evaluated first.
-                let decorated_command =
-                    if uses_pager.is_some_and(|uses_pager| uses_pager) && *wait_until_completion {
-                        self.turn_off_pager_for_command(command, ctx)
-                    } else {
-                        command.clone()
-                    };
+                let decorated_command = prepare_agent_command(
+                    command,
+                    self.active_session.as_ref(ctx).shell_type(ctx),
+                    uses_pager.unwrap_or(false) && *wait_until_completion,
+                );
                 ctx.emit(ShellCommandExecutorEvent::ExecuteCommand {
                     action_id: action_id.clone(),
                     command: decorated_command,
+                    requested_command: command.clone(),
                 });
 
                 let block_selector = BlockSelector::RequestedCommandId(action_id.clone());
@@ -338,8 +361,8 @@ impl ShellCommandExecutor {
                         ReadShellCommandOutputResult::Error(ShellCommandError::BlockNotFound),
                     ));
                 };
+                let command = block.command_with_secrets_unobfuscated(false);
                 if block.finished() {
-                    let command = block.command_with_secrets_unobfuscated(false);
                     let output: String = block.output_with_secrets_unobfuscated();
                     let exit_code = block.exit_code();
                     let start_ts = block.start_ts().cloned();
@@ -369,7 +392,7 @@ impl ShellCommandExecutor {
                             });
                         }
 
-                        action_result_for_read_shell_command_output(command.clone(), result)
+                        action_result_for_read_shell_command_output(command, result)
                     },
                 )
             }
@@ -871,7 +894,10 @@ fn action_result_for_transfer_shell_command_control_to_user(
 pub enum ShellCommandExecutorEvent {
     ExecuteCommand {
         action_id: AIAgentActionId,
+        /// The command to write to the PTY, which may be wrapped for the shell.
         command: String,
+        /// The command as the agent requested it.
+        requested_command: String,
     },
     WriteToPty {
         input: Bytes,

@@ -1377,6 +1377,21 @@ pub struct ExecuteCommandEvent {
     pub source: CommandExecutionSource,
 }
 
+impl ExecuteCommandEvent {
+    /// The command to record in history. Agent commands may be wrapped for the shell, but recalling
+    /// one should give back the command the user approved.
+    pub fn history_command(&self) -> &str {
+        match &self.source {
+            CommandExecutionSource::AI { metadata } => {
+                metadata.requested_command().unwrap_or(&self.command)
+            }
+            CommandExecutionSource::User
+            | CommandExecutionSource::QueuedCommand
+            | CommandExecutionSource::EnvVarCollection { .. } => &self.command,
+        }
+    }
+}
+
 /// Controls how existing block/text selections influence focus when redetermining
 /// focus in [`TerminalView::redetermine_global_focus_with_policy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5971,7 +5986,11 @@ impl TerminalView {
         ctx: &mut ViewContext<Self>,
     ) {
         match event {
-            ShellCommandExecutorEvent::ExecuteCommand { command, action_id } => {
+            ShellCommandExecutorEvent::ExecuteCommand {
+                command,
+                requested_command,
+                action_id,
+            } => {
                 let Some(session_id) = self.active_block_session_id() else {
                     return;
                 };
@@ -6030,7 +6049,8 @@ impl TerminalView {
                 };
 
                 let agent_metadata =
-                    AgentInteractionMetadata::new_hidden(action_id.clone(), conversation.id());
+                    AgentInteractionMetadata::new_hidden(action_id.clone(), conversation.id())
+                        .with_requested_command(Some(requested_command.clone()));
 
                 // We use the basic AI source when this is a non-shared
                 // command originating from the agent.

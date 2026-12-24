@@ -15,7 +15,11 @@ pub const SECRET_REDACTION_REPLACEMENT_CHARACTER: &str = "*";
 /// Returns the ranges of detected secrets in the given text.
 pub(crate) fn find_secrets_in_text(text: &str) -> Vec<SecretRange> {
     let secrets_regex: Arc<SecretsRegex> = { SECRETS_REGEX.lock().clone() };
-    let SecretsRegex { regex, .. } = secrets_regex.as_ref();
+    let SecretsRegex {
+        regex,
+        ascii_boundary_regex,
+        dfas: _,
+    } = secrets_regex.as_ref();
 
     let mut secret_ranges = vec![];
     let mut byte_to_char_index = vec![0; text.len() + 1]; // Map byte index to char index
@@ -28,9 +32,16 @@ pub(crate) fn find_secrets_in_text(text: &str) -> Vec<SecretRange> {
     }
     byte_to_char_index[text.len()] = char_index; // Map the last byte to the last character index
 
-    // Iterate over the text once, finding all matches against secret regex. Map the byte ranges
-    // to character ranges and store them.
-    for mat in regex.find_iter(text) {
+    // Unicode and ASCII word boundaries only differ around non-ASCII characters. Neither finds
+    // everything the other does there, so redact what either one matches.
+    let ascii_boundary_matches = (!text.is_ascii())
+        .then(|| ascii_boundary_regex.find_iter(text))
+        .into_iter()
+        .flatten();
+
+    // Find all matches against the secret regexes. Map the byte ranges to character ranges and
+    // store them.
+    for mat in regex.find_iter(text).chain(ascii_boundary_matches) {
         let start_byte = mat.start();
         let end_byte = mat.end();
         secret_ranges.push(SecretRange {
@@ -39,6 +50,7 @@ pub(crate) fn find_secrets_in_text(text: &str) -> Vec<SecretRange> {
         });
     }
 
+    secret_ranges.sort_by_key(|range| range.byte_range.start);
     merge_sorted_ranges(secret_ranges)
 }
 
