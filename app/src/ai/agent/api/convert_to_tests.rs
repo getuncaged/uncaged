@@ -2,12 +2,39 @@ use chrono::{DateTime, Utc};
 use uncaged_agent_api as api;
 use uncaged_core::command::ExitCode;
 
+use crate::ai::agent::api::convert_conversation::convert_input_context;
 use crate::ai::agent::task::TaskId;
 use crate::ai::agent::{
     AIAgentActionResult, AIAgentActionResultType, AIAgentContext,
     TransferShellCommandControlToUserResult,
 };
+use crate::ai_assistant::execution_context::{WarpAiExecutionContext, WarpAiOsContext};
 use crate::terminal::model::block::BlockId;
+
+#[test]
+fn execution_environment_keeps_whether_the_shell_is_remote() {
+    for is_remote in [false, true] {
+        let context = [AIAgentContext::ExecutionEnvironment(
+            WarpAiExecutionContext {
+                os: WarpAiOsContext {
+                    category: Some("Linux".to_string()),
+                    distribution: None,
+                },
+                shell_name: "bash".to_string(),
+                shell_version: None,
+                is_remote,
+            },
+        )];
+
+        let api_context = super::convert_context(&context);
+        assert_eq!(
+            api_context.shell.as_ref().map(|shell| shell.is_remote),
+            Some(is_remote)
+        );
+        // A restored conversation gets it back.
+        assert_eq!(*convert_input_context(Some(&api_context)), context);
+    }
+}
 
 #[test]
 fn git_context_converts_repository_and_pull_request_metadata() {

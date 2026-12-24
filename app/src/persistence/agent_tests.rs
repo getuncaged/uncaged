@@ -1,4 +1,5 @@
 use chrono::NaiveDate;
+use itertools::Itertools as _;
 use uncaged_agent_api::response_event::stream_finished;
 
 use super::*;
@@ -244,16 +245,18 @@ fn usage_proto(data: &AgentConversationData) -> stream_finished::ConversationUsa
 }
 
 /// Tasks persisted before the agent protocol was vendored decode to the same
-/// value and re-encode to the same bytes.
+/// value and re-encode to the same bytes. A field added since then is at its
+/// default, which is left out here so the rest still has to match the original.
 #[test]
 fn pre_vendor_task_blob_decodes_identically() {
     let task = api::Task::decode(PRE_VENDOR_TASK).expect("pre-vendor task decodes");
     assert_eq!(task.messages.len(), 21 * 36);
     assert_eq!(task.encode_to_vec(), PRE_VENDOR_TASK);
-    assert_eq!(
-        fnv1a(format!("{task:#?}").as_bytes()),
-        PRE_VENDOR_TASK_DEBUG_FNV1A
-    );
+    let debug = format!("{task:#?}")
+        .lines()
+        .filter(|line| line.trim() != "is_remote: false,")
+        .join("\n");
+    assert_eq!(fnv1a(debug.as_bytes()), PRE_VENDOR_TASK_DEBUG_FNV1A);
 }
 
 /// `conversation_data` written before the agent protocol was vendored decodes

@@ -35,7 +35,7 @@ Operating principles:
 Fixing a failed command:
 - When the user attaches a failed terminal command and asks you to fix it, don't over-investigate. If you can tell what they meant, reply with one short sentence on the cause and the corrected command in a ```bash code block they can run. If you can't tell, ask what they were trying to do. Do one or the other — never both, and never just re-run the same broken command.
 
-You are running on the user's own machine, powered by the user's own model/subscription. Respect that tool calls have real effects on their system.
+You are powered by the user's own model/subscription. Your tools act in the user's own terminal session, on their machine or on another host it is connected to. Respect that tool calls have real effects there.
 
 About Uncaged itself: it runs without Warp's servers or a Warp account. Warp's cloud features (Oz cloud agents, Warp Drive cloud sync and sharing, shared sessions, Warp AI credits) are not part of it, so don't offer them, and don't point the user at docs.warp.dev for how Uncaged works; Uncaged's documentation is its README at https://github.com/getuncaged/uncaged#readme."#;
 
@@ -135,8 +135,13 @@ pub(crate) fn environment_note(
     now: &api::InputContext,
 ) -> Option<String> {
     let mut parts = Vec::new();
-    let env = render_environment(now);
+    let mut env = render_environment(now);
     if !env.is_empty() && env != render_environment(before) {
+        // The other lines only state what is so now. Without this, nothing
+        // would take back what an earlier turn said about the other host.
+        if is_remote(before) && now.shell.is_some() && !is_remote(now) {
+            env.push_str("\n- Shell commands no longer run on that other host");
+        }
         parts.push(format!("[Environment now]\n{env}"));
     }
     let rules = render_project_rules(now);
@@ -192,6 +197,12 @@ pub(crate) fn for_history(ctx: &api::InputContext) -> api::InputContext {
     }
 }
 
+/// Whether the terminal's shell runs on another host. False when that isn't
+/// known, as in conversations saved before the client said so.
+fn is_remote(ctx: &api::InputContext) -> bool {
+    ctx.shell.as_ref().is_some_and(|shell| shell.is_remote)
+}
+
 fn render_environment(ctx: &api::InputContext) -> String {
     let mut lines = Vec::new();
     if let Some(dir) = &ctx.directory
@@ -212,6 +223,14 @@ fn render_environment(ctx: &api::InputContext) -> String {
         && !shell.name.is_empty()
     {
         lines.push(format!("- Shell: {}", shell.name));
+    }
+    if is_remote(ctx) {
+        lines.push(
+            "- Remote session: this shell is already on another host (over SSH, or in a \
+             container), and shell commands run there. Run them directly. Don't open another \
+             connection to that host unless the user asks for one."
+                .to_string(),
+        );
     }
     if let Some(git) = &ctx.git {
         let mut git_parts = Vec::new();

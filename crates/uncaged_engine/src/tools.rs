@@ -1425,9 +1425,9 @@ fn format_mcp(r: &api::CallMcpToolResult) -> (String, bool) {
 fn spec_run_shell() -> ToolSpec {
     ToolSpec {
         name: BUILTIN_RUN_SHELL.into(),
-        description: "Run a shell command in the user's terminal. The command runs on the user's \
-            machine in their current working directory. In Bash and Zsh each call runs in a \
-            subshell. Keep directory changes, exports, environment activation (including nvm), \
+        description: "Run a shell command in the user's terminal session, in its current working \
+            directory. In a remote session the command runs on that host. In Bash and Zsh each \
+            call runs in a subshell. Keep directory changes, exports, environment activation (including nvm), \
             job control and commands that depend on them in the same call. The user may be asked to approve it."
             .into(),
         schema: json!({
