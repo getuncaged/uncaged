@@ -186,6 +186,78 @@ fn pager_status_uses_the_running_shell_even_when_session_metadata_is_stale() {
     assert_pager_status(ShellType::Bash, "/bin/zsh");
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn shell_title_shows_the_original_agent_command() {
+    use command::blocking::Command;
+
+    /// Copies a top-level function out of a bootstrap script by matching its indentation.
+    fn shell_function(script: &str, name: &str) -> String {
+        let lines = script
+            .lines()
+            .skip_while(|line| !line.contains(name) || !line.ends_with('{'))
+            .collect::<Vec<_>>();
+        let first = lines.first().expect("function should exist");
+        let indent = &first[..first.len() - first.trim_start().len()];
+        let end = lines
+            .iter()
+            .position(|line| *line == format!("{indent}}}"))
+            .expect("function should end");
+        lines[..=end].join("\n")
+    }
+
+    fn assert_titles(shell: ShellType, executable: &str, bootstrap: &str, expected_exit: &str) {
+        let functions = ["warp_title", "warp_set_title_active_on_preexec"]
+            .map(|name| shell_function(bootstrap, name))
+            .join("\n");
+        let title = |command: &str| {
+            let script =
+                format!("{functions}\nwarp_set_title_active_on_preexec \"$1\" \"$1\" \"$1\"");
+            let output = Command::new(executable)
+                .args(["-c", &script, "title", command])
+                .output()
+                .unwrap();
+            assert!(output.stderr.is_empty(), "{shell:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+
+        assert_eq!(title("exit 3"), expected_exit);
+        for command in [
+            "exit 3",
+            " echo token",
+            "echo 'it'\"'\"'s' \"$HOME\" 100%",
+            "cat <<'EOF'\n# body\n('x')\nEOF",
+            "git log --oneline --graph --decorate # ')",
+        ] {
+            for suppress_pager in [false, true] {
+                let wrapped = prepare_agent_command(command, Some(shell), suppress_pager);
+                assert_eq!(title(&wrapped), title(command), "{shell:?}: {wrapped}");
+            }
+        }
+    }
+
+    assert_titles(
+        ShellType::Bash,
+        "/bin/bash",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/bundled/bootstrap/bash_body.sh"
+        )),
+        "\u{1b}]0;exit 3\u{7}",
+    );
+    #[cfg(target_os = "macos")]
+    assert_titles(
+        ShellType::Zsh,
+        "/bin/zsh",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/bundled/bootstrap/zsh_body.sh"
+        )),
+        // The Zsh title is only the command's name.
+        "\u{1b}]0;exit\u{7}",
+    );
+}
+
 #[test]
 fn agent_commands_keep_other_shells_pager_behavior() {
     for shell in [None, Some(ShellType::Fish), Some(ShellType::PowerShell)] {
