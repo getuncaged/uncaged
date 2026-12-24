@@ -189,7 +189,7 @@ The rule throughout: **when two model IDs have the same endpoint and the same ca
    - **Invalid value.** The error names the field that carries the effort level (`reasoning_effort`, `reasoning.effort` or `output_config.effort`) *and* the value Uncaged sent, or gives a validation reason meaning "not one of the allowed values" for that field. The value is what was rejected (e.g. `reasoning_effort` = `xhigh`). A refused value in `thinking.type` isn't a level: it rejects the shape that sent it (invariant 9).
    - **Unsupported field.** The error names a field Uncaged sent, with a reason such as unknown, unrecognized, extra or not permitted. That exact field is what was rejected. Fields are recorded by path, e.g. `reasoning_effort`, `reasoning.effort`, `messages[].reasoning_content`, `messages[].reasoning` or `messages[].reasoning_details`.
    - **Missing required field.** The error says something Uncaged *didn't* send is required. Nothing Uncaged sent is blamed, and nothing is recorded.
-     - **Missing reasoning in the history** (e.g. "reasoning_content is missing in assistant tool call message"). This happens when the history holds tool calls without reasoning: from before a model switch, from an older conversation, or because reasoning isn't being sent back. If effort was sent, the request is retried once without effort, since effort can be what turns the server's thinking mode on. Nothing is recorded. This retry counts toward the two retries (invariant 6a). Otherwise, or when leaving effort out doesn't help, the error is shown with a note: the conversation's earlier turns lack reasoning this server requires, and a new conversation (or a model without thinking mode) avoids it.
+     - **Missing reasoning in the history.** If a Chat Completions server explicitly requires `reasoning_content`, Uncaged retries once with an empty string for each missing assistant field, keeping effort unchanged. Withheld fields stay withheld. When no such repair is possible and effort was sent, the one retry omits effort instead. This counts toward the two retries in invariant 6a and records no rejection. On failure or when neither change is available, the error explains that earlier turns lack required reasoning and suggests a new conversation or a model without thinking mode.
    - **Signature or binding** (Anthropic). A thinking block's signature or conversation binding was refused. The replayed blocks of that request are what was rejected (invariant 10).
    - **About the whole request.** The context is too long, or a content policy refused it. It's shown, with no retry.
    - **Unnamed.** Nothing above matches.
@@ -261,7 +261,8 @@ The rule throughout: **when two model IDs have the same endpoint and the same ca
 11. **A reasoning field the server doesn't support.**
     - When the error classifies a reasoning field as unsupported (invariant 6) and the request without it succeeds, that exact field is recorded for that model.
     - Later requests leave out that field only. Other reasoning fields, e.g. `reasoning_details` when `messages[].reasoning` was rejected, are still sent.
-    - When structured `reasoning_details` is rejected for a block that also arrived with a text field (`reasoning_content` or `reasoning`), that block is sent back in the text field, with the text exactly as received. Text derived from the structured details doesn't count. If no text field was received, the block goes back without reasoning.
+    - Chat Completions replays `reasoning_content` alongside accepted `reasoning_details`. Structured details replace the `reasoning` summary. If the server rejects details, only the original accepted text field goes back. When both text fields arrive, `reasoning_content` takes priority regardless of chunk order. Display text derived from details never supplies replay text.
+    - When at least one assistant message replays `reasoning_content` for the same wire, endpoint and model, missing fields on assistant tool calls become empty strings. With tools enabled this applies to all assistant messages, including final replies. This can change earlier serialized messages when the first evidence appears or a field is rejected. Stored history stays unchanged.
 
 ### Remembering rejections
 
@@ -431,7 +432,7 @@ The rule throughout: **when two model IDs have the same endpoint and the same ca
 5q. **Rejected details fall back to received text.**
    - A turn streamed both `reasoning_content` and `reasoning_details`, and the server rejects `messages[].reasoning_details`.
    - The retry sends that block's original `reasoning_content` and succeeds.
-   - A block that arrived with details only goes back without reasoning.
+   - A details-only block supplies no text. The assistant message can still receive an empty string under invariant 11.
 5r. **Opening the picker keeps rejections.** A rejection is saved, and the picker is then opened on a connection whose discovery hasn't completed. The rejection is still there. Only the editor's **Refresh models** clears it.
 5s. **Editor and badge.**
    - Inspecting another model in the editor leaves the connection-wide Effort dropdown's items, selection and saved choice unchanged.
@@ -443,8 +444,8 @@ The rule throughout: **when two model IDs have the same endpoint and the same ca
    - "\`max_tokens\` must be greater than \`thinking.budget_tokens\`" is never recorded as a rejected field either.
 5v. **Missing reasoning in the history isn't a dead end.**
    - The history has a tool call without reasoning, effort is sent, and the server answers "reasoning_content is missing in assistant tool call message".
-   - The retry leaves effort out and keeps the history. Nothing is recorded, and no Don't send note is counted.
-   - With no effort sent, the error is shown.
+   - With or without effort, the retry adds an empty `reasoning_content` to missing assistant messages and preserves the rest of the request. Nothing is recorded and no suggestion is counted.
+   - If every assistant message already has the field or it is withheld, retry once without effort when present. Otherwise show the history note.
 5w. **A generic error for both.**
    - A server rejects any request carrying effort or reasoning with a 400 that names nothing.
    - The third request carries neither and succeeds, as today. Nothing is recorded, and neither Don't send note is counted.

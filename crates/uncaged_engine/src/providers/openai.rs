@@ -175,6 +175,43 @@ impl OpenAiProvider {
                 anyhow::bail!("{message}");
             }
             let classified = retry::classify(wire, &error_body, &sent, &self.model);
+            if matches!(
+                classified,
+                retry::Classified::MissingRequired { reasoning: true }
+            ) {
+                // Diagnose replay gaps without logging prompts, reasoning, or tool data.
+                let mut assistant_turns = 0;
+                let mut missing = 0;
+                let mut empty = 0;
+                for msg in body["messages"].as_array().into_iter().flatten() {
+                    if msg["role"] == "assistant" {
+                        assistant_turns += 1;
+                        match msg["reasoning_content"].as_str() {
+                            None => missing += 1,
+                            Some("") => empty += 1,
+                            Some(_) => {}
+                        }
+                    }
+                }
+                tracing::warn!(
+                    "Provider requires reasoning history: {assistant_turns} assistant turns, \
+                     {missing} missing reasoning_content, {empty} empty"
+                );
+                // On the first follow-up there may be no replayable field yet.
+                // Only an explicit requirement can establish it in that case.
+                if missing > 0
+                    && retry::requires_reasoning_content(&error_body)
+                    && !retrier
+                        .omissions()
+                        .replay_field_out("messages[].reasoning_content")
+                    && let Some(messages) = body["messages"].as_array_mut()
+                    && fill_missing_content(messages, true)
+                    && retrier.try_history_repair(&body)
+                {
+                    sent.replay_fields = replay_fields_in(&body);
+                    continue;
+                }
+            }
             let routed = rejections::routed(
                 self.router,
                 discovered_router,
@@ -309,9 +346,8 @@ struct ReasoningAccum {
     /// What the text field carried, as received.
     field_text: String,
     details: Vec<Value>,
-    /// Text derived from `details` was shown as part of the block, so its text
-    /// isn't only what the text field carried.
-    derived_shown: bool,
+    /// Display text includes details or another field that must stay out of replay.
+    has_other_text: bool,
 }
 
 impl StreamState {
@@ -435,15 +471,25 @@ impl StreamState {
         let block = self.reasoning.get_or_insert_default();
         match text {
             Some((field, text)) => {
-                block.text_field.get_or_insert(field);
-                block.field_text.push_str(text);
+                // A proxy may stream a summary separately before or after the
+                // original content. Keep only the latter for exact replay.
+                if block.text_field.is_some_and(|previous| previous != field) {
+                    block.has_other_text = true;
+                    if field == ChatTextField::ReasoningContent {
+                        block.field_text.clear();
+                        block.text_field = Some(field);
+                    }
+                }
+                if *block.text_field.get_or_insert(field) == field {
+                    block.field_text.push_str(text);
+                }
                 out.push(ProviderEvent::ReasoningDelta(text.to_string()));
             }
             None => {
                 // Only the structured form: show its readable parts.
                 let shown = details.map(|d| details_text(d)).unwrap_or_default();
                 if !shown.is_empty() {
-                    block.derived_shown = true;
+                    block.has_other_text = true;
                     out.push(ProviderEvent::ReasoningDelta(shown));
                 }
             }
@@ -462,7 +508,7 @@ impl StreamState {
                     // The text goes back in its field only as that field's
                     // text exactly as received (GH100 invariant 11): when
                     // some shown text came from details, it's kept apart.
-                    field_text: (block.text_field.is_some() && block.derived_shown)
+                    field_text: (block.text_field.is_some() && block.has_other_text)
                         .then_some(block.field_text),
                     details: block.details,
                 },
@@ -538,13 +584,10 @@ fn build_tools(conversation: &Conversation) -> Vec<Value> {
         .collect()
 }
 
-/// Adds the reasoning `origin` (this connection's model) produced for this
-/// turn to its assistant message, in the field it arrived in: OpenRouter's
-/// `reasoning_details` as they came, otherwise the text as `reasoning_content`
-/// or `reasoning`. Reasoning from another model is dropped, and so is a field
-/// `omissions` leaves out. When `reasoning_details` is left out, a block that
-/// also arrived with a text field goes back in that field, with the text as
-/// received (GH100 product invariant 11).
+/// Replays this origin's reasoning on its assistant message, respecting
+/// omissions for each field. OpenRouter's details replace its `reasoning`
+/// summary, but DeepSeek requires `reasoning_content` even when a proxy
+/// also supplied structured details.
 fn add_reasoning<'a>(
     message: &mut Value,
     reasoning: impl IntoIterator<Item = &'a Reasoning>,
@@ -563,7 +606,11 @@ fn add_reasoning<'a>(
             }) => {
                 if !block_details.is_empty() && !details_out {
                     details.extend(block_details.iter().cloned());
-                } else if let Some(field) = text_field
+                    if matches!(text_field, Some(ChatTextField::Reasoning)) {
+                        continue;
+                    }
+                }
+                if let Some(field) = text_field
                     && !omissions.replay_field_out(&replay_path(field.key()))
                 {
                     // The field's text exactly as received: the block's
@@ -622,6 +669,7 @@ fn build_messages(
 ) -> Vec<Value> {
     let mut out = Vec::new();
     out.push(json!({ "role": "system", "content": conversation.system_prompt }));
+    let mut uses_reasoning_content = false;
 
     for message in &conversation.messages {
         match message {
@@ -649,6 +697,7 @@ fn build_messages(
                     msg["tool_calls"] = Value::Array(tool_calls);
                 }
                 add_reasoning(&mut msg, turn.reasoning(), origin, omissions);
+                uses_reasoning_content |= msg.get("reasoning_content").is_some();
                 out.push(msg);
             }
             NeutralMsg::ToolResults(results) => {
@@ -662,7 +711,27 @@ fn build_messages(
             }
         }
     }
+    if uses_reasoning_content {
+        fill_missing_content(&mut out, !conversation.tools.is_empty());
+    }
     out
+}
+
+/// Inspect serialized messages after origin filtering. A tool-enabled request
+/// can require this field even on a previous final answer. Never borrow text
+/// from details or another model to fill a gap.
+fn fill_missing_content(messages: &mut [Value], all_assistants: bool) -> bool {
+    let mut changed = false;
+    for message in messages {
+        if message["role"] == "assistant"
+            && (all_assistants || message.get("tool_calls").is_some())
+            && message.get("reasoning_content").is_none()
+        {
+            message["reasoning_content"] = json!("");
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]

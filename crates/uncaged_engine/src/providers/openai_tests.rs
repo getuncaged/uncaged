@@ -601,6 +601,65 @@ fn reasoning_content_goes_back_on_the_tool_turn() {
 }
 
 #[test]
+fn a_tool_turn_without_tokens_keeps_the_same_origins_reasoning_content_field() {
+    let mut history = conversation(None, vec![]);
+    let plain = build_messages(&history, &deepseek(), &Omissions::default());
+    assert!(plain[2].get("reasoning_content").is_none());
+
+    history.push_reasoning(
+        "Next.",
+        chat_replay(deepseek(), Some(ChatTextField::ReasoningContent), vec![]).unwrap(),
+    );
+    history.push_assistant_text("Done.");
+    let built = build_messages(&history, &deepseek(), &Omissions::default());
+    assert_eq!(built[2]["reasoning_content"], "");
+    assert!(built[3].get("reasoning_content").is_none());
+    assert_eq!(built[4]["reasoning_content"], "Next.");
+
+    let withheld = Omissions {
+        omit_replay: true,
+        ..Default::default()
+    };
+    for messages in [
+        build_messages(&history, &deepseek(), &withheld),
+        build_messages(&history, &openrouter(), &Omissions::default()),
+    ] {
+        assert!(
+            messages
+                .iter()
+                .all(|m| m.get("reasoning_content").is_none())
+        );
+    }
+}
+
+#[test]
+fn restored_tool_turn_replays_reasoning_content_alongside_proxy_details() {
+    let details = json!([{"type": "reasoning.text", "text": "Check files."}]);
+    let replay = chat_replay(
+        deepseek(),
+        Some(ChatTextField::ReasoningContent),
+        details.as_array().unwrap().clone(),
+    )
+    .unwrap();
+    let restored = ReasoningReplay::from_server_data(&replay.to_server_data());
+    let conversation = conversation(None, vec![reasoning("Check files.", restored)]);
+
+    let built = build_messages(&conversation, &deepseek(), &Omissions::default());
+    assert_eq!(built[2]["reasoning_content"], "Check files.");
+    assert_eq!(built[2]["reasoning_details"], details);
+    assert_eq!(built[2]["tool_calls"][0]["id"], built[3]["tool_call_id"]);
+    assert!(built[3].get("reasoning_content").is_none());
+
+    let omissions = Omissions {
+        replay_fields: vec!["messages[].reasoning_content".into()],
+        ..Default::default()
+    };
+    let built = build_messages(&conversation, &deepseek(), &omissions);
+    assert!(built[2].get("reasoning_content").is_none());
+    assert_eq!(built[2]["reasoning_details"], details);
+}
+
+#[test]
 fn reasoning_details_go_back_as_they_came() {
     let conversation = conversation(
         None,
@@ -1413,6 +1472,9 @@ async fn rejected_details_send_back_the_fields_own_text_after_a_details_only_chu
 
     assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
     let requests = server.requests();
+    // LiteLLM can return both fields. DeepSeek needs the original text
+    // on the first tool follow-up, even when the details are accepted.
+    assert_eq!(requests[0]["messages"][2]["reasoning_content"], "Genuine.");
     assert!(
         requests[0]["messages"][2]
             .get("reasoning_details")
@@ -1638,5 +1700,112 @@ async fn renaming_a_model_changes_nothing() {
             Some("The user wants a listing."),
             "{preset}"
         );
+    }
+}
+
+#[test]
+fn split_summary_and_content_replay_only_original_content() {
+    let summary = json!({"reasoning":"Summary", "reasoning_details":openrouter_details()});
+    let content = json!({"reasoning_content":"Original"});
+    for deltas in [[&summary, &content], [&content, &summary]] {
+        let mut stream = String::new();
+        for delta in deltas {
+            let payload = json!({"choices":[{"index":0,"delta":delta}]});
+            stream.push_str(&format!("data: {payload}\n\n"));
+        }
+        stream.push_str(STOPS);
+        let (_, payload) = reasoning_block(&parse(deepseek(), &stream, 7));
+        assert!(matches!(payload, ReasoningPayload::ChatCompletions {
+            text_field: Some(ChatTextField::ReasoningContent),
+            field_text: Some(ref text), ref details,
+        } if text == "Original" && !details.is_empty()));
+    }
+}
+
+#[test]
+fn tool_history_fills_serialized_gaps_without_copying_foreign_text() {
+    for replay in [
+        chat_replay(openrouter(), Some(ChatTextField::ReasoningContent), vec![]),
+        chat_replay(deepseek(), None, openrouter_details()),
+    ] {
+        let mut history = conversation(None, vec![reasoning("Do not copy.", replay)]);
+        history.tools = simple_conversation().tools;
+        history.push_assistant_text("Final.");
+        history.messages.push(NeutralMsg::User("Next?".into()));
+        history.push_reasoning(
+            "Genuine.",
+            chat_replay(deepseek(), Some(ChatTextField::ReasoningContent), vec![]).unwrap(),
+        );
+        history.push_assistant_text("Next.");
+        let messages = build_messages(&history, &deepseek(), &Omissions::default());
+        assert_eq!(messages[2]["reasoning_content"], "");
+        assert_eq!(messages[4]["reasoning_content"], "");
+        assert_eq!(messages[6]["reasoning_content"], "Genuine.");
+        assert!(
+            !serde_json::to_string(&messages)
+                .unwrap()
+                .contains("Do not copy.")
+        );
+        history.messages.push(NeutralMsg::User("Again?".into()));
+        history.push_assistant_text("Done.");
+        let longer = build_messages(&history, &deepseek(), &Omissions::default());
+        assert_eq!(
+            serde_json::to_vec(&messages).unwrap(),
+            serde_json::to_vec(&longer[..messages.len()]).unwrap()
+        );
+        assert_eq!(longer[8]["reasoning_content"], "");
+    }
+}
+
+#[tokio::test]
+async fn first_tool_followup_repairs_explicit_content_requirement_once() {
+    let required = r#"{"error":{"message":"The reasoning_content in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}"#;
+    for effort in [None, Some("high")] {
+        let server = FakeServer::start(vec![(400, required), (200, SAYS_DONE)]).await;
+        let mut provider = fake_provider(&server, "first-followup");
+        provider.effort = RequestEffort::exactly(effort);
+        let events: Vec<_> = provider.stream(conversation(None, vec![])).collect().await;
+        assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0]["messages"][2]
+                .get("reasoning_content")
+                .is_none()
+        );
+        let mut expected = requests[0].clone();
+        expected["messages"][2]["reasoning_content"] = json!("");
+        assert_eq!(requests[1], expected);
+        assert!(records(&server, "reasoning_effort", "first-followup").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn failed_repair_stops_with_history_note() {
+    let server = FakeServer::start(vec![(400, MISSING_REASONING), (400, MISSING_REASONING)]).await;
+    let provider = fake_provider(&server, "repair-failure");
+    let events: Vec<_> = provider.stream(conversation(None, vec![])).collect().await;
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(message)] if message.contains(MISSING_REASONING_NOTE))
+    );
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn missing_history_never_reintroduces_a_rejected_field() {
+    let server = FakeServer::start(vec![
+        (400, UNKNOWN_FIELD),
+        (400, MISSING_REASONING),
+        (200, SAYS_DONE),
+    ])
+    .await;
+    let provider = fake_provider(&server, "rejected-before-required");
+    let events = run(&provider).await;
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(reasoning_content(&requests[0]).is_some());
+    for request in &requests[1..] {
+        assert!(request["messages"][2].get("reasoning_content").is_none());
     }
 }
