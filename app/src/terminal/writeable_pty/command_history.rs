@@ -24,7 +24,8 @@ pub fn update_command_history(
     };
 
     let shell = session.shell();
-    if !shell.should_add_command_to_history(&event.command) {
+    let command = event.history_command();
+    if !shell.should_add_command_to_history(command) {
         return;
     }
 
@@ -35,7 +36,7 @@ pub fn update_command_history(
         history.append_commands(
             session_id,
             vec![HistoryEntry::for_session_command(
-                event.command.to_string(),
+                command.to_owned(),
                 active_block,
                 session_ref,
                 event.workflow_id.to_owned(),
@@ -49,7 +50,7 @@ pub fn update_command_history(
         let sender_clone = sender.clone();
         let insert_command_event = ModelEvent::InsertCommand {
             metadata: StartedCommandMetadata {
-                command: event.command.to_owned(),
+                command: command.to_owned(),
                 start_ts: active_block.start_ts().copied(),
                 pwd: active_block.pwd().map(|pwd| pwd.to_owned()),
                 shell: Some(session.shell().shell_type().name().to_owned()),

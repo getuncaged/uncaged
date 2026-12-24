@@ -17,7 +17,7 @@ use super::grid::grid_handler::GridHandler;
 use super::grid::{Dimensions as _, RespectDisplayedOutput};
 use super::terminal_model::RangeInModel;
 use crate::ai::blocklist::TextLocation;
-use crate::terminal::model::find::RegexDFAs;
+use crate::terminal::model::find::{replace_unicode_word_boundaries, RegexDFAs};
 use crate::terminal::model::index::Point;
 
 /// A regex pattern that can be used to detect secrets in text.
@@ -25,6 +25,10 @@ pub struct SecretsRegex {
     /// The regex pattern to match secrets in strings.  This is a meta::Regex which supports
     /// multiple patterns.
     pub regex: regex_automata::meta::Regex,
+
+    /// The same patterns with the ASCII word boundaries that `dfas` uses. Without these, a secret
+    /// next to a non-ASCII character is hidden in the grid but not in text taken from it.
+    pub ascii_boundary_regex: regex_automata::meta::Regex,
 
     /// The DFAs used to search for secrets in the grid.
     pub dfas: RegexDFAs,
@@ -41,6 +45,8 @@ lazy_static! {
     pub static ref SECRETS_REGEX: Mutex<Arc<SecretsRegex>> = Mutex::new(
         Arc::new(SecretsRegex {
             regex: regex_automata::meta::Regex::new_many(&[] as &[&str])
+                .expect("should be able to construct empty regex"),
+            ascii_boundary_regex: regex_automata::meta::Regex::new_many(&[] as &[&str])
                 .expect("should be able to construct empty regex"),
             dfas: RegexDFAs::new_many(&[], false, true).expect("should be able to construct empty regex DFA"),
         })
@@ -304,8 +310,24 @@ pub fn set_user_secret_regexes<'a>(user_secrets: impl IntoIterator<Item = &'a re
             return;
         }
     };
+    let ascii_boundary_patterns = all_secrets
+        .iter()
+        .map(|pattern| replace_unicode_word_boundaries(pattern))
+        .collect_vec();
+    let ascii_boundary_regex = match regex_automata::meta::Regex::new_many(&ascii_boundary_patterns)
+    {
+        Ok(regex) => regex,
+        Err(err) => {
+            log::error!("Failed to construct new ASCII-boundary Regex: {err:?}");
+            return;
+        }
+    };
     let secrets_regex = match regex_automata::meta::Regex::new_many(&all_secrets) {
-        Ok(regex) => SecretsRegex { regex, dfas },
+        Ok(regex) => SecretsRegex {
+            regex,
+            ascii_boundary_regex,
+            dfas,
+        },
         Err(err) => {
             log::error!("Failed to construct new Regex with combined secrets: {err:?}");
             return;

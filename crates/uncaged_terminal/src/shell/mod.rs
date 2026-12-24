@@ -26,6 +26,46 @@ use crate::model::escape_sequences;
 
 const ZSH_META: u8 = 0x83;
 
+/// Starts every agent command that is wrapped to run in a Bash or Zsh subshell.
+pub const AGENT_COMMAND_PREFIX: &str = "builtin : && ";
+
+/// Ends a wrapped agent command whose pager is suppressed.
+// Read the first pipeline status before another command resets it. A nested shell can differ from
+// the bootstrapped session. Use Bash's array when present, falling back to Zsh's at runtime.
+pub const AGENT_COMMAND_PAGER_SUFFIX: &str =
+    r#" | command cat; builtin set -- "${PIPESTATUS[@]-${pipestatus[@]}}"; builtin exit "$1" )"#;
+
+/// Returns how many of `lines` make up the wrapped agent command that starts at the first one, or
+/// `None` if they don't start with a complete one. Bash saves a multi-line command as separate
+/// history lines, but the wrapper's closing quote shows where the command ends.
+fn wrapped_agent_command_line_count(lines: &[&str]) -> Option<usize> {
+    let line = lines.first()?;
+    // A leading space keeps the command out of history in shells configured that way.
+    let wrapped = line
+        .strip_prefix(' ')
+        .unwrap_or(line)
+        .strip_prefix(AGENT_COMMAND_PREFIX)?;
+    let (isolated, ending) = match wrapped.strip_prefix("( ") {
+        Some(isolated) => (isolated, format!("'){AGENT_COMMAND_PAGER_SUFFIX}")),
+        None => (wrapped, "')".to_owned()),
+    };
+    if !isolated.starts_with("(builtin eval '") {
+        return None;
+    }
+    let mut quotes = 0;
+    for (index, line) in lines.iter().enumerate() {
+        // Quotes inside the script are escaped, which leaves just the opening and closing ones.
+        let line = line.replace(r#"'"'"'"#, "");
+        quotes += line.matches('\'').count();
+        if quotes >= 2 {
+            // An interrupted command never closes its quote, so this one can belong to a later
+            // command. Only the wrapper's own ending counts.
+            return (quotes == 2 && line.ends_with(&ending)).then_some(index + 1);
+        }
+    }
+    None
+}
+
 /// These are file extensions of executable files on Windows.
 ///
 /// Commands ending with any of these extensions may be executed with the extension elided, e.g.
@@ -517,16 +557,15 @@ impl ShellType {
                 // Bash format if HISTTIMEFORMAT set
                 // #<timestamp>
                 // <command>
-                history_lines = history_file_contents
-                    .lines()
-                    .filter_map(|line| {
-                        if line.starts_with('#') || line.is_empty() {
-                            None
-                        } else {
-                            Some(line.to_owned())
-                        }
-                    })
-                    .collect()
+                let lines = history_file_contents.lines().collect_vec();
+                let mut remaining = lines.as_slice();
+                while let Some(line) = remaining.first() {
+                    let count = wrapped_agent_command_line_count(remaining).unwrap_or(1);
+                    if !line.starts_with('#') && !line.is_empty() {
+                        history_lines.push(remaining[..count].join("\n"));
+                    }
+                    remaining = &remaining[count..];
+                }
             }
 
             ShellType::Fish => {

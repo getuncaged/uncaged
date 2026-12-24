@@ -12,6 +12,7 @@ use itertools::Itertools;
 use parking_lot::FairMutex;
 use uncaged_core::command::ExitCode;
 use uncaged_core::execution_mode::AppExecutionMode;
+use uncaged_terminal::shell::{AGENT_COMMAND_PAGER_SUFFIX, AGENT_COMMAND_PREFIX};
 use uncaged_ui::r#async::{Spawnable, Timer};
 use uncaged_ui::{Entity, EntityId, ModelContext, ModelHandle, SingletonEntity};
 use uncaged_util::path::ShellFamily;
@@ -58,24 +59,41 @@ fn prepare_agent_command(command: &str, shell: Option<ShellType>, suppress_pager
             let script = shell_quote_arg(command, shell);
             let isolated = format!("(builtin eval {script})");
             let wrapped = if suppress_pager {
-                // Read the first pipeline status before another command resets it.
-                // A nested shell can differ from the bootstrapped session. Use
-                // Bash's array when present, falling back to Zsh's at runtime.
-                let statuses = r#"${PIPESTATUS[@]-${pipestatus[@]}}"#;
-                format!(
-                    r#"( {isolated} | command cat; builtin set -- "{statuses}"; builtin exit "$1" )"#
-                )
+                format!("( {isolated}{AGENT_COMMAND_PAGER_SUFFIX}")
             } else {
                 isolated
             };
             // Bash's preexec DEBUG trap runs in the parent only for a simple
             // command. A bare subshell would skip the command-started hook.
-            format!("builtin : && {wrapped}")
+            // Shells can be set to leave commands with a leading space out of history. Keep the
+            // space in front so that still applies.
+            let leading_space = if command.starts_with(' ') { " " } else { "" };
+            format!("{leading_space}{AGENT_COMMAND_PREFIX}{wrapped}")
         }
         Some(ShellType::Fish) if suppress_pager => format!("begin; {command} ;end | command cat"),
         Some(ShellType::PowerShell) if suppress_pager => format!("({command}) | \\Out-Host"),
         Some(ShellType::Fish | ShellType::PowerShell) | None => command.to_owned(),
     }
+}
+
+/// Recover the script from a command wrapped by [`prepare_agent_command`] for Bash or Zsh. The shell
+/// saves the wrapped form in its own history file, which later sessions load.
+pub(crate) fn unwrap_agent_command(command: &str) -> Option<String> {
+    let wrapped = command
+        .strip_prefix(' ')
+        .unwrap_or(command)
+        .strip_prefix(AGENT_COMMAND_PREFIX)?;
+    let (isolated, suppress_pager) = match wrapped.strip_suffix(AGENT_COMMAND_PAGER_SUFFIX) {
+        Some(isolated) => (isolated.strip_prefix("( ")?, true),
+        None => (wrapped, false),
+    };
+    let script = isolated
+        .strip_prefix("(builtin eval '")?
+        .strip_suffix("')")?
+        .replace(r#"'"'"'"#, "'");
+    // Only accept text the wrapper would have produced. Bash and Zsh quote alike.
+    (prepare_agent_command(&script, Some(ShellType::Bash), suppress_pager) == command)
+        .then_some(script)
 }
 
 impl ShellCommandExecutor {
@@ -213,12 +231,6 @@ impl ShellCommandExecutor {
         // Determine the action we want to take based on the input.
         let action_id = input.action.id.clone();
 
-        let command = model
-            .block_list()
-            .active_block()
-            .command_with_secrets_unobfuscated(false)
-            .clone();
-
         let handle = ctx.handle();
         match &input.action.action {
             AIAgentActionType::RequestCommandOutput {
@@ -257,6 +269,7 @@ impl ShellCommandExecutor {
                 ctx.emit(ShellCommandExecutorEvent::ExecuteCommand {
                     action_id: action_id.clone(),
                     command: decorated_command,
+                    requested_command: command.clone(),
                 });
 
                 let block_selector = BlockSelector::RequestedCommandId(action_id.clone());
@@ -348,8 +361,8 @@ impl ShellCommandExecutor {
                         ReadShellCommandOutputResult::Error(ShellCommandError::BlockNotFound),
                     ));
                 };
+                let command = block.command_with_secrets_unobfuscated(false);
                 if block.finished() {
-                    let command = block.command_with_secrets_unobfuscated(false);
                     let output: String = block.output_with_secrets_unobfuscated();
                     let exit_code = block.exit_code();
                     let start_ts = block.start_ts().cloned();
@@ -379,7 +392,7 @@ impl ShellCommandExecutor {
                             });
                         }
 
-                        action_result_for_read_shell_command_output(command.clone(), result)
+                        action_result_for_read_shell_command_output(command, result)
                     },
                 )
             }
@@ -881,7 +894,10 @@ fn action_result_for_transfer_shell_command_control_to_user(
 pub enum ShellCommandExecutorEvent {
     ExecuteCommand {
         action_id: AIAgentActionId,
+        /// The command to write to the PTY, which may be wrapped for the shell.
         command: String,
+        /// The command as the agent requested it.
+        requested_command: String,
     },
     WriteToPty {
         input: Bytes,

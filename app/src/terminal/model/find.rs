@@ -349,7 +349,7 @@ impl RegexDFAs {
 /// However, "this only works when the search input is ASCII only." This assumption is
 /// often false in the terminal context, which often contains emojis, box-drawing chars,
 /// international text, etc.
-fn replace_unicode_word_boundaries(pattern: &str) -> String {
+pub(super) fn replace_unicode_word_boundaries(pattern: &str) -> String {
     let mut result = String::with_capacity(pattern.len());
     let mut chars = pattern.char_indices().peekable();
     let mut in_character_class = false;
