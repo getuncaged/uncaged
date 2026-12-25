@@ -238,6 +238,9 @@ pub struct ModelEffort {
     /// hand-added Off for a model that can't disable thinking
     /// ([`claude_thinking::not_taken`]).
     pub level_not_taken: bool,
+    /// The least output limit its requests carry, for its thinking to leave
+    /// room for the reply ([`ClaudeEffort::output_floor`]); 0 for none.
+    pub output_floor: u32,
 }
 
 /// What a model's saved effort rejections rule out.
@@ -528,6 +531,20 @@ impl ModelCache {
             && effective
                 .as_deref()
                 .is_some_and(|level| claude_thinking::not_taken(level, mode));
+        // What the request builder sends for the level, as `providers::claude_effort`.
+        let output_floor = effective
+            .as_deref()
+            .filter(|_| shaped && query.controls.effort.is_auto())
+            .and_then(|level| {
+                claude_thinking::to_send(
+                    level,
+                    mode,
+                    thinking_shapes,
+                    &ruled_out.shapes,
+                    &ruled_out.fields,
+                )
+            })
+            .map_or(0, |sent| sent.output_floor(mode));
         let mut suggestions = Vec::new();
         if query.wire != "cli" {
             let effort =
@@ -554,6 +571,7 @@ impl ModelCache {
             held_by_switch,
             level_rejected,
             level_not_taken,
+            output_floor,
         }
     }
 

@@ -80,6 +80,7 @@ mod settings_file_footer;
 pub(crate) mod settings_page;
 mod theme_creator_page;
 mod theme_gallery_page;
+mod token_limits;
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use ai_page::cli_agent_settings_widget_id;

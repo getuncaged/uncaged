@@ -172,6 +172,32 @@ fn budgets_follow_the_agreed_table() {
 }
 
 #[test]
+fn only_thinking_a_model_is_known_to_do_raises_the_output_limit() {
+    let adaptive = ThinkingMode::of(Some(&caps(&["adaptive"], true)));
+    let budget = ThinkingMode::of(Some(&caps(&["enabled"], true)));
+    let level = || "high".to_string();
+    let floor = |effort: ClaudeEffort, mode| effort.output_floor(mode);
+    assert_eq!(
+        floor(ClaudeEffort::Adaptive(level()), adaptive),
+        ADAPTIVE_MAX_TOKENS
+    );
+    // Tried on an unreported model, whose server may cap output lower.
+    assert_eq!(
+        floor(ClaudeEffort::Adaptive(level()), ThinkingMode::Unknown),
+        0
+    );
+    for mode in [budget, ThinkingMode::Unknown] {
+        assert_eq!(
+            floor(ClaudeEffort::Budget(2048), mode),
+            2048 + BUDGET_HEADROOM
+        );
+    }
+    for effort in [ClaudeEffort::OutputConfig(level()), ClaudeEffort::Disabled] {
+        assert_eq!(floor(effort, adaptive), 0);
+    }
+}
+
+#[test]
 fn each_effort_goes_on_the_body_in_its_shape() {
     let base = || json!({ "max_tokens": 4096 });
 
@@ -198,14 +224,10 @@ fn each_effort_goes_on_the_body_in_its_shape() {
     assert_eq!(
         body,
         json!({
-            "max_tokens": 2048 + BUDGET_HEADROOM,
+            "max_tokens": 4096,
             "thinking": { "type": "enabled", "budget_tokens": 2048 },
         })
     );
-
-    let mut body = json!({ "max_tokens": 32000 });
-    ClaudeEffort::Budget(4096).insert(&mut body);
-    assert_eq!(body["max_tokens"], 32000, "already enough room");
 
     let mut body = base();
     ClaudeEffort::Disabled.insert(&mut body);

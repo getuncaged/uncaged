@@ -21,12 +21,12 @@ use super::{
 use crate::effort::{self, ModelControls, RequestEffort, WithheldInputs};
 use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg};
-use crate::model_cache;
 use crate::reasoning::{
     ChatTextField, Reasoning, ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire,
     details_text, merge_reasoning_detail,
 };
 use crate::rejections::{self, Target};
+use crate::{connections, model_cache};
 
 #[derive(Clone)]
 pub struct OpenAiProvider {
@@ -78,8 +78,14 @@ impl OpenAiProvider {
             "model": self.model,
             "messages": build_messages(conversation, &self.origin(), omissions),
             "stream": true,
-            "max_tokens": self.max_tokens,
         });
+        // OpenAI's reasoning models refuse `max_tokens`, its older name for this.
+        let output_limit = if connections::is_openai_host(&self.base_url) {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        body[output_limit] = json!(self.max_tokens);
         if let Some(effort) = effort {
             self.effort_style.insert(&mut body, effort);
         }

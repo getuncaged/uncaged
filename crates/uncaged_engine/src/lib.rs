@@ -38,6 +38,7 @@ mod effort;
 mod effort_style;
 mod engine;
 mod fsutil;
+mod limits;
 mod model;
 mod model_cache;
 mod models;
@@ -85,6 +86,7 @@ pub use effort::{
 };
 pub use effort_style::EffortStyle;
 pub use engine::{EngineStream, run_turn};
+pub use limits::{Limit, LimitSource, ModelLimits, TokenLimits};
 pub use model_cache::{
     DiscoveredEffort, DiscoveryStatus, ModelCache, ModelEffort, ModelQuery,
     load as load_model_cache, merged_models,

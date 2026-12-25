@@ -1,19 +1,25 @@
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ::ai::api_keys::CustomEndpoint;
+use uncaged_core::ui::theme::color::internal_colors;
 use uncaged_editor::editor::NavigationKey;
 use uncaged_ui::elements::{
-    Border, ChildView, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Empty,
-    Expanded, Flex, MainAxisSize, MouseStateHandle, ParentElement, Radius, Text,
+    Border, ChildView, ClippedScrollStateHandle, ClippedScrollable, ConstrainedBox, Container,
+    CornerRadius, CrossAxisAlignment, Empty, Expanded, Fill as ElementFill, Flex, MainAxisSize,
+    MouseStateHandle, ParentElement, Radius, Rect, SavePosition, ScrollTarget,
+    ScrollToPositionMode, ScrollbarWidth, Shrinkable, Text,
 };
 use uncaged_ui::fonts::FamilyId;
 use uncaged_ui::ui_components::button::ButtonVariant;
 use uncaged_ui::ui_components::components::{Coords, UiComponent, UiComponentStyles};
+use uncaged_ui::units::Pixels;
 use uncaged_ui::{
     AppContext, Element, Entity, SingletonEntity, TypedActionView, View, ViewContext, ViewHandle,
 };
 use url::Url;
 
+use super::token_limits::{format_tokens, Budget, LimitFields, LimitNote, LimitText};
 use crate::appearance::{Appearance, AppearanceEvent};
 use crate::editor::{
     EditorView, Event as EditorEvent, PropagateAndNoOpNavigationKeys, SingleLineEditorOptions,
@@ -22,8 +28,8 @@ use crate::editor::{
 use crate::modal::{Modal, ModalViewState};
 use crate::ui_components::icons::Icon;
 use crate::uncaged::{
-    DiscoveryView, EffortStyleOption, EffortSubject, EffortView, ModelEffortView, Unsent,
-    DEFAULT_EFFORT_LABEL,
+    DiscoveryView, EffortStyleOption, EffortSubject, EffortView, ModelEffortView, ModelLimits,
+    Unsent, DEFAULT_EFFORT_LABEL,
 };
 use crate::view_components::action_button::{ActionButton, DangerSecondaryTheme};
 use crate::view_components::{Dropdown, DropdownItem};
@@ -40,6 +46,13 @@ const MODEL_ROW_SPACING: f32 = 16.;
 const REMOVE_MODEL_BUTTON_COL_WIDTH: f32 = 32.;
 const MODEL_INPUT_WIDTH: f32 = (INPUT_WIDTH - MODEL_ROW_SPACING) / 2.;
 
+/// Beside the fields, where the scrollbar goes.
+const RIGHT_PADDING: f32 = 24.;
+const BUDGET_BAR_HEIGHT: f32 = 12.;
+const BUDGET_BAR_GAP: f32 = 2.;
+/// The least width of either part of the bar, so a small reply still shows, as a dot.
+const BUDGET_BAR_MIN_PART: f32 = BUDGET_BAR_HEIGHT;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CustomEndpointModalEvent {
     Close,
@@ -49,6 +62,8 @@ pub enum CustomEndpointModalEvent {
         api_key: String,
         models: Vec<(String, Option<String>, Option<String>)>,
         effort: EffortChoice,
+        /// The models whose token limits were edited, with both limits as they should be.
+        limits: BTreeMap<String, ModelLimits>,
     },
     SaveEndpoint {
         index: usize,
@@ -57,6 +72,8 @@ pub enum CustomEndpointModalEvent {
         api_key: String,
         models: Vec<(String, Option<String>, Option<String>)>,
         effort: EffortChoice,
+        /// The models whose token limits were edited, with both limits as they should be.
+        limits: BTreeMap<String, ModelLimits>,
     },
     RemoveEndpoint {
         index: usize,
@@ -75,8 +92,8 @@ pub struct EffortChoice {
     pub style: Option<String>,
 }
 
-/// Which Uncaged connection the editor's effort control resolves levels for: the
-/// built-in tables are per preset and wire.
+/// Which Uncaged connection the editor's effort control resolves levels for (the
+/// built-in tables are per preset and wire), and the token limits it has.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EffortContext {
     pub preset: String,
@@ -86,6 +103,17 @@ pub struct EffortContext {
     /// models yet. Its models can be refreshed from the editor, and a CLI agent's levels
     /// are the ones it advertised on this connection.
     pub connection_id: Option<String>,
+    /// The output limit of every model without its own.
+    pub default_max_output: u32,
+    /// The token limits saved for single models.
+    pub model_limits: BTreeMap<String, ModelLimits>,
+}
+
+/// One of a model's two token limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitField {
+    ContextWindow,
+    MaxOutput,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +141,8 @@ pub enum CustomEndpointModalAction {
     TryAgain(String),
     /// Take a **Don't send** suggestion for the inspected model.
     ApplySuggestion(EffortSubject),
+    /// Clear one of the inspected model's token limits. Saved with the other fields.
+    ResetLimit(LimitField),
 }
 
 /// What kind of backend this modal is editing. The same form serves both an
@@ -178,9 +208,27 @@ pub struct CustomEndpointModal {
     reasoning_control_dropdown: ViewHandle<Dropdown<CustomEndpointModalAction>>,
     /// The model the inspector shows; `None` is the active (first) one.
     inspected_model: Option<String>,
+    /// The models the inspector lists.
+    inspectable_models: Vec<String>,
     /// The inspected model's levels, controls, notes and suggestions. Its `model` is
     /// empty when the inspector is hidden.
     inspected: ModelEffortView,
+    /// The inspected model's **Context window** and **Maximum output**.
+    context_window_editor: ViewHandle<EditorView>,
+    max_output_editor: ViewHandle<EditorView>,
+    /// The model those two fields hold the limits of.
+    limits_model: Option<String>,
+    /// What's typed for each model whose limits were edited. Save writes them all;
+    /// Cancel drops them.
+    limit_drafts: BTreeMap<String, LimitText>,
+    /// The two fields as they stand; `None` when they're hidden.
+    limit_fields: Option<LimitFields>,
+    /// An edited model whose limits can't be saved as typed. Blocks Save.
+    invalid_limits_model: Option<String>,
+    /// The fields scroll when the window is too short for them.
+    scroll_state: ClippedScrollStateHandle,
+    reset_window_mouse_state: MouseStateHandle,
+    reset_output_mouse_state: MouseStateHandle,
     try_again_mouse_states: Vec<MouseStateHandle>,
     suggestion_mouse_states: Vec<MouseStateHandle>,
 }
@@ -358,6 +406,29 @@ impl CustomEndpointModal {
         ctx.subscribe_to_view(&effort_levels_editor, |me, editor, event, ctx| {
             me.handle_effort_levels_event(&editor, event, ctx);
         });
+        let [context_window_editor, max_output_editor] = [(), ()].map(|()| {
+            let limit_text_colors = text_colors.clone();
+            let editor = ctx.add_typed_action_view(move |ctx| {
+                let options = SingleLineEditorOptions {
+                    text: TextOptions {
+                        font_family_override: Some(font_family),
+                        text_colors_override: Some(limit_text_colors),
+                        ..Default::default()
+                    },
+                    propagate_and_no_op_vertical_navigation_keys:
+                        PropagateAndNoOpNavigationKeys::Always,
+                    ..Default::default()
+                };
+                EditorView::single_line(options, ctx)
+            });
+            ctx.subscribe_to_view(&editor, |me, editor, event, ctx| {
+                me.handle_limit_event(&editor, event, ctx);
+            });
+            editor
+        });
+        context_window_editor.update(ctx, |editor, ctx| {
+            editor.set_placeholder_text("Unknown", ctx);
+        });
 
         Self {
             endpoint_name_editor,
@@ -386,7 +457,17 @@ impl CustomEndpointModal {
             effort_control_dropdown,
             reasoning_control_dropdown,
             inspected_model: None,
+            inspectable_models: Vec::new(),
             inspected: ModelEffortView::default(),
+            context_window_editor,
+            max_output_editor,
+            limits_model: None,
+            limit_drafts: BTreeMap::new(),
+            limit_fields: None,
+            invalid_limits_model: None,
+            scroll_state: Default::default(),
+            reset_window_mouse_state: Default::default(),
+            reset_output_mouse_state: Default::default(),
             try_again_mouse_states: Vec::new(),
             suggestion_mouse_states: (0..2).map(|_| Default::default()).collect(),
         }
@@ -541,6 +622,8 @@ impl CustomEndpointModal {
             .map(crate::uncaged::discovery)
             .unwrap_or_default();
         self.refreshing_models = false;
+        self.limits_model = None;
+        self.limit_drafts.clear();
         self.effort_context = Some(context);
         self.effort_choice = choice;
         self.effort_style_choice = style;
@@ -606,20 +689,24 @@ impl CustomEndpointModal {
         self.resolve_inspector(true, true, ctx);
     }
 
-    /// The models the inspector lists: the Model rows as typed, then the saved
-    /// connection's preset and discovered models, the active (first) one first.
-    fn inspectable_models(&self, id: &str, ctx: &ViewContext<Self>) -> Vec<String> {
+    /// The models the inspector lists: the Model rows as typed, then the connection's
+    /// preset and discovered models, the active (first) one first. A new connection has
+    /// discovered none.
+    fn inspectable_models(&self, context: &EffortContext, ctx: &ViewContext<Self>) -> Vec<String> {
         let mut models: Vec<String> = Vec::new();
         let rows = self
             .model_rows
             .iter()
             .map(|row| row.name_editor.as_ref(ctx).buffer_text(ctx));
-        let saved = crate::uncaged::connections()
-            .into_iter()
-            .find(|conn| conn.id == id)
-            .map(|conn| conn.models)
-            .unwrap_or_default();
-        for model in rows.chain(saved) {
+        let known = match &context.connection_id {
+            Some(id) => crate::uncaged::connections()
+                .into_iter()
+                .find(|conn| conn.id == *id)
+                .map(|conn| conn.models)
+                .unwrap_or_default(),
+            None => crate::uncaged::preset_seed(&context.preset).models,
+        };
+        for model in rows.chain(known) {
             let model = model.trim().to_string();
             if !model.is_empty() && !models.contains(&model) {
                 models.push(model);
@@ -639,13 +726,15 @@ impl CustomEndpointModal {
         rebuild_controls: bool,
         ctx: &mut ViewContext<Self>,
     ) {
-        let Some(id) = self.refreshable_connection().map(str::to_string) else {
-            self.inspected = ModelEffortView::default();
-            return;
+        // A CLI agent picks its own models and limits.
+        let models = match (&self.effort_context, self.kind) {
+            (Some(context), EndpointKind::Api) => self.inspectable_models(context, ctx),
+            (None, _) | (_, EndpointKind::Cli) => Vec::new(),
         };
-        let models = self.inspectable_models(&id, ctx);
+        self.inspectable_models = models.clone();
         let Some(active) = models.first().cloned() else {
             self.inspected = ModelEffortView::default();
+            self.refresh_limits(ctx);
             return;
         };
         let model = self
@@ -653,8 +742,13 @@ impl CustomEndpointModal {
             .clone()
             .filter(|model| models.contains(model))
             .unwrap_or(active);
-        self.inspected = crate::uncaged::model_effort(&id, &model);
+        // Records and controls belong to a saved connection.
+        self.inspected = self
+            .refreshable_connection()
+            .map(|id| crate::uncaged::model_effort(id, &model))
+            .unwrap_or_default();
         self.inspected.model = model.clone();
+        self.refresh_limits(ctx);
         // One **Try again** button per rejection shown, each with a handle kept across
         // renders.
         let rejections = self
@@ -715,6 +809,130 @@ impl CustomEndpointModal {
             }
         }
         ctx.notify();
+    }
+
+    /// The limits saved for `model`, as its fields show them.
+    fn saved_limit_text(&self, model: &str) -> LimitText {
+        self.effort_context
+            .as_ref()
+            .and_then(|context| context.model_limits.get(model))
+            .copied()
+            .unwrap_or_default()
+            .into()
+    }
+
+    /// `model`'s limits as typed (else as saved), against what requests would send with
+    /// the rest of the editor as it stands.
+    fn limit_fields_for(&self, model: &str, ctx: &AppContext) -> Option<LimitFields> {
+        let context = self.effort_context.as_ref()?;
+        let text = self
+            .limit_drafts
+            .get(model)
+            .cloned()
+            .unwrap_or_else(|| self.saved_limit_text(model));
+        let output_floor = crate::uncaged::output_floor(
+            context.connection_id.as_deref(),
+            &context.preset,
+            &context.wire,
+            &self.endpoint_url_editor.as_ref(ctx).buffer_text(ctx),
+            model,
+            self.effort_choice.as_deref(),
+            &crate::uncaged::parse_effort_levels(
+                &self.effort_levels_editor.as_ref(ctx).buffer_text(ctx),
+            ),
+            self.effort_style_choice.as_deref(),
+        );
+        Some(LimitFields::new(
+            &text,
+            context.default_max_output,
+            output_floor,
+        ))
+    }
+
+    /// The edited models Save writes: those the inspector still lists. Limits typed for a
+    /// model name that was then corrected are dropped.
+    fn edited_limits(&self) -> impl Iterator<Item = &String> {
+        self.limit_drafts
+            .keys()
+            .filter(|model| self.inspectable_models.contains(model))
+    }
+
+    /// The first listed model whose limits, typed or saved, can't work with the rest of
+    /// the editor as it stands. Saved ones count too: a change of effort can raise the
+    /// output past a window that had room for it.
+    fn first_invalid_limits(&self, ctx: &AppContext) -> Option<String> {
+        let saved = &self.effort_context.as_ref()?.model_limits;
+        self.inspectable_models
+            .iter()
+            .filter(|model| self.limit_drafts.contains_key(*model) || saved.contains_key(*model))
+            .find(|model| {
+                self.limit_fields_for(model, ctx)
+                    .is_some_and(|fields| fields.limits().is_none())
+            })
+            .cloned()
+    }
+
+    /// Show the inspected model's limits in the two fields, and check every model's that
+    /// has any.
+    fn refresh_limits(&mut self, ctx: &mut ViewContext<Self>) {
+        let model = Some(self.inspected.model.clone()).filter(|model| !model.is_empty());
+        if self.limits_model != model {
+            self.limits_model = model.clone();
+            let text = model
+                .as_ref()
+                .map(|model| {
+                    self.limit_drafts
+                        .get(model)
+                        .cloned()
+                        .unwrap_or_else(|| self.saved_limit_text(model))
+                })
+                .unwrap_or_default();
+            for (editor, text) in [
+                (&self.context_window_editor, &text.window),
+                (&self.max_output_editor, &text.output),
+            ] {
+                editor.update(ctx, |editor, ctx| {
+                    // Leaves nothing to undo: not another model's limit, nor an empty
+                    // field.
+                    editor.system_reset_buffer_text(text, ctx);
+                });
+            }
+            if let Some(context) = &self.effort_context {
+                let default_output = format_tokens(context.default_max_output);
+                self.max_output_editor.update(ctx, |editor, ctx| {
+                    editor.set_placeholder_text(default_output, ctx);
+                });
+            }
+        }
+        self.limit_fields = model.and_then(|model| self.limit_fields_for(&model, ctx));
+        self.invalid_limits_model = self.first_invalid_limits(ctx);
+        ctx.notify();
+    }
+
+    /// Keep what the two fields now say as the inspected model's draft.
+    fn limits_edited(&mut self, ctx: &mut ViewContext<Self>) {
+        let Some(model) = self.limits_model.clone() else {
+            return;
+        };
+        let text = LimitText {
+            window: self.context_window_editor.as_ref(ctx).buffer_text(ctx),
+            output: self.max_output_editor.as_ref(ctx).buffer_text(ctx),
+        };
+        if text == self.saved_limit_text(&model) {
+            self.limit_drafts.remove(&model);
+        } else {
+            self.limit_drafts.insert(model, text);
+        }
+        self.refresh_limits(ctx);
+    }
+
+    fn reset_limit(&mut self, field: LimitField, ctx: &mut ViewContext<Self>) {
+        let editor = match field {
+            LimitField::ContextWindow => &self.context_window_editor,
+            LimitField::MaxOutput => &self.max_output_editor,
+        };
+        editor.update(ctx, |editor, ctx| editor.set_buffer_text("", ctx));
+        self.limits_edited(ctx);
     }
 
     /// Set the inspected model's control, saved on the connection right away, like
@@ -820,6 +1038,8 @@ impl CustomEndpointModal {
     fn select_effort(&mut self, effort: Option<String>, ctx: &mut ViewContext<Self>) {
         self.effort_choice = effort;
         self.resolve_effort(false, ctx);
+        // A level can raise the output limit.
+        self.refresh_limits(ctx);
     }
 
     /// The saved connection whose models **Refresh models** asks for, if the editor is
@@ -874,10 +1094,150 @@ impl CustomEndpointModal {
         self.discovery.describe(crate::uncaged::unix_now())
     }
 
+    /// One of the inspected model's token limits: its field, and where the value comes
+    /// from, with **Reset** once it's set.
+    fn render_limit(
+        &self,
+        label: Box<dyn Element>,
+        field: LimitField,
+        note: LimitNote,
+        has_error: bool,
+        appearance: &Appearance,
+    ) -> Box<dyn Element> {
+        let theme = appearance.theme();
+        let (editor, reset_mouse_state) = match field {
+            LimitField::ContextWindow => {
+                (&self.context_window_editor, &self.reset_window_mouse_state)
+            }
+            LimitField::MaxOutput => (&self.max_output_editor, &self.reset_output_mouse_state),
+        };
+        let border_fill = if has_error {
+            theme.ui_error_color().into()
+        } else {
+            theme.outline()
+        };
+        let input = Container::new(Self::render_input(editor, MODEL_INPUT_WIDTH, appearance))
+            .with_border(Border::all(1.).with_border_fill(border_fill))
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(
+                uncaged_core::ui::radius::SMALL,
+            )))
+            .with_margin_bottom(4.)
+            .finish();
+        let note_color = if note.is_error {
+            theme.ui_error_color()
+        } else {
+            theme.nonactive_ui_text_color().into()
+        };
+        let mut note_row = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Start)
+            .with_spacing(6.)
+            .with_child(
+                Shrinkable::new(
+                    1.,
+                    Text::new(note.text, appearance.ui_font_family(), LABEL_FONT_SIZE)
+                        .with_color(note_color)
+                        .soft_wrap(true)
+                        .finish(),
+                )
+                .finish(),
+            );
+        if note.can_reset {
+            note_row.add_child(
+                appearance
+                    .ui_builder()
+                    .link(
+                        "Reset".to_string(),
+                        None,
+                        Some(Box::new(move |ctx| {
+                            ctx.dispatch_typed_action(CustomEndpointModalAction::ResetLimit(field));
+                        })),
+                        reset_mouse_state.clone(),
+                    )
+                    .soft_wrap(false)
+                    .with_style(UiComponentStyles {
+                        font_size: Some(LABEL_FONT_SIZE),
+                        ..Default::default()
+                    })
+                    .build()
+                    .finish(),
+            );
+        }
+        ConstrainedBox::new(
+            Flex::column()
+                .with_child(Container::new(label).with_margin_bottom(4.).finish())
+                .with_child(input)
+                .with_child(note_row.finish())
+                .finish(),
+        )
+        .with_width(MODEL_INPUT_WIDTH)
+        .finish()
+    }
+
+    /// The window as a bar: what's left for the conversation, and what's held back for
+    /// the reply.
+    fn render_budget(budget: Budget, appearance: &Appearance) -> Box<dyn Element> {
+        let theme = appearance.theme();
+        let Budget {
+            conversation,
+            reply,
+        } = budget;
+        let width = INPUT_WIDTH - BUDGET_BAR_GAP;
+        let share = f64::from(reply) / (f64::from(reply) + f64::from(conversation));
+        let reply_width =
+            (width * share as f32).clamp(BUDGET_BAR_MIN_PART, width - BUDGET_BAR_MIN_PART);
+        let part = |width: f32, fill| {
+            ConstrainedBox::new(
+                Rect::new()
+                    .with_background(fill)
+                    .with_corner_radius(CornerRadius::with_all(Radius::Pixels(
+                        uncaged_core::ui::radius::SMALL,
+                    )))
+                    .finish(),
+            )
+            .with_width(width)
+            .with_height(BUDGET_BAR_HEIGHT)
+            .finish()
+        };
+        let caption = |text: String| {
+            Text::new(text, appearance.ui_font_family(), LABEL_FONT_SIZE)
+                .with_color(theme.nonactive_ui_text_color().into())
+                .finish()
+        };
+        let bar = Flex::row()
+            .with_spacing(BUDGET_BAR_GAP)
+            .with_child(part(
+                width - reply_width,
+                internal_colors::fg_overlay_4(theme),
+            ))
+            .with_child(part(reply_width, internal_colors::fg_overlay_5(theme)))
+            .finish();
+        let captions = Flex::row()
+            .with_main_axis_size(MainAxisSize::Max)
+            .with_child(caption(format!(
+                "{} for the conversation",
+                format_tokens(conversation)
+            )))
+            .with_child(Expanded::new(1., Empty::new().finish()).finish())
+            .with_child(caption(format!(
+                "{} held for the reply",
+                format_tokens(reply)
+            )))
+            .finish();
+        ConstrainedBox::new(
+            Flex::column()
+                .with_child(Container::new(bar).with_margin_bottom(4.).finish())
+                .with_child(captions)
+                .finish(),
+        )
+        .with_width(INPUT_WIDTH)
+        .finish()
+    }
+
     /// The per-model inspector, below the connection-wide effort settings: a model
-    /// picker, that model's levels, its **Send effort** and **Send reasoning back**, what
+    /// picker, that model's token limits and levels, its **Send effort** and **Send reasoning back**, what
     /// keeps either out (each rejection with **Try again**), and any **Don't send**
-    /// suggestion (GH100 invariants 14–16).
+    /// suggestion (GH100 invariants 14–16). A connection that isn't saved yet has only
+    /// the picker and the limits.
     fn render_model_inspector(
         &self,
         column: &mut Flex,
@@ -926,8 +1286,8 @@ impl CustomEndpointModal {
                 .finish(),
         );
         column.add_child(note(
-            "Inspect a model: its levels, and what's kept out of its requests. This doesn't \
-             change the model requests use."
+            "Settings for one model on this connection. Choosing a model here doesn't change \
+             the one you're using."
                 .to_string(),
             4.,
         ));
@@ -937,9 +1297,54 @@ impl CustomEndpointModal {
                     .with_width(MODEL_INPUT_WIDTH)
                     .finish(),
             )
-            .with_margin_bottom(4.)
+            .with_margin_bottom(12.)
             .finish(),
         );
+
+        if let Some(fields) = &self.limit_fields {
+            let conflict = fields.conflict();
+            let mut limits = Flex::row()
+                .with_cross_axis_alignment(CrossAxisAlignment::Start)
+                .with_spacing(MODEL_ROW_SPACING);
+            for (title, field, note) in [
+                (
+                    "Context window",
+                    LimitField::ContextWindow,
+                    fields.window_note(),
+                ),
+                (
+                    "Maximum output",
+                    LimitField::MaxOutput,
+                    fields.output_note(),
+                ),
+            ] {
+                let has_error = note.is_error || conflict.is_some();
+                limits.add_child(self.render_limit(
+                    label(title),
+                    field,
+                    note,
+                    has_error,
+                    appearance,
+                ));
+            }
+            column.add_child(
+                Container::new(limits.finish())
+                    .with_margin_bottom(12.)
+                    .finish(),
+            );
+            // A conflict is explained beside Save, which it turns off.
+            if let Some(budget) = fields.budget() {
+                column.add_child(
+                    Container::new(Self::render_budget(budget, appearance))
+                        .with_margin_bottom(16.)
+                        .finish(),
+                );
+            }
+        }
+        if self.refreshable_connection().is_none() {
+            return;
+        }
+
         let levels = if inspected.levels.is_empty() {
             "No known effort levels.".to_string()
         } else {
@@ -1003,6 +1408,56 @@ impl CustomEndpointModal {
                 CustomEndpointModalAction::ApplySuggestion(suggestion.subject),
             ));
         }
+    }
+
+    /// Why the token limits keep Save off, if they do.
+    fn limits_error(&self) -> Option<String> {
+        let model = self.invalid_limits_model.as_ref()?;
+        if *model != self.inspected.model {
+            return Some(format!(
+                "The token limits for {model} need fixing before you can save. Choose it under \
+                 Per model."
+            ));
+        }
+        let conflict = self.limit_fields.as_ref().and_then(LimitFields::conflict);
+        Some(
+            conflict.unwrap_or_else(|| {
+                "Fix the token limits under Per model before you save.".to_string()
+            }),
+        )
+    }
+
+    /// A text field, whose position is kept so [`Self::focus_field`] can scroll to it.
+    fn render_input(
+        editor: &ViewHandle<EditorView>,
+        width: f32,
+        appearance: &Appearance,
+    ) -> Box<dyn Element> {
+        let input = appearance
+            .ui_builder()
+            .text_input(editor.clone())
+            .with_style(UiComponentStyles {
+                width: Some(width),
+                ..Default::default()
+            })
+            .build()
+            .finish();
+        SavePosition::new(input, &field_position_id(editor)).finish()
+    }
+
+    fn render_error(text: String, appearance: &Appearance) -> Box<dyn Element> {
+        Container::new(
+            ConstrainedBox::new(
+                Text::new(text, appearance.ui_font_family(), LABEL_FONT_SIZE)
+                    .with_color(appearance.theme().ui_error_color())
+                    .soft_wrap(true)
+                    .finish(),
+            )
+            .with_width(INPUT_WIDTH)
+            .finish(),
+        )
+        .with_margin_bottom(16.)
+        .finish()
     }
 
     /// The note under the effort control: why a choice isn't sent as chosen, how to add
@@ -1099,7 +1554,31 @@ impl CustomEndpointModal {
         }
     }
 
+    fn handle_limit_event(
+        &mut self,
+        editor: &ViewHandle<EditorView>,
+        event: &EditorEvent,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        match event {
+            EditorEvent::Navigate(NavigationKey::Tab) | EditorEvent::Enter => {
+                self.focus_next_editor(editor, ctx);
+            }
+            EditorEvent::Navigate(NavigationKey::ShiftTab) => {
+                self.focus_prev_editor(editor, ctx);
+            }
+            EditorEvent::Escape => {
+                self.cancel(ctx);
+            }
+            EditorEvent::Edited(_) => {
+                self.limits_edited(ctx);
+            }
+            _ => {}
+        }
+    }
+
     pub fn on_open(&mut self, ctx: &mut ViewContext<Self>) {
+        self.scroll_state.scroll_to(Pixels::zero());
         ctx.focus(&self.endpoint_name_editor);
         ctx.notify();
     }
@@ -1133,7 +1612,11 @@ impl CustomEndpointModal {
         self.discovery = DiscoveryView::default();
         self.refreshing_models = false;
         self.inspected_model = None;
+        self.inspectable_models = Vec::new();
         self.inspected = ModelEffortView::default();
+        self.limit_drafts.clear();
+        // Empties the two fields.
+        self.refresh_limits(ctx);
     }
 
     /// Re-applies theme-derived text colors to every editor in the modal.
@@ -1151,6 +1634,8 @@ impl CustomEndpointModal {
             editors.push(row.alias_editor.clone());
         }
         editors.push(self.effort_levels_editor.clone());
+        editors.push(self.context_window_editor.clone());
+        editors.push(self.max_output_editor.clone());
         for editor in editors {
             let colors = text_colors.clone();
             editor.update(ctx, move |editor, ctx| {
@@ -1164,6 +1649,8 @@ impl CustomEndpointModal {
         if self.kind == EndpointKind::Api {
             self.validate_url_field(ctx);
         }
+        // Discovery may have finished since the last edit, and changed what fits.
+        self.refresh_limits(ctx);
         if !self.is_valid(ctx) {
             return;
         }
@@ -1192,6 +1679,18 @@ impl CustomEndpointModal {
             ),
             style: self.effort_style_choice.clone(),
         };
+        let limits: Option<BTreeMap<String, ModelLimits>> = self
+            .edited_limits()
+            .map(|model| {
+                let limits = self.limit_fields_for(model, ctx)?.limits()?;
+                Some((model.clone(), limits))
+            })
+            .collect();
+        // Never save without limits that were typed.
+        let Some(limits) = limits else {
+            self.refresh_limits(ctx);
+            return;
+        };
         if let Some(index) = self.editing_index {
             ctx.emit(CustomEndpointModalEvent::SaveEndpoint {
                 index,
@@ -1200,6 +1699,7 @@ impl CustomEndpointModal {
                 api_key,
                 models,
                 effort,
+                limits,
             });
         } else {
             ctx.emit(CustomEndpointModalEvent::AddEndpoint {
@@ -1208,6 +1708,7 @@ impl CustomEndpointModal {
                 api_key,
                 models,
                 effort,
+                limits,
             });
         }
     }
@@ -1244,6 +1745,9 @@ impl CustomEndpointModal {
     fn is_valid(&self, app: &AppContext) -> bool {
         let name = self.endpoint_name_editor.as_ref(app).buffer_text(app);
         let url = self.endpoint_url_editor.as_ref(app).buffer_text(app);
+        if self.invalid_limits_model.is_some() {
+            return false;
+        }
         let has_models = self.model_rows.iter().any(|row| {
             !row.name_editor
                 .as_ref(app)
@@ -1259,7 +1763,8 @@ impl CustomEndpointModal {
         }
     }
 
-    fn focus_next_editor(&self, current: &ViewHandle<EditorView>, ctx: &mut ViewContext<Self>) {
+    /// The fields in Tab order.
+    fn editors(&self) -> Vec<&ViewHandle<EditorView>> {
         let mut editors: Vec<&ViewHandle<EditorView>> = vec![
             &self.endpoint_name_editor,
             &self.endpoint_url_editor,
@@ -1272,41 +1777,49 @@ impl CustomEndpointModal {
         if self.effort_context.is_some() {
             editors.push(&self.effort_levels_editor);
         }
+        if self.limit_fields.is_some() {
+            editors.push(&self.context_window_editor);
+            editors.push(&self.max_output_editor);
+        }
+        editors
+    }
+
+    /// Focus `editor`, scrolling it into view.
+    fn focus_field(&self, editor: &ViewHandle<EditorView>, ctx: &mut ViewContext<Self>) {
+        ctx.focus(editor);
+        self.scroll_state.scroll_to_position(ScrollTarget {
+            position_id: field_position_id(editor),
+            mode: ScrollToPositionMode::FullyIntoView,
+        });
+        ctx.notify();
+    }
+
+    fn focus_next_editor(&self, current: &ViewHandle<EditorView>, ctx: &mut ViewContext<Self>) {
+        let editors = self.editors();
         if let Some(pos) = editors.iter().position(|e| *e == current) {
             let next = (pos + 1) % editors.len();
-            ctx.focus(editors[next]);
+            self.focus_field(editors[next], ctx);
         }
     }
 
     fn focus_prev_editor(&self, current: &ViewHandle<EditorView>, ctx: &mut ViewContext<Self>) {
-        let mut editors: Vec<&ViewHandle<EditorView>> = vec![
-            &self.endpoint_name_editor,
-            &self.endpoint_url_editor,
-            &self.api_key_editor,
-        ];
-        for row in &self.model_rows {
-            editors.push(&row.name_editor);
-            editors.push(&row.alias_editor);
-        }
-        if self.effort_context.is_some() {
-            editors.push(&self.effort_levels_editor);
-        }
+        let editors = self.editors();
         if let Some(pos) = editors.iter().position(|e| *e == current) {
             let prev = if pos == 0 { editors.len() - 1 } else { pos - 1 };
-            ctx.focus(editors[prev]);
+            self.focus_field(editors[prev], ctx);
         }
     }
 
     fn handle_endpoint_name_event(&mut self, event: &EditorEvent, ctx: &mut ViewContext<Self>) {
         match event {
             EditorEvent::Navigate(NavigationKey::Tab) => {
-                ctx.focus(&self.endpoint_url_editor);
+                self.focus_field(&self.endpoint_url_editor, ctx);
             }
             EditorEvent::Navigate(NavigationKey::ShiftTab) => {
                 self.focus_prev_editor(&self.endpoint_name_editor, ctx);
             }
             EditorEvent::Enter => {
-                ctx.focus(&self.endpoint_url_editor);
+                self.focus_field(&self.endpoint_url_editor, ctx);
             }
             EditorEvent::Escape => {
                 self.cancel(ctx);
@@ -1322,10 +1835,10 @@ impl CustomEndpointModal {
         // For a CLI the key field is hidden, so Tab/Enter jumps straight to the
         // first model row; validation is API-only (a command is not a URL).
         let after_url = |me: &Self, ctx: &mut ViewContext<Self>| match me.kind {
-            EndpointKind::Api => ctx.focus(&me.api_key_editor),
+            EndpointKind::Api => me.focus_field(&me.api_key_editor, ctx),
             EndpointKind::Cli => {
                 if let Some(first_row) = me.model_rows.first() {
-                    ctx.focus(&first_row.name_editor);
+                    me.focus_field(&first_row.name_editor, ctx);
                 }
             }
         };
@@ -1340,7 +1853,7 @@ impl CustomEndpointModal {
                 if self.kind == EndpointKind::Api {
                     self.validate_url_field(ctx);
                 }
-                ctx.focus(&self.endpoint_name_editor);
+                self.focus_field(&self.endpoint_name_editor, ctx);
             }
             EditorEvent::Enter => {
                 if self.kind == EndpointKind::Api {
@@ -1382,15 +1895,15 @@ impl CustomEndpointModal {
         match event {
             EditorEvent::Navigate(NavigationKey::Tab) => {
                 if let Some(first_row) = self.model_rows.first() {
-                    ctx.focus(&first_row.name_editor);
+                    self.focus_field(&first_row.name_editor, ctx);
                 }
             }
             EditorEvent::Navigate(NavigationKey::ShiftTab) => {
-                ctx.focus(&self.endpoint_url_editor);
+                self.focus_field(&self.endpoint_url_editor, ctx);
             }
             EditorEvent::Enter => {
                 if let Some(first_row) = self.model_rows.first() {
-                    ctx.focus(&first_row.name_editor);
+                    self.focus_field(&first_row.name_editor, ctx);
                 }
             }
             EditorEvent::Escape => {
@@ -1453,10 +1966,6 @@ impl View for CustomEndpointModal {
                 .finish()
         };
 
-        let input_style = UiComponentStyles {
-            width: Some(INPUT_WIDTH),
-            ..Default::default()
-        };
         let button_style = UiComponentStyles {
             font_size: Some(14.),
             padding: Some(Coords::uniform(8.).left(12.).right(12.)),
@@ -1493,14 +2002,11 @@ impl View for CustomEndpointModal {
                 .finish(),
         );
         column.add_child(
-            Container::new(
-                appearance
-                    .ui_builder()
-                    .text_input(self.endpoint_name_editor.clone())
-                    .with_style(input_style)
-                    .build()
-                    .finish(),
-            )
+            Container::new(Self::render_input(
+                &self.endpoint_name_editor,
+                INPUT_WIDTH,
+                appearance,
+            ))
             .with_margin_bottom(16.)
             .finish(),
         );
@@ -1521,14 +2027,11 @@ impl View for CustomEndpointModal {
             theme.outline()
         };
         column.add_child(
-            Container::new(
-                appearance
-                    .ui_builder()
-                    .text_input(self.endpoint_url_editor.clone())
-                    .with_style(input_style)
-                    .build()
-                    .finish(),
-            )
+            Container::new(Self::render_input(
+                &self.endpoint_url_editor,
+                INPUT_WIDTH,
+                appearance,
+            ))
             .with_border(Border::all(1.).with_border_fill(url_border_fill))
             .with_corner_radius(CornerRadius::with_all(Radius::Pixels(
                 uncaged_core::ui::radius::SMALL,
@@ -1545,14 +2048,11 @@ impl View for CustomEndpointModal {
                     .finish(),
             );
             column.add_child(
-                Container::new(
-                    appearance
-                        .ui_builder()
-                        .text_input(self.api_key_editor.clone())
-                        .with_style(input_style)
-                        .build()
-                        .finish(),
-                )
+                Container::new(Self::render_input(
+                    &self.api_key_editor,
+                    INPUT_WIDTH,
+                    appearance,
+                ))
                 .with_margin_bottom(16.)
                 .finish(),
             );
@@ -1589,25 +2089,9 @@ impl View for CustomEndpointModal {
         );
 
         for (i, row) in self.model_rows.iter().enumerate() {
-            let name_input = appearance
-                .ui_builder()
-                .text_input(row.name_editor.clone())
-                .with_style(UiComponentStyles {
-                    width: Some(MODEL_INPUT_WIDTH),
-                    ..Default::default()
-                })
-                .build()
-                .finish();
+            let name_input = Self::render_input(&row.name_editor, MODEL_INPUT_WIDTH, appearance);
 
-            let alias_input = appearance
-                .ui_builder()
-                .text_input(row.alias_editor.clone())
-                .with_style(UiComponentStyles {
-                    width: Some(MODEL_INPUT_WIDTH),
-                    ..Default::default()
-                })
-                .build()
-                .finish();
+            let alias_input = Self::render_input(&row.alias_editor, MODEL_INPUT_WIDTH, appearance);
 
             let remove_button = if self.model_rows.len() > 1 {
                 appearance
@@ -1740,14 +2224,11 @@ impl View for CustomEndpointModal {
                     .finish(),
             );
             column.add_child(
-                Container::new(
-                    appearance
-                        .ui_builder()
-                        .text_input(self.effort_levels_editor.clone())
-                        .with_style(input_style)
-                        .build()
-                        .finish(),
-                )
+                Container::new(Self::render_input(
+                    &self.effort_levels_editor,
+                    INPUT_WIDTH,
+                    appearance,
+                ))
                 .with_margin_bottom(24.)
                 .finish(),
             );
@@ -1807,6 +2288,28 @@ impl View for CustomEndpointModal {
             }
         }
 
+        let fields = ClippedScrollable::vertical(
+            self.scroll_state.clone(),
+            Container::new(column.finish())
+                .with_padding_right(RIGHT_PADDING)
+                .finish(),
+            ScrollbarWidth::Auto,
+            theme.nonactive_ui_text_color().into(),
+            theme.active_ui_text_color().into(),
+            ElementFill::None,
+        )
+        .with_overlayed_scrollbar()
+        .with_padding_start(0.)
+        .with_padding_end(4.)
+        .finish();
+
+        // What stays in view under the fields: why the limits keep Save off, and the
+        // buttons.
+        let mut footer = Flex::column();
+        if let Some(error) = self.limits_error() {
+            footer.add_child(Self::render_error(error, appearance));
+        }
+
         // Bottom buttons row
         let mut buttons_row = Flex::row()
             .with_main_axis_size(MainAxisSize::Max)
@@ -1861,10 +2364,23 @@ impl View for CustomEndpointModal {
             .finish(),
         );
 
-        column.add_child(buttons_row.finish());
+        footer.add_child(buttons_row.finish());
 
-        column.finish()
+        Flex::column()
+            .with_child(Shrinkable::new(1., fields).finish())
+            .with_child(
+                Container::new(footer.finish())
+                    .with_padding_top(16.)
+                    .with_padding_right(RIGHT_PADDING)
+                    .finish(),
+            )
+            .finish()
     }
+}
+
+/// Where `editor`'s field was painted, to scroll to it.
+fn field_position_id(editor: &ViewHandle<EditorView>) -> String {
+    format!("connection_editor_field_{}", editor.id())
 }
 
 /// The URL rules for an Uncaged connection. The local engine calls it from the
@@ -1977,6 +2493,7 @@ impl TypedActionView for CustomEndpointModal {
             CustomEndpointModalAction::ApplySuggestion(subject) => {
                 self.set_model_control(*subject, true, false, ctx);
             }
+            CustomEndpointModalAction::ResetLimit(field) => self.reset_limit(*field, ctx),
         }
     }
 }

@@ -2,11 +2,15 @@ use futures::StreamExt as _;
 use serde_json::{Value, json};
 
 use super::{AnthropicProvider, StreamState, build_messages};
+use crate::catalog;
 use crate::claude_thinking::{
     self, ADAPTIVE_MAX_TOKENS, ClaudeEffort, EffortShape, ThinkingCaps, ThinkingMode,
 };
+use crate::config::UncagedConfig;
+use crate::connections::Connection;
 use crate::effort::RequestEffort;
 use crate::effort_style::EffortStyle;
+use crate::limits::ModelLimits;
 use crate::model::{
     AssistantPart, AssistantTurn, Conversation, NeutralMsg, ToolResult, ToolSpec, ToolUse,
     answer_tool_calls,
@@ -15,7 +19,7 @@ use crate::model_cache::{self, EffortSpec, ModelInfo};
 use crate::providers::fake_server::FakeServer;
 use crate::providers::retry::Omissions;
 use crate::providers::sse::SseDecoder;
-use crate::providers::{Provider as _, ProviderEvent};
+use crate::providers::{self, Provider as _, ProviderEvent};
 use crate::reasoning::{
     Reasoning, ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire,
 };
@@ -1180,6 +1184,44 @@ async fn a_model_reported_adaptive_gets_room_to_think_and_answer() {
     let request = &server.requests()[0];
     assert_eq!(request["thinking"]["type"], "adaptive");
     assert_eq!(request["max_tokens"], ADAPTIVE_MAX_TOKENS);
+}
+
+#[tokio::test]
+async fn the_limit_the_editor_shows_is_the_one_sent() {
+    for (model, types) in [
+        ("claude-gh139-adaptive", &["adaptive"][..]),
+        ("claude-gh139-budget", &["enabled"][..]),
+    ] {
+        let server = FakeServer::start(vec![(200, SAYS_DONE)]).await;
+        discovered(&server, model, types, true);
+        let preset = catalog::preset_by_id("anthropic");
+        let mut conn = Connection {
+            base_url: server.base_url.clone(),
+            model: model.into(),
+            effort: Some("high".into()),
+            ..Connection::from_preset(preset, server.base_url.clone())
+        };
+        conn.model_limits.insert(
+            model.into(),
+            ModelLimits {
+                max_output: Some(5000),
+                ..Default::default()
+            },
+        );
+        let config = UncagedConfig {
+            enabled: true,
+            provider: conn.to_provider(),
+        };
+
+        providers::build(&config, "gh139", None)
+            .stream(plain_conversation())
+            .collect::<Vec<_>>()
+            .await;
+
+        let sent = server.requests()[0]["max_tokens"].clone();
+        assert_eq!(sent, conn.limits_for(model).max_output.tokens, "{model}");
+        assert!(sent.as_u64() > Some(5000), "{model}: raised for thinking");
+    }
 }
 
 #[tokio::test]
