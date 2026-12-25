@@ -1631,8 +1631,8 @@ fn the_wheel_scrolls_an_open_menu_and_not_the_fields() {
         let before = item(&app);
         wheel(&mut app, before.center());
         assert_eq!(item(&app).min_y(), before.min_y() - 20., "the menu scrolls");
-        wheel(&mut app, vec2f(5., 5.));
-        assert_eq!(scrolled(&app), start + Pixels::new(20.));
+        wheel(&mut app, beside);
+        assert_eq!(scrolled(&app), start + Pixels::new(20.), "the fields don't");
 
         // A click outside closes it.
         send(
