@@ -3,6 +3,8 @@ use uncaged_core::command::ExitCode;
 
 use super::*;
 
+const TIMEOUT: Duration = Duration::from_secs(30);
+
 fn refusal() -> CommandOutput {
     CommandOutput {
         stdout: vec![],
@@ -128,21 +130,25 @@ fn later_refusal_moves_waiting_requests_to_the_shell_without_replaying() {
         };
         let unexpected = || async { panic!("unexpected SSH request") };
         let (release, wait) = futures::channel::oneshot::channel();
-        let mut first = Box::pin(session.try_master(healthy, async {
-            wait.await.unwrap();
-            Ok(refusal())
-        }));
+        let mut first = Box::pin(session.try_master(
+            healthy,
+            async {
+                wait.await.unwrap();
+                Ok(refusal())
+            },
+            TIMEOUT,
+        ));
         assert!(futures::poll!(&mut first).is_pending());
         assert!(session.has_in_band_fallback());
         assert!(!session.uses_in_band());
-        let mut queued = Box::pin(session.try_master(unexpected(), unexpected()));
+        let mut queued = Box::pin(session.try_master(unexpected(), unexpected(), TIMEOUT));
         assert!(futures::poll!(&mut queued).is_pending());
         release.send(()).unwrap();
         assert!(first.await.is_err());
         assert!(queued.await.unwrap().is_none());
         assert!(session.uses_in_band());
         assert!(session
-            .try_master(unexpected(), unexpected())
+            .try_master(unexpected(), unexpected(), TIMEOUT)
             .await
             .unwrap()
             .is_none());
@@ -159,11 +165,14 @@ fn cancelling_a_master_request_releases_only_its_session_slot() {
             output.stderr = b"command failed".to_vec();
             Ok(output)
         };
-        let mut first = Box::pin(session.try_master(ordinary_failure(), std::future::pending()));
+        let mut first =
+            Box::pin(session.try_master(ordinary_failure(), std::future::pending(), TIMEOUT));
         assert!(futures::poll!(&mut first).is_pending());
-        let mut queued = Box::pin(session.try_master(ordinary_failure(), ordinary_failure()));
+        let mut queued =
+            Box::pin(session.try_master(ordinary_failure(), ordinary_failure(), TIMEOUT));
         assert!(futures::poll!(&mut queued).is_pending());
-        let mut independent = Box::pin(other.try_master(ordinary_failure(), ordinary_failure()));
+        let mut independent =
+            Box::pin(other.try_master(ordinary_failure(), ordinary_failure(), TIMEOUT));
         assert!(futures::poll!(&mut independent).is_ready());
         drop(first);
         assert!(queued.await.unwrap().is_some());
@@ -174,8 +183,7 @@ fn cancelling_a_master_request_releases_only_its_session_slot() {
 #[test]
 fn stalled_helper_times_out_and_the_next_request_uses_the_master() {
     uncaged_ui::r#async::block_on(async {
-        let mut session = new_session();
-        session.helper_timeout = Duration::from_millis(10);
+        let session = new_session();
         let success = || async {
             Ok(CommandOutput {
                 stdout: vec![],
@@ -184,11 +192,16 @@ fn stalled_helper_times_out_and_the_next_request_uses_the_master() {
                 exit_code: Some(ExitCode::from(0)),
             })
         };
-        let mut stalled = Box::pin(session.try_master(success(), std::future::pending()));
+        let mut stalled = Box::pin(session.try_master(
+            success(),
+            std::future::pending(),
+            Duration::from_millis(10),
+        ));
         assert!(futures::poll!(&mut stalled).is_pending());
         let mut queued = Box::pin(session.try_master(
             async { panic!("the successful probe should still be cached") },
             success(),
+            TIMEOUT,
         ));
         assert!(futures::poll!(&mut queued).is_pending());
         assert_eq!(
@@ -198,4 +211,12 @@ fn stalled_helper_times_out_and_the_next_request_uses_the_master() {
         assert!(queued.await.unwrap().unwrap().success());
         assert!(!session.uses_in_band());
     });
+}
+
+#[test]
+fn agent_searches_get_longer_than_other_background_commands() {
+    assert!(
+        ExecuteCommandOptions::for_agent_search().ssh_timeout
+            > ExecuteCommandOptions::default().ssh_timeout
+    );
 }

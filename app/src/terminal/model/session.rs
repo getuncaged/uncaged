@@ -14,7 +14,7 @@ pub use command_executor::*;
 use futures::future::{BoxFuture, Shared};
 use futures::FutureExt;
 use once_cell::sync::OnceCell;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use smol_str::SmolStr;
 use typed_path::{TypedPath, TypedPathBuf, WindowsPath};
 use uncaged_completer::completer::{
@@ -723,7 +723,9 @@ pub struct Session {
     /// The command executor for this session. Behind a `RwLock` so it can be
     /// swapped after a remote server reconnect (via `set_command_executor`).
     command_executor: RwLock<Arc<dyn CommandExecutor>>,
-    load_external_commands_future: OnceCell<Shared<BoxFuture<'static, ()>>>,
+    /// Set while external commands are loading and once they have loaded. Cleared if the attempt
+    /// fails, so that a later one can retry.
+    load_external_commands_future: Mutex<Option<Shared<BoxFuture<'static, ()>>>>,
     load_all_function_names_future: OnceCell<Shared<BoxFuture<'static, ()>>>,
     load_all_builtins_future: OnceCell<Shared<BoxFuture<'static, ()>>>,
     command_case_sensitivity: TopLevelCommandCaseSensitivity,
@@ -919,9 +921,10 @@ impl Session {
         executor.uses_in_band() || executor.has_in_band_fallback()
     }
 
-    /// Returns `true` if already attempted to load external commands for the `Session`.
+    /// Returns `true` if external commands are loading or have loaded for the `Session`. Returns
+    /// `false` after a failed attempt, which should be retried.
     pub fn has_attempted_to_load_external_commands(&self) -> bool {
-        self.load_external_commands_future.get().is_some()
+        self.load_external_commands_future.lock().is_some()
     }
 
     /// Returns `true` if external commands have finished loading for this `Session`.
@@ -1023,9 +1026,8 @@ impl Session {
     ///
     /// If this is called while a previous call to `load_external_commands` is
     /// still running, this will not resolve until the previous call does.  This
-    /// means it is safe to call `load_external_commands` multiple times, and
-    /// that when a call resolves, there is a guarantee that external commands
-    /// have been loaded.
+    /// means it is safe to call `load_external_commands` multiple times. If the
+    /// command could not be run, nothing is stored and the next call retries.
     ///
     /// Note that we load executables post-bootstrap because we don't need an interactive, login shell
     /// to get them (unlike aliases, functions and env-vars). All we need is the user's $PATH var,
@@ -1049,6 +1051,20 @@ impl Session {
                     ExecuteCommandOptions::default(),
                 )
                 .await;
+
+            // Without an exit code the command never finished, for example because the SSH helper
+            // timed out or the request was cancelled. Don't mistake that for a session without
+            // any commands.
+            let failure = match &result {
+                Ok(output) if output.success() || output.exit_code().is_some() => None,
+                Ok(_) => Some("the command was interrupted".to_owned()),
+                Err(e) => Some(format!("{e:#}")),
+            };
+            if let Some(failure) = failure {
+                log::warn!("Failed to load external commands, will retry: {failure}");
+                *self.load_external_commands_future.lock() = None;
+                return;
+            }
 
             let is_msys2 =
                 self.info.launch_data.as_ref().is_some_and(|launch_data| {
@@ -1096,13 +1112,19 @@ impl Session {
         })
         .remote_handle();
 
-        match self
-            .load_external_commands_future
-            .try_insert(receiver.boxed().shared())
-        {
-            Ok(_) => load_future.await,
-            Err((existing_receiver, _)) => existing_receiver.clone().await,
+        let existing_receiver = {
+            let mut current = self.load_external_commands_future.lock();
+            if current.is_none() {
+                *current = Some(receiver.boxed().shared());
+                None
+            } else {
+                current.clone()
+            }
         };
+        match existing_receiver {
+            None => load_future.await,
+            Some(existing_receiver) => existing_receiver.await,
+        }
     }
 
     /// All of the top-level commands within this session. This includes executables on the

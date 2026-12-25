@@ -32,7 +32,6 @@ pub struct RemoteCommandExecutor {
     fallback: Option<Arc<InBandCommandExecutor>>,
     channel_refused: OnceCell<AtomicBool>,
     master_slot: Mutex<()>,
-    helper_timeout: Duration,
 }
 
 impl RemoteCommandExecutor {
@@ -47,7 +46,6 @@ impl RemoteCommandExecutor {
             fallback,
             channel_refused: OnceCell::new(),
             master_slot: Mutex::new(()),
-            helper_timeout: Duration::from_secs(30),
         }
     }
 
@@ -85,6 +83,7 @@ impl RemoteCommandExecutor {
         &self,
         probe: impl Future<Output = Result<CommandOutput>>,
         command: impl Future<Output = Result<CommandOutput>>,
+        timeout: Duration,
     ) -> Result<Option<CommandOutput>> {
         if self.fallback_for(probe, PROBE_TIMEOUT).await?.is_some() {
             return Ok(None);
@@ -98,7 +97,7 @@ impl RemoteCommandExecutor {
         // run_ssh kills the local child. A timeout says nothing about whether
         // the remote command ran, so do not retry it or change transports.
         let output = or(command, async {
-            Timer::after(self.helper_timeout).await;
+            Timer::after(timeout).await;
             Err(anyhow!("Background SSH command timed out"))
         })
         .await?;
@@ -208,7 +207,11 @@ impl CommandExecutor for RemoteCommandExecutor {
         command_str.push_str(command);
 
         if let Some(output) = self
-            .try_master(self.run_ssh("true"), self.run_ssh(&command_str))
+            .try_master(
+                self.run_ssh("true"),
+                self.run_ssh(&command_str),
+                execute_command_options.ssh_timeout,
+            )
             .await?
         {
             return Ok(output);

@@ -261,6 +261,7 @@ impl GeneratorContext for SessionContext {
                 ExecuteCommandOptions {
                     run_command_in_same_shell_as_session: !FeatureFlag::RunGeneratorsWithCmdExe
                         .is_enabled(),
+                    ..Default::default()
                 },
             )
             .await

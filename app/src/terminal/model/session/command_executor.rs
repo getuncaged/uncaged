@@ -14,6 +14,7 @@ mod shared;
 use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use async_channel::{Receiver, Sender};
@@ -47,12 +48,29 @@ pub struct ExecuteCommandOptions {
     /// ## Platform Support
     /// This field is currently only respected on Windows.
     pub run_command_in_same_shell_as_session: bool,
+    /// How long a background SSH command may run. Commands for one SSH session run one at a time,
+    /// so this also bounds how long the next one waits.
+    ///
+    /// This field is only respected by [`RemoteCommandExecutor`].
+    pub ssh_timeout: Duration,
+}
+
+impl ExecuteCommandOptions {
+    /// Options for an agent's file and content searches, which can take a while in a large remote
+    /// directory.
+    pub fn for_agent_search() -> Self {
+        Self {
+            ssh_timeout: Duration::from_secs(60),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for ExecuteCommandOptions {
     fn default() -> Self {
         Self {
             run_command_in_same_shell_as_session: true,
+            ssh_timeout: Duration::from_secs(30),
         }
     }
 }
