@@ -842,11 +842,13 @@ impl AgentInputFooter {
             AgentToolbarItemKind::NLDToggle => Some(ChildView::new(&self.nld_button).finish()),
             AgentToolbarItemKind::FileAttach => Some(ChildView::new(&self.file_button).finish()),
             AgentToolbarItemKind::ContextWindowUsage => {
-                let has_conversation = FeatureFlag::ContextWindowUsageV2.is_enabled()
+                // Zero means the usage is unknown, not an empty window: the local engine
+                // doesn't report it yet (#139).
+                let has_usage = FeatureFlag::ContextWindowUsageV2.is_enabled()
                     && BlocklistAIHistoryModel::as_ref(app)
                         .active_conversation(self.terminal_view_id)
-                        .is_some();
-                has_conversation.then(|| ChildView::new(&self.context_window_button).finish())
+                        .is_some_and(|conversation| conversation.context_window_usage() > 0.);
+                has_usage.then(|| ChildView::new(&self.context_window_button).finish())
             }
             AgentToolbarItemKind::FastForwardToggle => FeatureFlag::FastForwardAutoexecuteButton
                 .is_enabled()

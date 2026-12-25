@@ -79,14 +79,6 @@ pub const BUDGET_HEADROOM: u32 = 4096;
 /// as adaptive is trusted to serve that model's limit.
 pub const ADAPTIVE_MAX_TOKENS: u32 = 32_000;
 
-/// Raises the body's `max_tokens` to at least `floor`. A higher value stays.
-pub(crate) fn raise_max_tokens(body: &mut Value, floor: u32) {
-    let max_tokens = body["max_tokens"].as_u64().unwrap_or_default();
-    if max_tokens < u64::from(floor) {
-        body["max_tokens"] = json!(floor);
-    }
-}
-
 /// What discovery learned about a Claude model's thinking (Anthropic's
 /// `GET /v1/models` capabilities).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,7 +206,8 @@ pub enum ClaudeEffort {
     /// `thinking: {type: "adaptive", display: "summarized"}` with
     /// `output_config: {effort}`.
     Adaptive(String),
-    /// `thinking: {type: "enabled", budget_tokens}`, with `max_tokens` raised.
+    /// `thinking: {type: "enabled", budget_tokens}`, with `max_tokens` raised
+    /// ([`Self::output_floor`]).
     Budget(u32),
     /// `thinking: {type: "disabled"}`.
     Disabled,
@@ -237,6 +230,24 @@ impl ClaudeEffort {
         match self {
             ClaudeEffort::Adaptive(_) | ClaudeEffort::Budget(_) => true,
             ClaudeEffort::OutputConfig(_) | ClaudeEffort::Disabled => false,
+        }
+    }
+
+    /// The least `max_tokens` this goes out with on a model in `mode`; 0 leaves
+    /// the configured limit alone. A higher configured limit stays. The request
+    /// builder and the editor both ask this, so they never disagree.
+    pub fn output_floor(&self, mode: ThinkingMode) -> u32 {
+        match (self, mode) {
+            (ClaudeEffort::Adaptive(_), ThinkingMode::Adaptive { .. }) => ADAPTIVE_MAX_TOKENS,
+            // Only on a model reported adaptive: with no report, adaptive is
+            // tried on every ID, and a server capping output lower would
+            // reject the raise with a 400 no shape answers.
+            (
+                ClaudeEffort::Adaptive(_),
+                ThinkingMode::Budget { .. } | ThinkingMode::NoThinking | ThinkingMode::Unknown,
+            ) => 0,
+            (ClaudeEffort::Budget(tokens), _) => tokens + BUDGET_HEADROOM,
+            (ClaudeEffort::OutputConfig(_) | ClaudeEffort::Disabled, _) => 0,
         }
     }
 
@@ -323,7 +334,6 @@ impl ClaudeEffort {
             }
             ClaudeEffort::Budget(tokens) => {
                 body["thinking"] = json!({ "type": "enabled", "budget_tokens": tokens });
-                raise_max_tokens(body, tokens + BUDGET_HEADROOM);
             }
             ClaudeEffort::Disabled => body["thinking"] = json!({ "type": "disabled" }),
         }

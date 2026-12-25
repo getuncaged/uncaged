@@ -97,6 +97,7 @@ impl AISubpage {
     }
 }
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -108,6 +109,7 @@ use crate::editor::{EditorView, Event as EditorEvent, TextOptions};
 use crate::menu::{MenuItem, MenuItemFields};
 use crate::settings::AISettings;
 use crate::ui_components::icons::Icon;
+use crate::uncaged::ModelLimits;
 use crate::util::bindings;
 use crate::view_components::dropdown::DropdownAction;
 use crate::view_components::{Dropdown, DropdownItem};
@@ -138,6 +140,8 @@ struct UncagedEditorFields<'a> {
     api_key: &'a str,
     models: &'a [(String, Option<String>, Option<String>)],
     effort: &'a EffortChoice,
+    /// The models whose token limits were edited.
+    limits: &'a BTreeMap<String, ModelLimits>,
 }
 
 /// Leading brand-icon size for connection rows and gallery tiles (kept
@@ -1521,7 +1525,6 @@ impl AISettingsPageView {
             )
             .with_modal_style(UiComponentStyles {
                 width: Some(560.),
-                height: Some(600.),
                 ..Default::default()
             })
             .with_header_style(UiComponentStyles {
@@ -1540,10 +1543,12 @@ impl AISettingsPageView {
                     top: 0.,
                     bottom: 24.,
                     left: 24.,
-                    right: 24.,
+                    // The editor pads its own right side, to scroll in it.
+                    right: 0.,
                 }),
                 ..Default::default()
             })
+            .with_body_fit_to_window()
             .with_background_opacity(100)
             .with_dismiss_on_click()
             .with_dismiss_keystroke(Keystroke::parse("escape").unwrap())
@@ -1873,6 +1878,8 @@ impl AISettingsPageView {
                 preset: conn.preset.clone(),
                 wire: conn.wire.clone(),
                 connection_id: Some(conn.id.clone()).filter(|id| !id.is_empty()),
+                default_max_output: conn.default_max_output,
+                model_limits: conn.model_limits.clone(),
             },
             conn.effort.saved.clone(),
             &conn.manual_effort_levels,
@@ -1900,6 +1907,7 @@ impl AISettingsPageView {
             api_key,
             models,
             effort,
+            limits,
         } = fields;
         let model = models
             .first()
@@ -1936,6 +1944,7 @@ impl AISettingsPageView {
             effort: effort.effort.clone(),
             effort_levels: effort.levels.clone(),
             effort_style: effort.style.clone(),
+            model_limits: limits.clone(),
         };
         let result = match pending {
             PendingUncagedConnection::Existing(id) => {
@@ -2036,6 +2045,7 @@ impl AISettingsPageView {
                 api_key,
                 models,
                 effort,
+                limits,
             }
             | CustomEndpointModalEvent::SaveEndpoint {
                 name,
@@ -2043,6 +2053,7 @@ impl AISettingsPageView {
                 api_key,
                 models,
                 effort,
+                limits,
                 ..
             } => {
                 // Uncaged has no custom inference entitlement, so the modal only
@@ -2055,6 +2066,7 @@ impl AISettingsPageView {
                             api_key,
                             models,
                             effort,
+                            limits,
                         };
                         self.commit_uncaged_connection(&pending, fields, ctx)
                     }

@@ -21,8 +21,9 @@ use crate::catalog::{Preset, Wire};
 use crate::config::{AcpEffort, ProviderConfig, UncagedConfig};
 use crate::effort::{Control, EffortInputs, EffortState, ModelControls, Subject};
 use crate::effort_style::EffortStyle;
-use crate::model_cache::DiscoveredEffort;
-use crate::{acp_config, catalog, config, effort, effort_style, model_cache};
+use crate::limits::{Limit, LimitSource, ModelLimits, TokenLimits};
+use crate::model_cache::{DiscoveredEffort, ModelCache};
+use crate::{acp_config, catalog, config, effort, effort_style, limits, model_cache};
 
 const DEFAULT_MAX_TOKENS: u32 = 8192;
 
@@ -50,6 +51,7 @@ pub struct Connection {
     /// argv for a CLI agent (empty for HTTP providers).
     #[serde(default)]
     pub cli_command: Vec<String>,
+    /// The output limit of every model without its own in `model_limits`.
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
     /// How hard the model should think: a level name in the provider's own
@@ -87,6 +89,13 @@ pub struct Connection {
         deserialize_with = "effort::deserialize_model_controls"
     )]
     pub model_controls: BTreeMap<String, ModelControls>,
+    /// The user's **Context window** and **Maximum output**, by model ID (#139).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "limits::deserialize_model_limits"
+    )]
+    pub model_limits: BTreeMap<String, ModelLimits>,
     /// Whether this provider requires an API key (drives the "Needs key" badge).
     #[serde(default)]
     pub needs_key: bool,
@@ -124,6 +133,7 @@ impl Connection {
             effort_levels: Vec::new(),
             effort_style: None,
             model_controls: BTreeMap::new(),
+            model_limits: BTreeMap::new(),
             needs_key: preset.needs_key,
             local: preset.local,
         }
@@ -199,6 +209,49 @@ impl Connection {
             .unwrap_or_default()
     }
 
+    /// The output limit set for `model`, before its thinking raises it.
+    fn configured_max_output(&self, model: &str) -> Limit {
+        let own = self
+            .model_limits
+            .get(model.trim())
+            .and_then(|limits| limits.max_output);
+        match own {
+            Some(tokens) => Limit {
+                tokens,
+                source: LimitSource::Override,
+            },
+            None => Limit {
+                tokens: self.max_tokens,
+                source: LimitSource::ConnectionDefault,
+            },
+        }
+    }
+
+    /// The token limits in effect for `model` on this connection.
+    pub fn limits_for(&self, model: &str) -> TokenLimits {
+        self.limits_in(&model_cache::load(), model)
+    }
+
+    /// [`Self::limits_for`], with what `cache` knows about the model.
+    pub(crate) fn limits_in(&self, cache: &ModelCache, model: &str) -> TokenLimits {
+        let configured = self.configured_max_output(model);
+        let floor = cache.inspect(self, model).output_floor;
+        TokenLimits {
+            context_window: self
+                .model_limits
+                .get(model.trim())
+                .and_then(|limits| limits.context_window)
+                .map(|tokens| Limit {
+                    tokens,
+                    source: LimitSource::Override,
+                }),
+            max_output: Limit {
+                tokens: configured.tokens.max(floor),
+                ..configured
+            },
+        }
+    }
+
     /// Whether this connection's endpoint is a router whose rejections are kept
     /// for this run of the app only: the `openrouter` preset or an OpenRouter
     /// host (GH100 product invariant 12a).
@@ -226,6 +279,8 @@ impl Connection {
         let effort = state.effective;
         let effort_style = self.resolved_effort_style();
         let model_controls = self.controls_for(&self.model);
+        // Each request raises it when the model's thinking needs more room.
+        let max_tokens = self.configured_max_output(&self.model).tokens;
         match self.wire.as_str() {
             "anthropic" => ProviderConfig::Anthropic {
                 api_key: self.api_key.clone().unwrap_or_default(),
@@ -235,7 +290,7 @@ impl Connection {
                 } else {
                     self.base_url.clone()
                 },
-                max_tokens: self.max_tokens,
+                max_tokens,
                 effort_choice: effort_choice.clone(),
                 effort_levels: effort_levels.clone(),
                 effort: effort.clone(),
@@ -265,7 +320,7 @@ impl Connection {
                 base_url: self.base_url.clone(),
                 api_key: self.api_key.clone().filter(|k| !k.trim().is_empty()),
                 model: self.model.clone(),
-                max_tokens: self.max_tokens,
+                max_tokens,
                 label: Some(self.label.clone()),
                 router: self.is_router(),
                 effort_choice,
@@ -522,6 +577,10 @@ pub struct ConnectionFields {
     /// How effort is sent; `None` follows the preset. A style the same as the
     /// preset's is stored as `None`, so the connection keeps following it.
     pub effort_style: Option<EffortStyle>,
+    /// The token limits to change, by model ID: each replaces that model's, and
+    /// an empty one clears them. Other models keep theirs (ignored for CLI
+    /// agents, which send their own requests).
+    pub model_limits: BTreeMap<String, ModelLimits>,
 }
 
 /// What [`add_configured`] did.
@@ -610,6 +669,14 @@ fn apply_fields(conn: &mut Connection, fields: ConnectionFields) -> anyhow::Resu
     if conn.wire == "cli" {
         conn.cli_command = fields.cli_command;
         return Ok(outcome);
+    }
+    for (model, limits) in fields.model_limits {
+        let model = model.trim();
+        if limits.is_empty() {
+            conn.model_limits.remove(model);
+        } else if !model.is_empty() {
+            conn.model_limits.insert(model.to_string(), limits);
+        }
     }
     let base_url = fields.base_url.trim().to_string();
     // A stored key belongs to the server it was entered for. If the URL now
@@ -854,6 +921,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             effort_levels: Vec::new(),
             effort_style: own_style(*effort_style, "anthropic", "anthropic"),
             model_controls: BTreeMap::new(),
+            model_limits: BTreeMap::new(),
             needs_key: true,
             local: false,
         },
@@ -883,6 +951,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
                 effort_levels: Vec::new(),
                 effort_style: own_style(*effort_style, preset.id, "openai_compatible"),
                 model_controls: BTreeMap::new(),
+                model_limits: BTreeMap::new(),
                 needs_key: preset.needs_key,
                 local: preset.local,
             }
@@ -910,6 +979,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             effort_levels: effort_levels.clone(),
             effort_style: None,
             model_controls: BTreeMap::new(),
+            model_limits: BTreeMap::new(),
             needs_key: false,
             local: true,
         },
@@ -933,6 +1003,16 @@ pub(crate) fn is_openrouter_host(base_url: &str) -> bool {
         .ok()
         .and_then(|url| url.host_str().map(str::to_ascii_lowercase));
     host.is_some_and(|host| host == "openrouter.ai" || host.ends_with(".openrouter.ai"))
+}
+
+/// Whether `base_url` is OpenAI's own API, whatever the preset. It names the
+/// output limit `max_completion_tokens`; servers that copy it may know only
+/// the older `max_tokens`.
+pub(crate) fn is_openai_host(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| host == "api.openai.com")
 }
 
 /// Guess which OpenAI-compatible preset a base URL corresponds to (for icon /

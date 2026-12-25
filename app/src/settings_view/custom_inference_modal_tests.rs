@@ -1,5 +1,6 @@
+use pathfinder_geometry::vector::vec2f;
 use uncaged_ui::platform::WindowStyle;
-use uncaged_ui::App;
+use uncaged_ui::{App, Presenter, WindowInvalidation};
 
 use super::*;
 use crate::terminal::input::tests::initialize_app;
@@ -110,6 +111,7 @@ fn endpoint_form_valid_accepts_a_form_without_a_key() {
 
 /// An editor with effort set, as the AI page opens it for a saved connection.
 fn editor_with_effort(app: &mut App) -> uncaged_ui::ViewHandle<CustomEndpointModal> {
+    isolated_engine();
     let (_, editor) = app.add_window(WindowStyle::NotStealFocus, |ctx| {
         CustomEndpointModal::new(None, None, ctx)
     });
@@ -119,6 +121,7 @@ fn editor_with_effort(app: &mut App) -> uncaged_ui::ViewHandle<CustomEndpointMod
                 preset: "openai".into(),
                 wire: "openai_compatible".into(),
                 connection_id: None,
+                ..Default::default()
             },
             Some("high".into()),
             &["low".into(), "high".into()],
@@ -195,29 +198,46 @@ fn isolated_engine() {
     });
 }
 
+/// Save an OpenAI connection running `gpt-5` at High, and return its id.
+fn save_openai_connection() -> String {
+    isolated_engine();
+    // Added through the engine: the app's own call also asks the provider for its
+    // models, over the network.
+    uncaged_engine::add_configured_connection(
+        "openai",
+        uncaged_engine::ConnectionFields {
+            label: "OpenAI".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-5".into(),
+            api_key: Some("sk-test".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .id
+}
+
 /// An editor open on a saved OpenAI connection running `gpt-5` at High, and the
 /// connection's id.
 fn editor_on_saved_connection(
     app: &mut App,
 ) -> (uncaged_ui::ViewHandle<CustomEndpointModal>, String) {
-    isolated_engine();
-    let (id, _) = crate::uncaged::add_configured(
-        "openai",
-        crate::uncaged::ConnectionEdit {
-            label: "OpenAI".into(),
-            base_url: "https://api.openai.com/v1".into(),
-            model: "gpt-5".into(),
-            api_key: Some("sk-test".into()),
-            cli_command: Vec::new(),
-            effort: Some("high".into()),
-            effort_levels: Vec::new(),
-            effort_style: None,
-        },
-    )
-    .unwrap();
+    let id = save_openai_connection();
     let (_, editor) = app.add_window(WindowStyle::NotStealFocus, |ctx| {
         CustomEndpointModal::new(None, None, ctx)
     });
+    open_on_saved_connection(app, &editor, &id);
+    (editor, id)
+}
+
+/// Fill `editor` in as the AI page does for the connection [`save_openai_connection`]
+/// added.
+fn open_on_saved_connection(
+    app: &mut App,
+    editor: &uncaged_ui::ViewHandle<CustomEndpointModal>,
+    id: &str,
+) {
     let endpoint = CustomEndpoint {
         name: "OpenAI".into(),
         url: "https://api.openai.com/v1".into(),
@@ -233,7 +253,8 @@ fn editor_on_saved_connection(
             EffortContext {
                 preset: "openai".into(),
                 wire: "openai_compatible".into(),
-                connection_id: Some(id.clone()),
+                connection_id: Some(id.to_string()),
+                ..Default::default()
             },
             Some("high".into()),
             &[],
@@ -241,7 +262,6 @@ fn editor_on_saved_connection(
             ctx,
         );
     });
-    (editor, id)
 }
 
 /// GH100 invariant 15 and success 5s: inspecting another model, from inside the
@@ -486,5 +506,708 @@ fn try_again_clears_the_rejection_it_was_shown_under() {
         // A key whose record is gone changes nothing.
         crate::uncaged::try_again(&id, "gpt-5", &keys[4]).unwrap();
         assert_eq!(crate::uncaged::model_effort(&id, "gpt-5").notes.len(), 7);
+    });
+}
+
+fn type_limits(
+    app: &mut App,
+    editor: &uncaged_ui::ViewHandle<CustomEndpointModal>,
+    window: &str,
+    output: &str,
+) {
+    let (window_editor, output_editor) = editor.read(app, |editor, _| {
+        (
+            editor.context_window_editor.clone(),
+            editor.max_output_editor.clone(),
+        )
+    });
+    window_editor.update(app, |field, ctx| field.set_buffer_text(window, ctx));
+    output_editor.update(app, |field, ctx| field.set_buffer_text(output, ctx));
+}
+
+fn shown_limits(
+    app: &App,
+    editor: &uncaged_ui::ViewHandle<CustomEndpointModal>,
+) -> (String, String) {
+    editor.read(app, |editor, ctx| {
+        (
+            editor.context_window_editor.as_ref(ctx).buffer_text(ctx),
+            editor.max_output_editor.as_ref(ctx).buffer_text(ctx),
+        )
+    })
+}
+
+fn inspect_model(app: &mut App, editor: &uncaged_ui::ViewHandle<CustomEndpointModal>, model: &str) {
+    editor.update(app, |editor, ctx| {
+        editor.handle_action(
+            &CustomEndpointModalAction::InspectModel(model.to_string()),
+            ctx,
+        )
+    });
+}
+
+/// Every event the editor emits from here on.
+fn saved_events(
+    app: &mut App,
+    editor: &uncaged_ui::ViewHandle<CustomEndpointModal>,
+) -> std::rc::Rc<std::cell::RefCell<Vec<CustomEndpointModalEvent>>> {
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = events.clone();
+    app.update(|ctx| {
+        ctx.subscribe_to_view(editor, move |_, event, _| {
+            seen.borrow_mut().push(event.clone())
+        });
+    });
+    events
+}
+
+fn emitted_limits(events: &[CustomEndpointModalEvent]) -> Vec<(String, ModelLimits)> {
+    match events {
+        [CustomEndpointModalEvent::SaveEndpoint { limits, .. }
+        | CustomEndpointModalEvent::AddEndpoint { limits, .. }] => {
+            limits.clone().into_iter().collect()
+        }
+        other => panic!("expected one save, got {other:?}"),
+    }
+}
+
+/// Another model the inspector lists beside `gpt-5`.
+fn other_model(app: &App, editor: &uncaged_ui::ViewHandle<CustomEndpointModal>) -> String {
+    editor.read(app, |editor, _| {
+        editor
+            .inspectable_models
+            .iter()
+            .find(|model| *model != "gpt-5")
+            .expect("the preset lists other models")
+            .clone()
+    })
+}
+
+/// #139: limits typed for several models are kept while switching between them, and
+/// Save sends them all, and only them.
+#[test]
+fn limits_are_drafts_per_model_that_save_sends_together() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, id) = editor_on_saved_connection(&mut app);
+        let other = other_model(&app, &editor);
+        type_limits(&mut app, &editor, "400,000", "16384");
+        inspect_model(&mut app, &editor, &other);
+        assert_eq!(
+            shown_limits(&app, &editor),
+            Default::default(),
+            "each model has its own"
+        );
+        type_limits(&mut app, &editor, "", "2048");
+        inspect_model(&mut app, &editor, "gpt-5");
+        assert_eq!(
+            shown_limits(&app, &editor),
+            ("400,000".to_string(), "16384".to_string())
+        );
+        let saved = crate::uncaged::connections()
+            .into_iter()
+            .find(|conn| conn.id == id)
+            .unwrap();
+        assert!(saved.model_limits.is_empty(), "nothing is written yet");
+
+        let events = saved_events(&mut app, &editor);
+        editor.update(&mut app, |editor, ctx| editor.save(ctx));
+        let mut expected = vec![
+            (
+                "gpt-5".to_string(),
+                ModelLimits {
+                    context_window: Some(400_000),
+                    max_output: Some(16_384),
+                },
+            ),
+            (
+                other,
+                ModelLimits {
+                    context_window: None,
+                    max_output: Some(2048),
+                },
+            ),
+        ];
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(emitted_limits(&events.borrow()), expected);
+    });
+}
+
+/// #139: saved limits show again, each resets on its own, and an untouched editor
+/// changes none.
+#[test]
+fn a_saved_limit_resets_on_its_own() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, id) = editor_on_saved_connection(&mut app);
+        let saved = ModelLimits {
+            context_window: Some(400_000),
+            max_output: Some(16_384),
+        };
+        editor.update(&mut app, |editor, ctx| {
+            editor.set_effort(
+                EffortContext {
+                    preset: "openai".into(),
+                    wire: "openai_compatible".into(),
+                    connection_id: Some(id.clone()),
+                    default_max_output: 8192,
+                    model_limits: BTreeMap::from([("gpt-5".to_string(), saved)]),
+                },
+                None,
+                &[],
+                None,
+                ctx,
+            );
+        });
+        assert_eq!(
+            shown_limits(&app, &editor),
+            ("400,000".to_string(), "16,384".to_string())
+        );
+        let events = saved_events(&mut app, &editor);
+        editor.update(&mut app, |editor, ctx| editor.save(ctx));
+        assert_eq!(emitted_limits(&events.borrow()), []);
+        events.borrow_mut().clear();
+
+        editor.update(&mut app, |editor, ctx| {
+            editor.handle_action(
+                &CustomEndpointModalAction::ResetLimit(LimitField::MaxOutput),
+                ctx,
+            )
+        });
+        assert_eq!(
+            shown_limits(&app, &editor),
+            ("400,000".to_string(), String::new())
+        );
+        editor.update(&mut app, |editor, ctx| editor.save(ctx));
+        assert_eq!(
+            emitted_limits(&events.borrow()),
+            [(
+                "gpt-5".to_string(),
+                ModelLimits {
+                    max_output: None,
+                    ..saved
+                }
+            )]
+        );
+    });
+}
+
+/// #139: limits that can't work keep Save off, also while another model is shown.
+#[test]
+fn unusable_limits_keep_save_off_until_fixed() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, _) = editor_on_saved_connection(&mut app);
+        let other = other_model(&app, &editor);
+        let valid = |app: &App| editor.read(app, |editor, ctx| editor.is_valid(ctx));
+        assert!(valid(&app));
+        type_limits(&mut app, &editor, "8000", "8000");
+        assert!(!valid(&app), "no room for the conversation");
+        let error = |app: &App| editor.read(app, |editor, _| editor.limits_error());
+        assert!(error(&app).unwrap().contains("leaves no room"));
+        type_limits(&mut app, &editor, "lots", "");
+        assert!(!valid(&app), "not a number");
+        assert!(error(&app).unwrap().contains("under Per model"));
+        inspect_model(&mut app, &editor, &other);
+        assert!(!valid(&app), "still typed for gpt-5");
+        assert!(error(&app).unwrap().contains("gpt-5"));
+        editor.read(&app, |editor, _| {
+            assert_eq!(editor.invalid_limits_model.as_deref(), Some("gpt-5"));
+        });
+        let events = saved_events(&mut app, &editor);
+        editor.update(&mut app, |editor, ctx| editor.save(ctx));
+        assert!(events.borrow().is_empty());
+
+        inspect_model(&mut app, &editor, "gpt-5");
+        type_limits(&mut app, &editor, "400000", "");
+        assert!(valid(&app));
+        assert_eq!(error(&app), None);
+    });
+}
+
+/// #139: a connection that isn't saved yet has limits too, and ones typed for a model
+/// name that was then corrected are neither saved nor in the way.
+#[test]
+fn a_new_connection_has_limits_for_the_model_it_ends_up_with() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        isolated_engine();
+        let (_, editor) = app.add_window(WindowStyle::NotStealFocus, |ctx| {
+            CustomEndpointModal::new(None, None, ctx)
+        });
+        editor.update(&mut app, |editor, ctx| {
+            editor.set_effort(
+                EffortContext {
+                    preset: "custom".into(),
+                    wire: "openai_compatible".into(),
+                    default_max_output: 8192,
+                    ..Default::default()
+                },
+                None,
+                &[],
+                None,
+                ctx,
+            );
+        });
+        let name = editor.read(&app, |editor, _| {
+            assert!(editor.limit_fields.is_none(), "no model yet");
+            editor.model_rows[0].name_editor.clone()
+        });
+        for (editor_of, text) in [
+            (
+                editor.read(&app, |editor, _| editor.endpoint_name_editor.clone()),
+                "GPU",
+            ),
+            (
+                editor.read(&app, |editor, _| editor.endpoint_url_editor.clone()),
+                "http://gpu:8000/v1",
+            ),
+            (name.clone(), "qwne"),
+        ] {
+            editor_of.update(&mut app, |field, ctx| field.set_buffer_text(text, ctx));
+        }
+        type_limits(&mut app, &editor, "100", "200");
+        name.update(&mut app, |field, ctx| field.set_buffer_text("qwen", ctx));
+        assert_eq!(shown_limits(&app, &editor), Default::default());
+        assert!(editor.read(&app, |editor, ctx| editor.is_valid(ctx)));
+        type_limits(&mut app, &editor, "32768", "4096");
+
+        let events = saved_events(&mut app, &editor);
+        editor.update(&mut app, |editor, ctx| editor.save(ctx));
+        assert_eq!(
+            emitted_limits(&events.borrow()),
+            [(
+                "qwen".to_string(),
+                ModelLimits {
+                    context_window: Some(32_768),
+                    max_output: Some(4096),
+                }
+            )]
+        );
+    });
+}
+
+/// #139: a CLI agent sends its own requests, so it shows no limits, and closing the
+/// editor drops what was typed.
+#[test]
+fn a_cli_agent_has_no_limits_and_closing_drops_drafts() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, _) = editor_on_saved_connection(&mut app);
+        type_limits(&mut app, &editor, "lots", "");
+        editor.update(&mut app, |editor, ctx| editor.on_close(ctx));
+        editor.read(&app, |editor, _| {
+            assert!(editor.limit_drafts.is_empty());
+            assert!(editor.limit_fields.is_none());
+            assert!(editor.invalid_limits_model.is_none());
+        });
+        assert_eq!(shown_limits(&app, &editor), Default::default());
+
+        editor.update(&mut app, |editor, ctx| {
+            editor.set_kind(EndpointKind::Cli, ctx);
+            editor.set_effort(
+                EffortContext {
+                    preset: "codex".into(),
+                    wire: "cli".into(),
+                    ..Default::default()
+                },
+                None,
+                &[],
+                None,
+                ctx,
+            );
+        });
+        editor.read(&app, |editor, _| assert!(editor.limit_fields.is_none()));
+    });
+}
+
+/// #139: the limits lay out in every state, with the bar only while the window is known
+/// and leaves room for both parts.
+#[test]
+fn the_limits_lay_out_in_every_state() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, _) = editor_on_saved_connection(&mut app);
+        let window_id = app.read(|ctx| editor.window_id(ctx));
+        for (window, output, bar) in [
+            ("", "", None),
+            ("", "4096", None),
+            ("32768", "4096", Some(4096. / 32_768.)),
+            ("4000000000", "1", Some(0.)),
+            ("4096", "4095", Some(1.)),
+            ("4096", "4096", None),
+            ("lots", "0", None),
+        ] {
+            type_limits(&mut app, &editor, window, output);
+            let widths: Vec<f32> = app.update(|ctx| {
+                let mut updated: std::collections::HashSet<_> = editor
+                    .as_ref(ctx)
+                    .editors()
+                    .into_iter()
+                    .map(|field| field.id())
+                    .collect();
+                updated.insert(editor.id());
+                let mut presenter = Presenter::new(window_id);
+                presenter.invalidate(
+                    WindowInvalidation {
+                        updated,
+                        ..Default::default()
+                    },
+                    ctx,
+                );
+                presenter
+                    .build_scene(vec2f(INPUT_WIDTH, 2000.), 1., None, ctx)
+                    .layers()
+                    .flat_map(|layer| &layer.rects)
+                    // Another element is as high, but as wide as the editor.
+                    .filter(|rect| {
+                        rect.bounds.height() == BUDGET_BAR_HEIGHT
+                            && rect.bounds.width() < INPUT_WIDTH
+                    })
+                    .map(|rect| rect.bounds.width())
+                    .collect()
+            });
+            let context = format!("window {window:?}, output {output:?}: {widths:?}");
+            match (bar, &widths[..]) {
+                (None, []) => {}
+                (Some(share), [conversation, reply]) => {
+                    let total = INPUT_WIDTH - BUDGET_BAR_GAP;
+                    assert!((conversation + reply - total).abs() < 0.01, "{context}");
+                    let expected =
+                        (total * share).clamp(BUDGET_BAR_MIN_PART, total - BUDGET_BAR_MIN_PART);
+                    assert!((reply - expected).abs() < 0.01, "{context}");
+                }
+                _ => panic!("{context}"),
+            }
+        }
+    });
+}
+
+/// #139 review: Undo in a field nobody typed in keeps the saved limit, and after typing
+/// it goes back to that limit, not to an empty field.
+#[test]
+fn undo_never_clears_a_limit_the_editor_filled_in() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, id) = editor_on_saved_connection(&mut app);
+        let other = other_model(&app, &editor);
+        editor.update(&mut app, |editor, ctx| {
+            let saved = ModelLimits {
+                context_window: Some(400_000),
+                max_output: Some(16_384),
+            };
+            editor.set_effort(
+                EffortContext {
+                    preset: "openai".into(),
+                    wire: "openai_compatible".into(),
+                    connection_id: Some(id),
+                    default_max_output: 8192,
+                    model_limits: BTreeMap::from([("gpt-5".to_string(), saved)]),
+                },
+                None,
+                &[],
+                None,
+                ctx,
+            );
+        });
+        let saved = ("400,000".to_string(), "16,384".to_string());
+        let fields = editor.read(&app, |editor, _| {
+            [
+                editor.context_window_editor.clone(),
+                editor.max_output_editor.clone(),
+            ]
+        });
+        let undo = |app: &mut App| {
+            for field in &fields {
+                field.update(app, |field, ctx| field.undo(ctx));
+            }
+        };
+        undo(&mut app);
+        assert_eq!(shown_limits(&app, &editor), saved, "just opened");
+
+        inspect_model(&mut app, &editor, &other);
+        undo(&mut app);
+        assert_eq!(shown_limits(&app, &editor), Default::default());
+        inspect_model(&mut app, &editor, "gpt-5");
+        undo(&mut app);
+        assert_eq!(shown_limits(&app, &editor), saved, "after switching models");
+
+        type_limits(&mut app, &editor, "1", "2");
+        undo(&mut app);
+        assert_eq!(shown_limits(&app, &editor), saved, "after typing");
+        for field in [LimitField::ContextWindow, LimitField::MaxOutput] {
+            editor.update(&mut app, |editor, ctx| {
+                editor.handle_action(&CustomEndpointModalAction::ResetLimit(field), ctx)
+            });
+        }
+        assert_eq!(shown_limits(&app, &editor), Default::default());
+        undo(&mut app);
+        assert_eq!(shown_limits(&app, &editor), saved, "after Reset");
+
+        let events = saved_events(&mut app, &editor);
+        editor.update(&mut app, |editor, ctx| editor.save(ctx));
+        assert_eq!(emitted_limits(&events.borrow()), []);
+    });
+}
+
+const CLAUDE: &str = "claude-opus-5-5";
+
+/// An editor open on a saved Anthropic connection running [`CLAUDE`] at Default, with
+/// `limits` saved for it, and the connection's id.
+fn editor_on_claude(
+    app: &mut App,
+    limits: ModelLimits,
+) -> (uncaged_ui::ViewHandle<CustomEndpointModal>, String) {
+    isolated_engine();
+    let url = uncaged_engine::ANTHROPIC_DEFAULT_BASE_URL;
+    let id = uncaged_engine::add_configured_connection(
+        "anthropic",
+        uncaged_engine::ConnectionFields {
+            label: "Claude".into(),
+            base_url: url.into(),
+            model: CLAUDE.into(),
+            api_key: Some("sk-test".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .id;
+    let (_, editor) = app.add_window(WindowStyle::NotStealFocus, |ctx| {
+        CustomEndpointModal::new(None, None, ctx)
+    });
+    let endpoint = CustomEndpoint {
+        name: "Claude".into(),
+        url: url.into(),
+        api_key: String::new(),
+        models: vec![::ai::api_keys::CustomEndpointModel {
+            name: CLAUDE.into(),
+            ..Default::default()
+        }],
+    };
+    editor.update(app, |editor, ctx| {
+        editor.prefill(Some(&endpoint), Some(0), ctx);
+        editor.set_effort(
+            EffortContext {
+                preset: "anthropic".into(),
+                wire: "anthropic".into(),
+                connection_id: Some(id.clone()),
+                default_max_output: 8192,
+                model_limits: BTreeMap::from([(CLAUDE.to_string(), limits)]),
+            },
+            None,
+            &[],
+            None,
+            ctx,
+        );
+    });
+    (editor, id)
+}
+
+/// Discovery on connection `id` reports [`CLAUDE`] as adaptive, which raises its output
+/// limit to 32,000 while it thinks.
+fn report_claude_adaptive(id: &str) {
+    let mut cache = uncaged_engine::ModelCache::default();
+    let discovery = serde_json::json!({
+        "server": "https://api.anthropic.com",
+        "fetched_at": 1,
+        "models": [{
+            "id": CLAUDE,
+            "effort": {
+                "levels": ["low", "medium", "high"],
+                "thinking": { "types": ["adaptive"], "takes_effort": true },
+            },
+        }],
+    });
+    cache
+        .connections
+        .insert(id.to_string(), serde_json::from_value(discovery).unwrap());
+    std::fs::write(
+        std::env::var("UNCAGED_MODEL_CACHE").unwrap(),
+        serde_json::to_string(&cache).unwrap(),
+    )
+    .unwrap();
+}
+
+/// #139 review: an effort change alone can leave a saved window no room. Save is off
+/// then too, also while another model is shown, and Reset turns it back on.
+#[test]
+fn an_effort_change_that_leaves_no_room_keeps_save_off() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let window = ModelLimits {
+            context_window: Some(20_000),
+            max_output: None,
+        };
+        let (editor, id) = editor_on_claude(&mut app, window);
+        report_claude_adaptive(&id);
+        let valid = |app: &App| editor.read(app, |editor, ctx| editor.is_valid(ctx));
+        let select_effort = |app: &mut App, effort: Option<&str>| {
+            let action = CustomEndpointModalAction::SelectEffort(effort.map(str::to_string));
+            editor.update(app, |editor, ctx| editor.handle_action(&action, ctx));
+        };
+        select_effort(&mut app, None);
+        assert!(valid(&app));
+        select_effort(&mut app, Some("high"));
+        assert!(!valid(&app), "32,000 doesn't fit in 20,000");
+        let other = editor.read(&app, |editor, _| {
+            let mut models = editor.inspectable_models.iter();
+            models.find(|model| *model != CLAUDE).unwrap().clone()
+        });
+        inspect_model(&mut app, &editor, &other);
+        editor.read(&app, |editor, _| {
+            assert_eq!(editor.invalid_limits_model.as_deref(), Some(CLAUDE));
+        });
+        select_effort(&mut app, None);
+        assert!(valid(&app));
+
+        select_effort(&mut app, Some("high"));
+        inspect_model(&mut app, &editor, CLAUDE);
+        editor.update(&mut app, |editor, ctx| {
+            editor.handle_action(
+                &CustomEndpointModalAction::ResetLimit(LimitField::ContextWindow),
+                ctx,
+            )
+        });
+        assert!(valid(&app));
+    });
+}
+
+/// #139 review: discovery can finish between typing and Save. Limits that no longer fit
+/// stop the save, instead of being left out of it.
+#[test]
+fn save_checks_limits_against_what_discovery_just_found() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, id) = editor_on_claude(&mut app, ModelLimits::default());
+        editor.update(&mut app, |editor, ctx| {
+            editor.handle_action(
+                &CustomEndpointModalAction::SelectEffort(Some("high".into())),
+                ctx,
+            )
+        });
+        type_limits(&mut app, &editor, "30000", "4096");
+        assert!(editor.read(&app, |editor, ctx| editor.is_valid(ctx)));
+        report_claude_adaptive(&id);
+        let events = saved_events(&mut app, &editor);
+        editor.update(&mut app, |editor, ctx| editor.save(ctx));
+        assert!(events.borrow().is_empty());
+        editor.read(&app, |editor, _| {
+            assert_eq!(editor.invalid_limits_model.as_deref(), Some(CLAUDE));
+        });
+    });
+}
+
+/// #139 review: limits typed for a model name that was then corrected are dropped even
+/// when that model has saved limits, which stay as they are.
+#[test]
+fn a_corrected_model_name_leaves_its_saved_limits_alone() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, id) = editor_on_saved_connection(&mut app);
+        editor.update(&mut app, |editor, ctx| {
+            let saved = ModelLimits {
+                context_window: Some(32_768),
+                max_output: None,
+            };
+            editor.set_effort(
+                EffortContext {
+                    preset: "openai".into(),
+                    wire: "openai_compatible".into(),
+                    connection_id: Some(id),
+                    default_max_output: 8192,
+                    model_limits: BTreeMap::from([("old-model".to_string(), saved)]),
+                },
+                None,
+                &[],
+                None,
+                ctx,
+            );
+            editor.add_model(ctx);
+        });
+        let name = editor.read(&app, |editor, _| editor.model_rows[1].name_editor.clone());
+        for typed in ["lots", "65536"] {
+            name.update(&mut app, |field, ctx| {
+                field.set_buffer_text("old-model", ctx)
+            });
+            inspect_model(&mut app, &editor, "old-model");
+            type_limits(&mut app, &editor, typed, "");
+            name.update(&mut app, |field, ctx| {
+                field.set_buffer_text("new-model", ctx)
+            });
+            assert!(
+                editor.read(&app, |editor, ctx| editor.is_valid(ctx)),
+                "{typed}"
+            );
+            let events = saved_events(&mut app, &editor);
+            editor.update(&mut app, |editor, ctx| editor.save(ctx));
+            assert_eq!(emitted_limits(&events.borrow()), [], "{typed}");
+        }
+    });
+}
+
+/// #139 review: in a window too short for the editor, the fields scroll while Save stays
+/// in view, and Tab brings the next field into view.
+#[test]
+fn a_short_window_scrolls_the_fields_and_keeps_save_in_view() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let id = save_openai_connection();
+        let (window_id, modal) = app.add_window(WindowStyle::NotStealFocus, |ctx| {
+            let body = ctx.add_typed_action_view(|ctx| CustomEndpointModal::new(None, None, ctx));
+            Modal::new(Some("Edit".to_string()), body, ctx).with_body_fit_to_window()
+        });
+        let editor = modal.read(&app, |modal, _| modal.body().clone());
+        open_on_saved_connection(&mut app, &editor, &id);
+
+        // Where the app painted Save, the first field and the last one.
+        let painted = |app: &App| {
+            app.read(|ctx| {
+                let presenter = ctx.presenter(window_id).unwrap();
+                let presenter = presenter.borrow();
+                let accent: ElementFill = Appearance::as_ref(ctx).theme().accent().into();
+                let save: Vec<_> = presenter
+                    .scene()
+                    .unwrap()
+                    .layers()
+                    .flat_map(|layer| &layer.rects)
+                    .filter(|rect| rect.background == accent && rect.bounds.width() > 20.)
+                    .map(|rect| rect.bounds)
+                    .collect();
+                let [save] = save[..] else {
+                    panic!("expected one Save button, got {save:?}");
+                };
+                let editor = editor.as_ref(ctx);
+                let [name, output] =
+                    [&editor.endpoint_name_editor, &editor.max_output_editor].map(|field| {
+                        presenter
+                            .position_cache()
+                            .get_position(field_position_id(field))
+                            .unwrap()
+                    });
+                (save, name, output)
+            })
+        };
+        // The test platform's windows are 1024 by 768.
+        let window_height = 768.;
+        let (save, name, output) = painted(&app);
+        assert!(save.max_y() < window_height, "{save:?}");
+        assert!(name.max_y() < save.min_y(), "{name:?}");
+        assert!(
+            output.min_y() > window_height,
+            "too tall to fit: {output:?}"
+        );
+
+        // Shift-Tab from the first field goes to the last.
+        editor.update(&mut app, |editor, ctx| {
+            editor.focus_prev_editor(&editor.endpoint_name_editor, ctx);
+        });
+        let (save_after, name, output) = painted(&app);
+        assert_eq!(save_after, save, "the buttons don't scroll");
+        assert!(output.max_y() <= save.min_y(), "{output:?}");
+        assert!(name.max_y() < 0., "{name:?}");
+
+        editor.update(&mut app, |editor, ctx| editor.on_open(ctx));
+        let (_, name, _) = painted(&app);
+        assert!(name.min_y() > 0., "opens at the top: {name:?}");
     });
 }

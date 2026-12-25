@@ -12,6 +12,7 @@ use crate::catalog::{self, CUSTOM_PRESET_ID};
 use crate::config::{AcpEffort, ProviderConfig, UncagedConfig};
 use crate::connections::Connection;
 use crate::effort_style::EffortStyle;
+use crate::limits::ModelLimits;
 use crate::{config, connections};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -89,6 +90,7 @@ fn usable_rules() {
         effort_levels: vec![],
         effort_style: None,
         model_controls: Default::default(),
+        model_limits: Default::default(),
         needs_key: false,
         local: true,
     };
@@ -112,6 +114,7 @@ fn usable_rules() {
         effort_levels: vec![],
         effort_style: None,
         model_controls: Default::default(),
+        model_limits: Default::default(),
         needs_key: true,
         local: false,
     };
@@ -140,6 +143,7 @@ fn to_provider_maps_each_wire() {
         effort_levels: vec![],
         effort_style: None,
         model_controls: Default::default(),
+        model_limits: Default::default(),
         needs_key: true,
         local: false,
     };
@@ -172,6 +176,7 @@ fn to_provider_maps_each_wire() {
         effort_levels: vec![],
         effort_style: None,
         model_controls: Default::default(),
+        model_limits: Default::default(),
         needs_key: false,
         local: true,
     };
@@ -199,6 +204,7 @@ fn cli_connection(preset: &str, command: &str, effort: Option<&str>) -> connecti
         effort_levels: vec![],
         effort_style: None,
         model_controls: Default::default(),
+        model_limits: Default::default(),
         needs_key: false,
         local: true,
     }
@@ -785,6 +791,7 @@ fn fields(
         effort: None,
         effort_style: None,
         effort_levels: Vec::new(),
+        model_limits: Default::default(),
     }
 }
 
@@ -1299,6 +1306,7 @@ fn an_http_connection_projects_its_choice_its_levels_and_the_level_for_earlier_v
         effort_levels: vec!["high".into(), "low".into()],
         effort_style: None,
         model_controls: Default::default(),
+        model_limits: Default::default(),
         needs_key: true,
         local: false,
     };
@@ -1394,4 +1402,76 @@ fn model_controls_round_trip_and_reach_the_provider_for_the_current_model() {
             .get("model_controls")
             .is_none()
     );
+}
+
+#[test]
+fn saving_limits_changes_only_the_models_given_and_applies_to_the_next_request() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let _dir = isolate();
+    let edit = |limits: &[(&str, Option<u32>, Option<u32>)]| connections::ConnectionFields {
+        model_limits: limits
+            .iter()
+            .map(|(model, context_window, max_output)| {
+                (
+                    model.to_string(),
+                    ModelLimits {
+                        context_window: *context_window,
+                        max_output: *max_output,
+                    },
+                )
+            })
+            .collect(),
+        ..custom_fields("GPU", "http://gpu:8000/v1", "")
+    };
+    let sent = || match config::active().unwrap().provider {
+        ProviderConfig::OpenAiCompatible { max_tokens, .. } => max_tokens,
+        other => panic!("expected an OpenAI-compatible provider, got {other:?}"),
+    };
+    // A new connection takes them with its first save.
+    let id = connections::add_configured(
+        "custom",
+        edit(&[
+            (" qwen ", Some(32_768), Some(4096)),
+            ("llama", None, Some(2048)),
+        ]),
+    )
+    .unwrap()
+    .id;
+    assert_eq!(sent(), 4096);
+    connections::set_model(&id, "llama").unwrap();
+    assert_eq!(sent(), 2048, "from the next message after a model switch");
+
+    // Resetting one of a model's limits keeps its other, and the other models'.
+    connections::update(&id, edit(&[("qwen", Some(32_768), None)])).unwrap();
+    assert_eq!(sent(), 8192);
+    let saved = || connections::load().get(&id).unwrap().clone();
+    assert_eq!(
+        serde_json::to_value(saved().model_limits).unwrap(),
+        serde_json::json!({
+            "llama": {"max_output": 2048},
+            "qwen": {"context_window": 32768},
+        })
+    );
+    // Clearing both drops the entry; a save that edits none keeps the rest.
+    connections::update(&id, edit(&[("qwen", None, None)])).unwrap();
+    connections::update(&id, edit(&[])).unwrap();
+    assert_eq!(
+        saved().model_limits.into_keys().collect::<Vec<_>>(),
+        ["llama"]
+    );
+}
+
+#[test]
+fn only_openais_own_host_is_openai() {
+    for (base_url, openai) in [
+        ("https://api.openai.com/v1", true),
+        (" https://API.OpenAI.com/v1/ ", true),
+        ("https://api.openai.com.example.com/v1", false),
+        ("https://my-resource.openai.azure.com/openai/v1", false),
+        ("https://openrouter.ai/api/v1", false),
+        ("http://localhost:1234/v1", false),
+        ("", false),
+    ] {
+        assert_eq!(connections::is_openai_host(base_url), openai, "{base_url}");
+    }
 }

@@ -418,29 +418,33 @@ impl ConversationUsageView {
             );
         }
 
-        labels.push(render_label_text("Context window used", appearance));
-        let context_usage_pct = self.usage_info.context_window_usage * 100.;
-        let context_usage_str = format!("{}%", context_usage_pct.round());
-        let context_window_row = Flex::row()
-            .with_cross_axis_alignment(CrossAxisAlignment::Center)
-            .with_main_axis_size(MainAxisSize::Min)
-            .with_spacing(4.)
-            .with_child(
-                Text::new(context_usage_str, appearance.ui_font_family(), font_size)
-                    .with_color(text_color)
+        // Zero means the usage is unknown, not an empty window: the local engine doesn't
+        // report it yet (#139).
+        if self.usage_info.context_window_usage > 0. {
+            labels.push(render_label_text("Context window used", appearance));
+            let context_usage_pct = self.usage_info.context_window_usage * 100.;
+            let context_usage_str = format!("{}%", context_usage_pct.round());
+            let context_window_row = Flex::row()
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_main_axis_size(MainAxisSize::Min)
+                .with_spacing(4.)
+                .with_child(
+                    Text::new(context_usage_str, appearance.ui_font_family(), font_size)
+                        .with_color(text_color)
+                        .finish(),
+                )
+                .with_child(
+                    ConstrainedBox::new(render_context_window_usage_icon(
+                        self.usage_info.context_window_usage,
+                        theme,
+                        None,
+                    ))
+                    .with_width(font_size)
+                    .with_height(font_size)
                     .finish(),
-            )
-            .with_child(
-                ConstrainedBox::new(render_context_window_usage_icon(
-                    self.usage_info.context_window_usage,
-                    theme,
-                    None,
-                ))
-                .with_width(font_size)
-                .with_height(font_size)
-                .finish(),
-            );
-        values.push(context_window_row.finish());
+                );
+            values.push(context_window_row.finish());
+        }
 
         // Space between sections
         labels.push(

@@ -57,6 +57,10 @@ pub struct ConnectionView {
     /// How effort is sent, when the connection changed it from its preset's (an
     /// [`EffortStyleOption::key`]); `None` follows the preset.
     pub effort_style: Option<String>,
+    /// The output limit of every model without its own in `model_limits`.
+    pub default_max_output: u32,
+    /// The token limits set for single models, by model ID (#139).
+    pub model_limits: BTreeMap<String, ModelLimits>,
     /// The models of `models` that rejected the effort parameter since the last
     /// refresh; the menu marks them as not supporting effort.
     pub effort_unsupported_models: Vec<String>,
@@ -229,6 +233,16 @@ pub struct ModelEffortView {
     pub suggestions: Vec<EffortSuggestion>,
 }
 
+/// The token limits a user set for one model on one connection (#139). `None` isn't
+/// set: the window is unknown, and the output limit is the connection's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModelLimits {
+    /// The model's whole context: the conversation and the reply.
+    pub context_window: Option<u32>,
+    /// The most the model may answer with, its reasoning included.
+    pub max_output: Option<u32>,
+}
+
 /// The label for **Don't send an effort parameter**.
 pub const DONT_SEND_EFFORT_LABEL: &str = "Don't send an effort parameter";
 
@@ -311,6 +325,9 @@ pub struct ConnectionEdit {
     pub effort_levels: Vec<String>,
     /// How effort is sent (an [`EffortStyleOption::key`]); `None` follows the preset.
     pub effort_style: Option<String>,
+    /// The models whose token limits change, with both limits as they should be.
+    /// Every other model keeps its own.
+    pub model_limits: BTreeMap<String, ModelLimits>,
 }
 
 /// A way a connection can send effort, as the editor lists it (#75).
@@ -328,6 +345,7 @@ pub struct EffortStyleOption {
 // The one place the app maps a provider to its logo. The wider brand surface
 // (name, palette, the [ ❯_ ] mark) lives in `app/src/brand.rs`.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -419,8 +437,8 @@ mod imp {
 
     use super::{
         CatalogSection, ConnectionEdit, ConnectionView, DiscoveryView, EffortStyleOption,
-        EffortSubject, EffortSuggestion, EffortView, ModelEffortView, PresetView, Unsent,
-        WithheldNote, DONT_SEND_EFFORT_LABEL, DONT_SEND_REASONING_LABEL,
+        EffortSubject, EffortSuggestion, EffortView, ModelEffortView, ModelLimits, PresetView,
+        Unsent, WithheldNote, DONT_SEND_EFFORT_LABEL, DONT_SEND_REASONING_LABEL,
     };
 
     /// Connections whose models are being discovered in the background, so a burst of
@@ -524,6 +542,18 @@ mod imp {
             },
             manual_effort_levels: c.effort_levels.clone(),
             effort_style: c.effort_style.map(|style| style.key().to_string()),
+            default_max_output: c.max_tokens,
+            model_limits: c
+                .model_limits
+                .iter()
+                .map(|(model, limits)| {
+                    let limits = ModelLimits {
+                        context_window: limits.context_window,
+                        max_output: limits.max_output,
+                    };
+                    (model.clone(), limits)
+                })
+                .collect(),
             effort_unsupported_models: cache.effort_unsendable_for(c),
             discovery: DiscoveryView {
                 last_success: status.last_success,
@@ -901,6 +931,46 @@ mod imp {
         EffortView { unsent, ..view }
     }
 
+    /// The least output limit requests for `model` carry, so its thinking leaves room for
+    /// the reply; 0 when nothing raises the limit. Takes the editor's fields as they
+    /// stand, like [`effort_view`]. A connection that isn't saved yet is covered too: how
+    /// a model thinks is known per server, whichever connection found out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn output_floor(
+        connection_id: Option<&str>,
+        preset: &str,
+        wire: &str,
+        base_url: &str,
+        model: &str,
+        saved: Option<&str>,
+        manual_levels: &[String],
+        style: Option<&str>,
+    ) -> u32 {
+        // Only a saved connection has controls.
+        let controls = connection_id
+            .and_then(|id| {
+                uncaged_engine::roster()
+                    .connections
+                    .iter()
+                    .find(|conn| conn.id == id)
+                    .map(|conn| conn.controls_for(model))
+            })
+            .unwrap_or_default();
+        uncaged_engine::load_model_cache()
+            .inspect_query(&uncaged_engine::ModelQuery {
+                id: connection_id.unwrap_or_default(),
+                preset,
+                wire,
+                base_url,
+                model,
+                saved,
+                manual: manual_levels,
+                style: style.and_then(EffortStyle::from_key),
+                controls,
+            })
+            .output_floor
+    }
+
     /// The ways a connection from `preset` over `wire` can send effort, with the
     /// preset's marked. Empty for CLI agents, which take effort as their own option.
     pub fn effort_styles(preset: &str, wire: &str) -> Vec<EffortStyleOption> {
@@ -935,6 +1005,17 @@ mod imp {
             effort: edit.effort,
             effort_levels: edit.effort_levels,
             effort_style: edit.effort_style.as_deref().and_then(EffortStyle::from_key),
+            model_limits: edit
+                .model_limits
+                .into_iter()
+                .map(|(model, limits)| {
+                    let limits = uncaged_engine::ModelLimits {
+                        context_window: limits.context_window,
+                        max_output: limits.max_output,
+                    };
+                    (model, limits)
+                })
+                .collect(),
         }
     }
 
@@ -1104,6 +1185,19 @@ mod imp {
     ) -> EffortView {
         EffortView::default()
     }
+    #[allow(clippy::too_many_arguments)]
+    pub fn output_floor(
+        _connection_id: Option<&str>,
+        _preset: &str,
+        _wire: &str,
+        _base_url: &str,
+        _model: &str,
+        _saved: Option<&str>,
+        _manual_levels: &[String],
+        _style: Option<&str>,
+    ) -> u32 {
+        0
+    }
     pub fn effort_styles(_preset: &str, _wire: &str) -> Vec<EffortStyleOption> {
         Vec::new()
     }
@@ -1176,7 +1270,7 @@ mod imp {
 
 pub use imp::{
     activate, add_configured, catalog_sections, connect, connections, discover_models, discovery,
-    effort_styles, effort_view, engine_active, format_effort_levels, model_effort,
+    effort_styles, effort_view, engine_active, format_effort_levels, model_effort, output_floor,
     parse_effort_levels, preset_allows_multiple, preset_seed, refresh_models, remove, set_effort,
     set_model, set_model_control, try_again, update,
 };

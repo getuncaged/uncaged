@@ -14,7 +14,7 @@ use super::{
     Provider, ProviderEvent, StreamEnd, claude_effort, cut_off_message, error_kind, next_turn,
     replay_fallback, with_note,
 };
-use crate::claude_thinking::{ADAPTIVE_MAX_TOKENS, ClaudeEffort, ThinkingMode, raise_max_tokens};
+use crate::claude_thinking::{ClaudeEffort, ThinkingMode};
 use crate::effort::{self, ModelControls, RequestEffort, WithheldInputs};
 use crate::effort_style::EffortStyle;
 use crate::model::{AssistantPart, Conversation, NeutralMsg};
@@ -84,19 +84,10 @@ impl AnthropicProvider {
         });
         if let Some(effort) = effort {
             effort.insert_without(&mut body, &omissions.fields);
-            // Only on a model reported adaptive: with no report, adaptive is
-            // tried on every ID, and a server capping output lower would
-            // reject the raise with a 400 no shape answers.
-            if matches!(effort, ClaudeEffort::Adaptive(_))
-                && matches!(
-                    ThinkingMode::of(
-                        model_cache::claude_thinking(&self.base_url, &self.model).as_ref()
-                    ),
-                    ThinkingMode::Adaptive { .. }
-                )
-            {
-                raise_max_tokens(&mut body, ADAPTIVE_MAX_TOKENS);
-            }
+            let mode = ThinkingMode::of(
+                model_cache::claude_thinking(&self.base_url, &self.model).as_ref(),
+            );
+            body["max_tokens"] = json!(self.max_tokens.max(effort.output_floor(mode)));
         }
         body
     }

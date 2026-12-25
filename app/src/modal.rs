@@ -22,6 +22,7 @@ pub const MODAL_WIDTH: f32 = 440.;
 pub const MODAL_HEADER_HEIGHT: f32 = 70.;
 pub const MODAL_PADDING: f32 = 28.;
 pub const MODAL_BACKDROP_OPACITY: u8 = 179;
+const WINDOW_MARGIN: f32 = 35.;
 
 #[derive(Clone)]
 pub struct Modal<T> {
@@ -39,6 +40,8 @@ pub struct Modal<T> {
     offset_positioning: OffsetPositioning,
     /// Optional keystroke to display alongside the close button.
     dismiss_keystroke: Option<Keystroke>,
+    /// See [`Self::with_body_fit_to_window`].
+    fit_body_to_window: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -164,6 +167,7 @@ impl<T: View> Modal<T> {
             background_opacity: MODAL_BACKDROP_OPACITY,
             offset_positioning: Self::default_offset_positioning(),
             dismiss_keystroke: None,
+            fit_body_to_window: false,
         }
     }
 
@@ -205,6 +209,14 @@ impl<T: View> Modal<T> {
     /// Set the keystroke to display alongside the close button.
     pub fn with_dismiss_keystroke(mut self, keystroke: Keystroke) -> Self {
         self.dismiss_keystroke = Some(keystroke);
+        self
+    }
+
+    /// Limit the height by the app window instead of the styles' fixed heights: the body
+    /// gets what the header leaves. For a body that scrolls what doesn't fit; the fixed
+    /// heights don't clip one that doesn't, so its end can fall off the window.
+    pub fn with_body_fit_to_window(mut self) -> Self {
+        self.fit_body_to_window = true;
         self
     }
 
@@ -399,6 +411,9 @@ impl<T: View> Modal<T> {
                 .with_padding_right(padding.right)
                 .with_padding_bottom(padding.bottom);
         }
+        if self.fit_body_to_window {
+            return Shrinkable::new(1., container.finish()).finish();
+        }
         ConstrainedBox::new(container.finish())
             .with_max_height(self.body_styles.height.unwrap())
             .finish()
@@ -458,20 +473,23 @@ impl<T: View> View for Modal<T> {
             self.render_body()
         };
 
-        let mut modal = ConstrainedBox::new(
-            Container::new(contents)
-                .with_background(blended_colors::neutral_2(appearance.theme()))
-                .with_corner_radius(self.modal_styles.border_radius.unwrap_or_default())
-                .with_border(
-                    Border::all(self.modal_styles.border_width.unwrap())
-                        .with_border_fill(self.modal_styles.border_color.unwrap()),
-                )
-                .with_margin_top(35.)
-                .finish(),
-        )
-        .with_max_width(self.modal_styles.width.unwrap())
-        .with_max_height(self.modal_styles.height.unwrap())
-        .finish();
+        let mut container = Container::new(contents)
+            .with_background(blended_colors::neutral_2(appearance.theme()))
+            .with_corner_radius(self.modal_styles.border_radius.unwrap_or_default())
+            .with_border(
+                Border::all(self.modal_styles.border_width.unwrap())
+                    .with_border_fill(self.modal_styles.border_color.unwrap()),
+            )
+            .with_margin_top(WINDOW_MARGIN);
+        if self.fit_body_to_window {
+            container = container.with_margin_bottom(WINDOW_MARGIN);
+        }
+        let mut modal = ConstrainedBox::new(container.finish())
+            .with_max_width(self.modal_styles.width.unwrap());
+        if !self.fit_body_to_window {
+            modal = modal.with_max_height(self.modal_styles.height.unwrap());
+        }
+        let mut modal = modal.finish();
 
         if self.dismiss_on_click {
             modal = Dismiss::new(modal)

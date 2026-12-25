@@ -87,6 +87,24 @@ fn with_default_the_body_is_unchanged() {
 }
 
 #[test]
+fn openai_itself_is_sent_the_output_limit_under_its_current_name() {
+    let limits = |base_url: &str| {
+        let body = provider(base_url, "gpt-5", None).request_body(&simple_conversation(), None);
+        (
+            body.get("max_completion_tokens").cloned(),
+            body.get("max_tokens").cloned(),
+        )
+    };
+    assert_eq!(
+        limits("https://api.openai.com/v1"),
+        (Some(json!(4096)), None)
+    );
+    for base_url in ["https://openrouter.ai/api/v1", "http://localhost:1234/v1"] {
+        assert_eq!(limits(base_url), (None, Some(json!(4096))), "{base_url}");
+    }
+}
+
+#[test]
 fn a_level_is_sent_as_reasoning_effort_in_the_providers_own_name() {
     let provider = provider("https://api.openai.com/v1", "gpt-5", Some("minimal"));
     let body = provider.request_body(&simple_conversation(), effort_for(&provider).as_deref());
