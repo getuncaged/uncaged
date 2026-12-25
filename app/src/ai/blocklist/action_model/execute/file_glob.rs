@@ -232,7 +232,7 @@ async fn run_git_ls_files_command(
             command.as_str(),
             Some(target_path),
             None,
-            ExecuteCommandOptions::default(),
+            ExecuteCommandOptions::for_agent_search(),
         )
         .await?;
     let output = String::from_utf8_lossy(command_output.output()).to_string();
@@ -269,7 +269,7 @@ async fn run_find_command(
             find_command.as_str(),
             Some(target_path),
             None,
-            ExecuteCommandOptions::default(),
+            ExecuteCommandOptions::for_agent_search(),
         )
         .await?;
     let stdout = String::from_utf8_lossy(&command_output.stdout).to_string();
@@ -308,7 +308,7 @@ async fn run_powershell_get_childitem_command(
             command.as_str(),
             Some(target_path),
             None,
-            ExecuteCommandOptions::default(),
+            ExecuteCommandOptions::for_agent_search(),
         )
         .await?;
     let output = String::from_utf8_lossy(command_output.output()).to_string();

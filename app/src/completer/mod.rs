@@ -49,15 +49,26 @@ pub struct SessionContext {
 }
 
 impl SessionContext {
-    /// Lists `directory` fresh from disk and caches the results.
+    /// Refresh this context's cache. A cancelled or interrupted request
+    /// leaves any previous listing intact. A definite failure clears it.
     pub(crate) async fn refresh_directory_entries(
         &self,
         directory: TypedPathBuf,
     ) -> Arc<Vec<EngineDirEntry>> {
-        let result = Arc::new(
-            self.list_directory_entries_internal(&directory.to_path())
-                .await,
-        );
+        // A foreground command can cancel a pending SSH listing. A cancelled
+        // request says nothing about the directory, so keep the last good
+        // result or let the next completion retry a cache miss.
+        let Some(entries) = self
+            .list_directory_entries_internal(&directory.to_path())
+            .await
+        else {
+            return self
+                .cached_directory_entries
+                .get(&directory)
+                .map(|entries| entries.clone())
+                .unwrap_or_default();
+        };
+        let result = Arc::new(entries);
         self.cached_directory_entries
             .insert(directory, result.clone());
         result
@@ -66,14 +77,14 @@ impl SessionContext {
     async fn list_directory_entries_internal(
         &self,
         directory: &TypedPath<'_>,
-    ) -> Vec<EngineDirEntry> {
+    ) -> Option<Vec<EngineDirEntry>> {
         match self.session.session_type() {
             SessionType::Local => {
                 let dir = match self.session.maybe_convert_to_native_path(directory) {
                     Ok(dir) => dir,
                     Err(err) => {
                         log::warn!("Failed to convert path: {err:#}");
-                        return Vec::new();
+                        return Some(Vec::new());
                     }
                 };
                 // We intentionally use the synchronous `std::fs::read_dir`,
@@ -88,12 +99,14 @@ impl SessionContext {
                 // `async_fs::read_dir` if the directory is on a network mount,
                 // but I don't think it's worth optimizing for that case.
                 let Some(read_dir) = std::fs::read_dir(dir.as_path()).ok() else {
-                    return vec![];
+                    return Some(Vec::new());
                 };
 
-                read_dir
-                    .filter_map(|res| res.and_then(EngineDirEntry::try_from).ok())
-                    .collect::<Vec<_>>()
+                Some(
+                    read_dir
+                        .filter_map(|res| res.and_then(EngineDirEntry::try_from).ok())
+                        .collect::<Vec<_>>(),
+                )
             }
             SessionType::WarpifiedRemote => {
                 let env_vars = self
@@ -102,13 +115,8 @@ impl SessionContext {
                     .as_deref()
                     .map(|path| HashMap::from_iter([("PATH".to_string(), path.to_string())]));
 
-                let Some(ls_command) = ls_script_for_dir(directory) else {
-                    return vec![];
-                };
+                let ls_command = ls_script_for_dir(directory)?;
 
-                // The in-band command executor doesn't support executing from
-                // from an arbitrary directory, so we need to cd into the
-                // directory we want within the ls script.
                 let command_output_result = self
                     .session
                     .execute_command(
@@ -125,7 +133,7 @@ impl SessionContext {
                             "Executing `ls` on remote box returned unparsable bytes: `{:?}`",
                             AsciiDebug(command_output.output())
                         );
-                        return vec![];
+                        return None;
                     };
 
                     match command_output.status {
@@ -164,21 +172,27 @@ impl SessionContext {
                             });
                             entries.extend(files);
 
-                            entries
+                            Some(entries)
                         }
                         CommandExitStatus::Failure => {
+                            if command_output.exit_code.is_none()
+                                && self.session.is_using_in_band_command_execution()
+                            {
+                                // The PTY cancelled this request before it ran.
+                                return None;
+                            }
                             safe_warn!(
                                 safe: ("Executing `ls` on remote box failed with non-zero status code."),
                                 full: ("Executing `ls` on remote box failed with error: {}", &String::from_utf8_lossy(command_output.output()))
                             );
-                            vec![]
+                            Some(Vec::new())
                         }
                     }
                 } else {
                     log::warn!(
                         "Executing `ls` on remote box failed with error {command_output_result:?}"
                     );
-                    vec![]
+                    None
                 }
             }
         }
@@ -208,14 +222,7 @@ impl PathCompletionContext for SessionContext {
             return entries.clone();
         }
 
-        let result = self
-            .list_directory_entries_internal(&directory.to_path())
-            .await;
-
-        let result = Arc::new(result);
-        self.cached_directory_entries
-            .insert(directory, result.clone());
-        result
+        self.refresh_directory_entries(directory).await
     }
 
     fn path_separators(&self) -> PathSeparators {
@@ -254,6 +261,7 @@ impl GeneratorContext for SessionContext {
                 ExecuteCommandOptions {
                     run_command_in_same_shell_as_session: !FeatureFlag::RunGeneratorsWithCmdExe
                         .is_enabled(),
+                    ..Default::default()
                 },
             )
             .await
@@ -443,31 +451,25 @@ impl CompletionContext for EmptyCompletionContext {
 /// unusual file names (e.g.: ones including newlines).
 /// We intentionally ignore '.' and '..' here as we add those suggestions manually.
 fn ls_script_for_dir(directory: &TypedPath) -> Option<String> {
-    // We need to cd into the directory we want completions for
-    let Some(dir_str) = directory.to_str() else {
-        log::warn!("Non-unicode character found in path: `{directory:?}`");
+    let dir = directory.to_str()?;
+    // Avoid invoking interactive cd hooks. Prefix relative operands that
+    // find could parse as an option or expression and follow the root symlink
+    // only. A trailing slash also rejects non-directory roots.
+    if dir.is_empty() || dir.chars().any(char::is_control) {
         return None;
+    }
+    let prefix = if dir.starts_with(['-', '!', '(']) {
+        "./"
+    } else {
+        ""
     };
-    let escaped_dir = uncaged_util::path::ShellFamily::Posix.shell_escape(dir_str);
-
-    // Get all directories with -print0, which makes all items end in `\0` (null character)
-    // Get all files with -print0, which makes all items end in `\0`
-    // Separate the two lists with `\0`
-    // Ex: `a\0b\0\c\0\0d.txt\0e.txt\0f.txt\0`
-    // Then do the same for anything that is not a directory, and call it a 'File'.
-    let command = format!(
-        r#"
-cd {escaped_dir} && 
-find . -maxdepth 1 -type d -print0 &&
-printf '%b' '\0' &&
-find . -maxdepth 1 -not -type d -print0
-            "#
-    )
-    // Ensure all newlines are escaped, and that the command is a single line, since some
-    // in-band executors run commands a single line at a time.
-    .replace("\n", " ");
-
-    Some(command)
+    let dir = ShellFamily::Posix.shell_escape(dir);
+    let find = format!("find -H {prefix}{dir}/ -mindepth 1 -maxdepth 1");
+    // NUL delimiters preserve spaces and newlines inside entry names. The
+    // extra NUL separates directories from files, even with no directories.
+    Some(format!(
+        r"{find} -type d -print0 && printf '%b' '\0' && {find} -not -type d -print0"
+    ))
 }
 
 #[cfg(test)]

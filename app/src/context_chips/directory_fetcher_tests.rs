@@ -100,3 +100,20 @@ fn test_sort_single_item() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].name, "single");
 }
+
+#[test]
+fn directory_chip_expands_the_session_home_instead_of_the_client_home() {
+    let home = Some("/home/remote");
+    for (display, expected) in [
+        ("~", "/home/remote"),
+        ("~/project files", "/home/remote/project files"),
+        ("/tmp/~/repo", "/tmp/~/repo"),
+        ("~someone", "~someone"),
+    ] {
+        assert_eq!(
+            directory_for_session(display, home),
+            TypedPathBuf::from(expected)
+        );
+    }
+    assert_eq!(directory_for_session("~", None), TypedPathBuf::from("~"));
+}

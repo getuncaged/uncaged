@@ -7397,7 +7397,7 @@ impl Input {
                 Self::on_autosuggestion_result,
                 move |_, _| {
                     if let Some(session) = completion_session {
-                        session.cancel_active_commands();
+                        session.cancel_completion_commands();
                     }
                 },
             )
@@ -9668,7 +9668,7 @@ impl Input {
                     )
                 },
                 move |_, _| {
-                    completion_session.cancel_active_commands();
+                    completion_session.cancel_completion_commands();
                 },
             )
             .abort_handle();

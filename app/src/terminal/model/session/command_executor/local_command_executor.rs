@@ -126,6 +126,7 @@ impl LocalCommandExecutor {
                 // We have to run the command in the same shell as the session
                 // because we want to run it in a login shell.
                 run_command_in_same_shell_as_session: true,
+                ..Default::default()
             },
         )
         .await

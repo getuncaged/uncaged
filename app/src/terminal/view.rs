@@ -7551,6 +7551,14 @@ impl TerminalView {
     /// in which case completions will not work as expected.
     fn handle_control_master_error(&mut self, ctx: &mut ViewContext<Self>) {
         let active_session_id = self.active_block_session_id();
+        // Background SSH output can also come from an unrelated forwarded
+        // channel. In-band completions don't rely on ControlMaster channels.
+        if active_session_id
+            .and_then(|id| self.sessions.as_ref(ctx).get(id))
+            .is_some_and(|session| session.can_complete_without_control_master())
+        {
+            return;
+        }
         // We don't want to display the error banner a second time in a given session
         // if the user has already closed it.  When we open the banner initially, we
         // store the session ID in here, so if the stored value matches the current
