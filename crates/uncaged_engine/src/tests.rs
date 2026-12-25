@@ -1151,6 +1151,84 @@ fn a_note_names_only_what_changed_and_none_when_nothing_did() {
     );
 }
 
+/// [`context_in`], in a shell that is or isn't on a remote host.
+fn context_in_shell(pwd: &str, is_remote: bool) -> api::InputContext {
+    api::InputContext {
+        shell: Some(api::input_context::Shell {
+            name: "bash".into(),
+            is_remote,
+            ..Default::default()
+        }),
+        ..context_in(pwd, "main", "", "")
+    }
+}
+
+const REMOTE_SESSION: &str = "- Remote session: this shell is already on another host";
+const LEFT_REMOTE: &str = "- Shell commands no longer run on that other host";
+
+#[tokio::test]
+async fn a_conversation_started_over_ssh_says_so_from_the_first_request() {
+    // #147: the model has to know its commands already run on the host.
+    let mut request = follow_up_request(Vec::new(), "list the tracked files");
+    request.input.as_mut().unwrap().context = Some(context_in_shell("/srv/app", true));
+    let (_, remote) = run_fake_turn(&request, says_done()).await;
+    assert!(
+        remote.system_prompt.contains(REMOTE_SESSION),
+        "{}",
+        remote.system_prompt
+    );
+
+    // Neither a local shell nor an unknown one is described as remote.
+    for context in [
+        context_in_shell("/work/a", false),
+        context_in("/work/a", "main", "", ""),
+    ] {
+        request.input.as_mut().unwrap().context = Some(context);
+        let (_, local) = run_fake_turn(&request, says_done()).await;
+        assert!(
+            !local.system_prompt.contains("- Remote session"),
+            "{}",
+            local.system_prompt
+        );
+    }
+}
+
+#[tokio::test]
+async fn entering_and_leaving_ssh_is_said_in_the_turn_where_it_happens() {
+    let mut history = Vec::new();
+    let mut prompts = Vec::new();
+    let mut turns = Vec::new();
+    // Local, into a host, on to a second one from there, then back.
+    for (pwd, is_remote) in [
+        ("/work/a", false),
+        ("/srv/one", true),
+        ("/srv/two", true),
+        ("/work/a", false),
+    ] {
+        let mut request = follow_up_request(history.clone(), pwd);
+        request.input.as_mut().unwrap().context = Some(context_in_shell(pwd, is_remote));
+        let (actions, sent) = run_fake_turn(&request, says_done()).await;
+        apply_actions(&actions, &mut history);
+        let Some(NeutralMsg::User(turn)) = sent.messages.last() else {
+            panic!("{:#?}", sent.messages);
+        };
+        turns.push(turn.clone());
+        prompts.push(sent.system_prompt);
+    }
+
+    assert!(prompts.iter().all(|prompt| *prompt == prompts[0]));
+    assert!(!prompts[0].contains(REMOTE_SESSION), "{}", prompts[0]);
+    let said = turns
+        .iter()
+        .map(|turn| (turn.contains(REMOTE_SESSION), turn.contains(LEFT_REMOTE)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        said,
+        [(false, false), (true, false), (true, false), (false, true)],
+        "{turns:#?}"
+    );
+}
+
 #[test]
 fn a_conversation_from_before_keeps_the_new_inputs_environment() {
     // A history whose queries were saved without a context: the new input's

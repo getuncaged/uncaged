@@ -123,6 +123,7 @@ pub(crate) fn convert_input_context(context: Option<&api::InputContext>) -> Arc<
                 } else {
                     Some(shell.version.clone())
                 },
+                is_remote: shell.is_remote,
             },
         ));
     }
