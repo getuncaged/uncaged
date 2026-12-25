@@ -1,6 +1,10 @@
+use pathfinder_geometry::rect::RectF;
 use pathfinder_geometry::vector::vec2f;
+use uncaged_ui::elements::{
+    ChildAnchor, OffsetPositioning, ParentAnchor, ParentOffsetBounds, Stack,
+};
 use uncaged_ui::platform::WindowStyle;
-use uncaged_ui::{App, Presenter, WindowInvalidation};
+use uncaged_ui::{App, Event, Presenter, WindowId, WindowInvalidation};
 
 use super::*;
 use crate::terminal::input::tests::initialize_app;
@@ -1003,20 +1007,13 @@ fn editor_on_claude(
     (editor, id)
 }
 
-/// Discovery on connection `id` reports [`CLAUDE`] as adaptive, which raises its output
-/// limit to 32,000 while it thinks.
-fn report_claude_adaptive(id: &str) {
+/// Discovery on connection `id` found `models`.
+fn write_model_cache(id: &str, models: serde_json::Value) {
     let mut cache = uncaged_engine::ModelCache::default();
     let discovery = serde_json::json!({
         "server": "https://api.anthropic.com",
         "fetched_at": 1,
-        "models": [{
-            "id": CLAUDE,
-            "effort": {
-                "levels": ["low", "medium", "high"],
-                "thinking": { "types": ["adaptive"], "takes_effort": true },
-            },
-        }],
+        "models": models,
     });
     cache
         .connections
@@ -1026,6 +1023,21 @@ fn report_claude_adaptive(id: &str) {
         serde_json::to_string(&cache).unwrap(),
     )
     .unwrap();
+}
+
+/// Discovery on connection `id` reports [`CLAUDE`] as adaptive, which raises its output
+/// limit to 32,000 while it thinks.
+fn report_claude_adaptive(id: &str) {
+    write_model_cache(
+        id,
+        serde_json::json!([{
+            "id": CLAUDE,
+            "effort": {
+                "levels": ["low", "medium", "high"],
+                "thinking": { "types": ["adaptive"], "takes_effort": true },
+            },
+        }]),
+    );
 }
 
 /// #139 review: an effort change alone can leave a saved window no room. Save is off
@@ -1097,6 +1109,93 @@ fn save_checks_limits_against_what_discovery_just_found() {
     });
 }
 
+/// #155 review: the same for a saved window nobody has touched, which only the check at
+/// the start of Save can catch.
+#[test]
+fn save_checks_saved_limits_against_what_discovery_just_found() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let window = ModelLimits {
+            context_window: Some(20_000),
+            max_output: None,
+        };
+        let (editor, id) = editor_on_claude(&mut app, window);
+        editor.update(&mut app, |editor, ctx| {
+            editor.handle_action(
+                &CustomEndpointModalAction::SelectEffort(Some("high".into())),
+                ctx,
+            )
+        });
+        assert!(editor.read(&app, |editor, ctx| editor.is_valid(ctx)));
+        report_claude_adaptive(&id);
+        let events = saved_events(&mut app, &editor);
+        editor.update(&mut app, |editor, ctx| editor.save(ctx));
+        assert!(events.borrow().is_empty());
+        let error = editor.read(&app, |editor, _| editor.limits_error());
+        assert!(error.unwrap().contains("leaves no room"));
+    });
+}
+
+/// #155 review: the picker lists the models as they were when it was filled. One that
+/// discovery has dropped since can still be picked, and the fields are for it.
+#[test]
+fn picking_a_model_that_discovery_just_dropped_shows_that_model() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, id) = editor_on_claude(&mut app, ModelLimits::default());
+        write_model_cache(&id, serde_json::json!([{ "id": "claude-gone" }]));
+        editor.update(&mut app, |editor, ctx| {
+            editor.refresh_effort(ctx);
+            assert!(editor.inspectable_models.contains(&"claude-gone".into()));
+        });
+        write_model_cache(&id, serde_json::json!([]));
+        inspect_model(&mut app, &editor, "claude-gone");
+        type_limits(&mut app, &editor, "65536", "");
+        let events = saved_events(&mut app, &editor);
+        editor.update(&mut app, |editor, ctx| editor.save(ctx));
+        let limits = ModelLimits {
+            context_window: Some(65_536),
+            max_output: None,
+        };
+        assert_eq!(
+            emitted_limits(&events.borrow()),
+            [("claude-gone".to_string(), limits)]
+        );
+    });
+}
+
+/// #155 review: with two models' limits wrong, the message is about the one shown.
+#[test]
+fn the_shown_models_conflict_is_explained_before_anothers() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, _) = editor_on_saved_connection(&mut app);
+        let other = other_model(&app, &editor);
+        let error = |app: &App| editor.read(app, |editor, _| editor.limits_error().unwrap());
+        type_limits(&mut app, &editor, "lots", "");
+        inspect_model(&mut app, &editor, &other);
+        assert!(error(&app).contains("gpt-5"));
+        type_limits(&mut app, &editor, "8000", "8000");
+        assert!(error(&app).contains("leaves no room"), "{}", error(&app));
+        type_limits(&mut app, &editor, "", "");
+        assert!(error(&app).contains("gpt-5"));
+    });
+}
+
+/// #155 review: a CLI agent has no API key field, so Tab doesn't stop at it.
+#[test]
+fn a_cli_agents_tab_order_has_no_key_field() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, _) = editor_on_saved_connection(&mut app);
+        editor.update(&mut app, |editor, ctx| {
+            assert!(editor.editors().contains(&&editor.api_key_editor));
+            editor.set_kind(EndpointKind::Cli, ctx);
+            assert!(!editor.editors().contains(&&editor.api_key_editor));
+        });
+    });
+}
+
 /// #139 review: limits typed for a model name that was then corrected are dropped even
 /// when that model has saved limits, which stay as they are.
 #[test]
@@ -1145,22 +1244,121 @@ fn a_corrected_model_name_leaves_its_saved_limits_alone() {
     });
 }
 
+/// The editor's window as Settings shows it: in an overlay, which changes what covers
+/// what.
+struct InOverlay(uncaged_ui::ViewHandle<Modal<CustomEndpointModal>>);
+
+impl Entity for InOverlay {
+    type Event = ();
+}
+
+impl TypedActionView for InOverlay {
+    type Action = ();
+}
+
+impl View for InOverlay {
+    fn ui_name() -> &'static str {
+        "InOverlay"
+    }
+
+    fn render(&self, _: &AppContext) -> Box<dyn Element> {
+        let mut stack = Stack::new();
+        stack.add_positioned_overlay_child(
+            ChildView::new(&self.0).finish(),
+            OffsetPositioning::offset_from_parent(
+                vec2f(0., 0.),
+                ParentOffsetBounds::WindowByPosition,
+                ParentAnchor::Center,
+                ChildAnchor::Center,
+            ),
+        );
+        stack.finish()
+    }
+}
+
+/// The test platform's windows are 1024 by 768, too short for the editor.
+const WINDOW_HEIGHT: f32 = 768.;
+
+/// The editor open on a saved connection in a window too short for it.
+fn editor_in_short_window(
+    app: &mut App,
+) -> (WindowId, uncaged_ui::ViewHandle<CustomEndpointModal>) {
+    let id = save_openai_connection();
+    let (window_id, host) = app.add_window(WindowStyle::NotStealFocus, |ctx| {
+        InOverlay(ctx.add_typed_action_view(|ctx| {
+            let body = ctx.add_typed_action_view(|ctx| CustomEndpointModal::new(None, None, ctx));
+            Modal::new(Some("Edit".to_string()), body, ctx)
+                .with_modal_style(UiComponentStyles {
+                    width: Some(560.),
+                    ..Default::default()
+                })
+                .with_body_style(UiComponentStyles {
+                    padding: Some(Coords::uniform(24.).top(0.).right(0.)),
+                    ..Default::default()
+                })
+                .with_body_fit_to_window()
+        }))
+    });
+    let editor = host.read(app, |host, ctx| host.0.as_ref(ctx).body().clone());
+    open_on_saved_connection(app, &editor, &id);
+    editor.update(app, |editor, ctx| editor.on_open(ctx));
+    (window_id, editor)
+}
+
+/// Where the app painted `field`.
+fn painted_field(app: &App, window_id: WindowId, field: &ViewHandle<EditorView>) -> RectF {
+    app.read(|ctx| {
+        let presenter = ctx.presenter(window_id).unwrap();
+        let presenter = presenter.borrow();
+        presenter
+            .position_cache()
+            .get_position(field_position_id(field))
+            .unwrap()
+    })
+}
+
+/// Where the app painted what's above the fixed part under the fields: the scrolling
+/// area.
+fn painted_viewport(app: &App, window_id: WindowId) -> RectF {
+    app.read(|ctx| {
+        let presenter = ctx.presenter(window_id).unwrap();
+        let presenter = presenter.borrow();
+        presenter
+            .position_cache()
+            .get_position(FIELDS_POSITION_ID)
+            .unwrap()
+    })
+}
+
+/// Checks that `field` was painted whole in the scrolling area, give or take rounding.
+fn is_in_view(app: &App, window_id: WindowId, field: &ViewHandle<EditorView>) -> bool {
+    painted_viewport(app, window_id)
+        .dilate(0.5)
+        .contains_rect(painted_field(app, window_id, field))
+}
+
+fn send(app: &mut App, window_id: WindowId, event: Event) {
+    app.update(|ctx| {
+        let presenter = ctx.presenter(window_id).unwrap();
+        ctx.simulate_window_event(event, window_id, presenter);
+    });
+}
+
 /// #139 review: in a window too short for the editor, the fields scroll while Save stays
 /// in view, and Tab brings the next field into view.
 #[test]
 fn a_short_window_scrolls_the_fields_and_keeps_save_in_view() {
     App::test((), |mut app| async move {
         initialize_app(&mut app);
-        let id = save_openai_connection();
-        let (window_id, modal) = app.add_window(WindowStyle::NotStealFocus, |ctx| {
-            let body = ctx.add_typed_action_view(|ctx| CustomEndpointModal::new(None, None, ctx));
-            Modal::new(Some("Edit".to_string()), body, ctx).with_body_fit_to_window()
+        let (window_id, editor) = editor_in_short_window(&mut app);
+        let (name, window, output) = editor.read(&app, |editor, _| {
+            (
+                editor.endpoint_name_editor.clone(),
+                editor.context_window_editor.clone(),
+                editor.max_output_editor.clone(),
+            )
         });
-        let editor = modal.read(&app, |modal, _| modal.body().clone());
-        open_on_saved_connection(&mut app, &editor, &id);
-
-        // Where the app painted Save, the first field and the last one.
-        let painted = |app: &App| {
+        let save = |app: &App| {
             app.read(|ctx| {
                 let presenter = ctx.presenter(window_id).unwrap();
                 let presenter = presenter.borrow();
@@ -1176,38 +1374,279 @@ fn a_short_window_scrolls_the_fields_and_keeps_save_in_view() {
                 let [save] = save[..] else {
                     panic!("expected one Save button, got {save:?}");
                 };
-                let editor = editor.as_ref(ctx);
-                let [name, output] =
-                    [&editor.endpoint_name_editor, &editor.max_output_editor].map(|field| {
-                        presenter
-                            .position_cache()
-                            .get_position(field_position_id(field))
-                            .unwrap()
-                    });
-                (save, name, output)
+                save
             })
         };
-        // The test platform's windows are 1024 by 768.
-        let window_height = 768.;
-        let (save, name, output) = painted(&app);
-        assert!(save.max_y() < window_height, "{save:?}");
-        assert!(name.max_y() < save.min_y(), "{name:?}");
-        assert!(
-            output.min_y() > window_height,
-            "too tall to fit: {output:?}"
-        );
+        let in_view = |app: &App, field| is_in_view(app, window_id, field);
+        let save_at_top = save(&app);
+        let viewport = painted_viewport(&app, window_id);
+        assert!(save_at_top.max_y() < WINDOW_HEIGHT, "{save_at_top:?}");
+        assert!(viewport.max_y() < save_at_top.min_y(), "{viewport:?}");
+        assert!(in_view(&app, &name));
+        assert!(!in_view(&app, &output), "too tall to fit");
 
-        // Shift-Tab from the first field goes to the last.
-        editor.update(&mut app, |editor, ctx| {
-            editor.focus_prev_editor(&editor.endpoint_name_editor, ctx);
+        // Shift-Tab from the first field goes to the last, Shift-Tab again to the one
+        // before it, and Tab twice back to the first.
+        for (from, key, to) in [
+            (&name, NavigationKey::ShiftTab, &output),
+            (&output, NavigationKey::ShiftTab, &window),
+            (&window, NavigationKey::Tab, &output),
+            (&output, NavigationKey::Tab, &name),
+        ] {
+            from.update(&mut app, |_, ctx| ctx.emit(EditorEvent::Navigate(key)));
+            assert!(to.read(&app, |field, _| field.is_focused()));
+            assert!(in_view(&app, to));
+            assert_eq!(save(&app), save_at_top, "the buttons don't scroll");
+        }
+        // Enter moves on like Tab.
+        name.update(&mut app, |_, ctx| {
+            ctx.emit(EditorEvent::Navigate(NavigationKey::ShiftTab))
         });
-        let (save_after, name, output) = painted(&app);
-        assert_eq!(save_after, save, "the buttons don't scroll");
-        assert!(output.max_y() <= save.min_y(), "{output:?}");
-        assert!(name.max_y() < 0., "{name:?}");
+        assert!(!in_view(&app, &name));
+        output.update(&mut app, |_, ctx| ctx.emit(EditorEvent::Enter));
+        assert!(name.read(&app, |field, _| field.is_focused()));
+        assert!(in_view(&app, &name));
 
+        name.update(&mut app, |_, ctx| {
+            ctx.emit(EditorEvent::Navigate(NavigationKey::ShiftTab))
+        });
+        assert!(!in_view(&app, &name));
         editor.update(&mut app, |editor, ctx| editor.on_open(ctx));
-        let (_, name, _) = painted(&app);
-        assert!(name.min_y() > 0., "opens at the top: {name:?}");
+        assert!(in_view(&app, &name), "opens at the top");
+    });
+}
+
+/// #155 review: the error that typing brings up takes room from the fields. The one
+/// being typed in stays in view, so the rest of the number still reaches it.
+#[test]
+fn typing_a_window_in_a_short_window_keeps_the_field_in_view() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (window_id, editor) = editor_in_short_window(&mut app);
+        let (name, output, window) = editor.read(&app, |editor, _| {
+            (
+                editor.endpoint_name_editor.clone(),
+                editor.max_output_editor.clone(),
+                editor.context_window_editor.clone(),
+            )
+        });
+        type_limits(&mut app, &editor, "", "8192");
+        // Down to the last row of fields, so the field is at the end of the view.
+        name.update(&mut app, |_, ctx| {
+            ctx.emit(EditorEvent::Navigate(NavigationKey::ShiftTab))
+        });
+        output.update(&mut app, |_, ctx| {
+            ctx.emit(EditorEvent::Navigate(NavigationKey::ShiftTab))
+        });
+        let without_error = painted_viewport(&app, window_id);
+        for (typed, digit) in [
+            ("3", '3'),
+            ("32", '2'),
+            ("327", '7'),
+            ("3276", '6'),
+            ("32768", '8'),
+        ] {
+            send(
+                &mut app,
+                window_id,
+                Event::TypedCharacters {
+                    chars: digit.to_string(),
+                },
+            );
+            assert_eq!(shown_limits(&app, &editor).0, typed);
+            let viewport = painted_viewport(&app, window_id);
+            assert!(is_in_view(&app, window_id, &window), "{typed}");
+            if typed == "3" {
+                assert!(
+                    viewport.max_y() < without_error.max_y(),
+                    "the error is shown"
+                );
+            }
+        }
+        assert_eq!(painted_viewport(&app, window_id), without_error);
+    });
+}
+
+/// The same for an error that another field brings up: here the name of a model whose
+/// saved limits don't work.
+#[test]
+fn typing_a_model_name_in_a_short_window_keeps_the_field_in_view() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (window_id, editor) = editor_in_short_window(&mut app);
+        let name = editor.update(&mut app, |editor, ctx| {
+            let limits = ModelLimits {
+                context_window: Some(100),
+                max_output: Some(200),
+            };
+            let context = editor.effort_context.as_mut().unwrap();
+            context.model_limits.insert("qwen".into(), limits);
+            // Enough rows to put the last one at the end of the view.
+            for _ in 0..12 {
+                editor.add_model(ctx);
+            }
+            let name = editor.model_rows.last().unwrap().name_editor.clone();
+            editor.focus_field(&name, ctx);
+            name
+        });
+        for letter in ["q", "w", "e", "n"] {
+            let chars = letter.to_string();
+            send(&mut app, window_id, Event::TypedCharacters { chars });
+        }
+        editor.read(&app, |editor, ctx| {
+            assert_eq!(name.as_ref(ctx).buffer_text(ctx), "qwen");
+            assert!(editor.limits_error().is_some());
+        });
+        assert!(is_in_view(&app, window_id, &name));
+    });
+}
+
+/// #155 review: closed from a limit field, the editor still opens at the top, where the
+/// name has the focus.
+#[test]
+fn reopening_after_a_limit_field_shows_the_name() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (window_id, editor) = editor_in_short_window(&mut app);
+        let (name, window, output) = editor.read(&app, |editor, _| {
+            (
+                editor.endpoint_name_editor.clone(),
+                editor.context_window_editor.clone(),
+                editor.max_output_editor.clone(),
+            )
+        });
+        let context = editor.read(&app, |editor, _| editor.effort_context.clone().unwrap());
+        // Limits that fit only together, and ones that don't fit.
+        for max_output in [Some(4096), None] {
+            for field in [&window, &output] {
+                editor.update(&mut app, |editor, ctx| editor.focus_field(field, ctx));
+                editor.update(&mut app, |editor, ctx| editor.on_close(ctx));
+                // As the AI page does it, in one go.
+                app.update(|ctx| {
+                    let limits = ModelLimits {
+                        context_window: Some(8000),
+                        max_output,
+                    };
+                    let context = EffortContext {
+                        default_max_output: 8192,
+                        model_limits: BTreeMap::from([("gpt-5".to_string(), limits)]),
+                        ..context.clone()
+                    };
+                    editor.update(ctx, |editor, ctx| {
+                        editor.set_effort(context, None, &[], None, ctx)
+                    });
+                    editor.update(ctx, |editor, ctx| editor.on_open(ctx));
+                });
+                assert!(name.read(&app, |field, _| field.is_focused()));
+                assert!(is_in_view(&app, window_id, &name), "{max_output:?}");
+            }
+        }
+    });
+}
+
+/// #155 review: a refresh can drop the model being edited. What's typed or picked next
+/// was meant for it, not for the model shown in its place.
+#[test]
+fn a_refresh_that_drops_the_shown_model_ends_the_edit() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, id) = editor_on_claude(&mut app, ModelLimits::default());
+        let (output, control) = editor.read(&app, |editor, _| {
+            (
+                editor.max_output_editor.clone(),
+                editor.effort_control_dropdown.clone(),
+            )
+        });
+        let refresh = |app: &mut App, models| {
+            write_model_cache(&id, models);
+            editor.update(app, |editor, ctx| editor.models_refreshed(ctx));
+        };
+        let both = serde_json::json!([{ "id": CLAUDE }, { "id": "claude-gone" }]);
+        let one = serde_json::json!([{ "id": CLAUDE }]);
+
+        refresh(&mut app, both.clone());
+        inspect_model(&mut app, &editor, "claude-gone");
+        editor.update(&mut app, |editor, ctx| editor.focus_field(&output, ctx));
+        refresh(&mut app, both.clone());
+        assert!(output.read(&app, |field, _| field.is_focused()), "kept");
+        refresh(&mut app, one.clone());
+        assert!(!output.read(&app, |field, _| field.is_focused()));
+
+        refresh(&mut app, both);
+        inspect_model(&mut app, &editor, "claude-gone");
+        control.update(&mut app, |control, ctx| control.toggle_expanded(ctx));
+        refresh(&mut app, one);
+        assert!(!control.read(&app, |control, _| control.is_expanded()));
+    });
+}
+
+/// #155 review: the wheel scrolls an open menu, not the fields behind it, which would
+/// move the menu from under the pointer.
+#[test]
+fn the_wheel_scrolls_an_open_menu_and_not_the_fields() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (window_id, editor) = editor_in_short_window(&mut app);
+        // A menu too long to show whole.
+        editor.update(&mut app, |editor, ctx| {
+            for n in 0..40 {
+                editor.add_model(ctx);
+                let row = editor.model_rows.last().unwrap();
+                row.name_editor.update(ctx, |field, ctx| {
+                    field.set_buffer_text(&format!("model-{n}"), ctx)
+                });
+            }
+        });
+        let picker = editor.read(&app, |editor, _| editor.inspect_dropdown.clone());
+        let scrolled = |app: &App| editor.read(app, |editor, _| editor.scroll_state.scroll_start());
+        // Each menu item's position is saved under its label.
+        let item = |app: &App| {
+            app.read(|ctx| {
+                let presenter = ctx.presenter(window_id).unwrap();
+                let presenter = presenter.borrow();
+                presenter.position_cache().get_position("model-1").unwrap()
+            })
+        };
+        let wheel = |app: &mut App, position| {
+            send(
+                app,
+                window_id,
+                Event::ScrollWheel {
+                    position,
+                    delta: vec2f(0., -20.),
+                    precise: true,
+                    modifiers: Default::default(),
+                },
+            );
+        };
+        // Bring the picker into view.
+        let levels = editor.read(&app, |editor, _| editor.effort_levels_editor.clone());
+        editor.update(&mut app, |editor, ctx| editor.focus_field(&levels, ctx));
+        let start = scrolled(&app);
+        let beside = painted_viewport(&app, window_id).center();
+        wheel(&mut app, beside);
+        assert_eq!(scrolled(&app), start + Pixels::new(20.));
+
+        picker.update(&mut app, |picker, ctx| picker.toggle_expanded(ctx));
+        let before = item(&app);
+        wheel(&mut app, before.center());
+        assert_eq!(item(&app).min_y(), before.min_y() - 20., "the menu scrolls");
+        wheel(&mut app, vec2f(5., 5.));
+        assert_eq!(scrolled(&app), start + Pixels::new(20.));
+
+        // A click outside closes it.
+        send(
+            &mut app,
+            window_id,
+            Event::LeftMouseDown {
+                position: vec2f(5., 5.),
+                modifiers: Default::default(),
+                click_count: 1,
+                is_first_mouse: false,
+            },
+        );
+        assert!(!picker.read(&app, |picker, _| picker.is_expanded()));
+        wheel(&mut app, beside);
+        assert_eq!(scrolled(&app), start + Pixels::new(40.));
     });
 }

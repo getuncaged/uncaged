@@ -223,7 +223,7 @@ pub struct CustomEndpointModal {
     limit_drafts: BTreeMap<String, LimitText>,
     /// The two fields as they stand; `None` when they're hidden.
     limit_fields: Option<LimitFields>,
-    /// An edited model whose limits can't be saved as typed. Blocks Save.
+    /// The first listed model whose limits, typed or saved, can't work. Blocks Save.
     invalid_limits_model: Option<String>,
     /// The fields scroll when the window is too short for them.
     scroll_state: ClippedScrollStateHandle,
@@ -720,18 +720,21 @@ impl CustomEndpointModal {
     /// Effort dropdown, the effort choice or the model requests use. A dropdown is
     /// rebuilt only when it isn't the one handling the click (#98, #99):
     /// `rebuild_selector` for the model picker, `rebuild_controls` for the two controls.
+    /// The models stay those the picker lists: discovery can drop one that is then picked.
     fn resolve_inspector(
         &mut self,
         rebuild_selector: bool,
         rebuild_controls: bool,
         ctx: &mut ViewContext<Self>,
     ) {
-        // A CLI agent picks its own models and limits.
-        let models = match (&self.effort_context, self.kind) {
-            (Some(context), EndpointKind::Api) => self.inspectable_models(context, ctx),
-            (None, _) | (_, EndpointKind::Cli) => Vec::new(),
-        };
-        self.inspectable_models = models.clone();
+        if rebuild_selector {
+            // A CLI agent picks its own models and limits.
+            self.inspectable_models = match (&self.effort_context, self.kind) {
+                (Some(context), EndpointKind::Api) => self.inspectable_models(context, ctx),
+                (None, _) | (_, EndpointKind::Cli) => Vec::new(),
+            };
+        }
+        let models = self.inspectable_models.clone();
         let Some(active) = models.first().cloned() else {
             self.inspected = ModelEffortView::default();
             self.refresh_limits(ctx);
@@ -904,8 +907,17 @@ impl CustomEndpointModal {
                 });
             }
         }
+        let error = self.limits_error();
         self.limit_fields = model.and_then(|model| self.limit_fields_for(&model, ctx));
         self.invalid_limits_model = self.first_invalid_limits(ctx);
+        // The error takes its room from the fields, which can push the one being typed in
+        // out of view, where typing doesn't reach it.
+        if self.limits_error() != error {
+            let editors = self.editors();
+            if let Some(editor) = editors.into_iter().find(|editor| editor.is_focused(ctx)) {
+                self.scroll_to_field(editor);
+            }
+        }
         ctx.notify();
     }
 
@@ -1073,15 +1085,38 @@ impl CustomEndpointModal {
             if let Ok(Err(err)) = result {
                 log::info!("Uncaged: couldn't refresh models: {err}");
             }
-            me.refreshing_models = false;
-            // The editor may have moved to another connection meanwhile; show its state.
-            me.discovery = me
-                .refreshable_connection()
-                .map(crate::uncaged::discovery)
-                .unwrap_or_default();
-            me.refresh_effort(ctx);
-            ctx.notify();
+            me.models_refreshed(ctx);
         });
+        ctx.notify();
+    }
+
+    /// Show what **Refresh models** found.
+    fn models_refreshed(&mut self, ctx: &mut ViewContext<Self>) {
+        self.refreshing_models = false;
+        // The editor may have moved to another connection meanwhile; show its state.
+        self.discovery = self
+            .refreshable_connection()
+            .map(crate::uncaged::discovery)
+            .unwrap_or_default();
+        let shown = self.inspected.model.clone();
+        self.refresh_effort(ctx);
+        if self.inspected.model != shown {
+            // What's being typed or picked is for a model that's gone, not for the one
+            // now shown in its place.
+            for dropdown in [
+                &self.inspect_dropdown,
+                &self.effort_control_dropdown,
+                &self.reasoning_control_dropdown,
+            ] {
+                dropdown.update(ctx, |dropdown, ctx| dropdown.close(ctx));
+            }
+            if [&self.context_window_editor, &self.max_output_editor]
+                .iter()
+                .any(|editor| editor.is_focused(ctx))
+            {
+                ctx.focus_self();
+            }
+        }
         ctx.notify();
     }
 
@@ -1410,21 +1445,20 @@ impl CustomEndpointModal {
         }
     }
 
-    /// Why the token limits keep Save off, if they do.
+    /// Why the token limits keep Save off, if they do: the shown model's reason first,
+    /// since its fields are the ones marked.
     fn limits_error(&self) -> Option<String> {
         let model = self.invalid_limits_model.as_ref()?;
-        if *model != self.inspected.model {
-            return Some(format!(
-                "The token limits for {model} need fixing before you can save. Choose it under \
-                 Per model."
-            ));
-        }
-        let conflict = self.limit_fields.as_ref().and_then(LimitFields::conflict);
-        Some(
-            conflict.unwrap_or_else(|| {
+        let shown = self.limit_fields.as_ref();
+        if let Some(fields) = shown.filter(|fields| fields.limits().is_none()) {
+            return Some(fields.conflict().unwrap_or_else(|| {
                 "Fix the token limits under Per model before you save.".to_string()
-            }),
-        )
+            }));
+        }
+        Some(format!(
+            "The token limits for {model} need fixing before you can save. Choose it under Per \
+             model."
+        ))
     }
 
     /// A text field, whose position is kept so [`Self::focus_field`] can scroll to it.
@@ -1579,8 +1613,8 @@ impl CustomEndpointModal {
 
     pub fn on_open(&mut self, ctx: &mut ViewContext<Self>) {
         self.scroll_state.scroll_to(Pixels::zero());
-        ctx.focus(&self.endpoint_name_editor);
-        ctx.notify();
+        // Also replaces a scroll to the field that had the focus before.
+        self.focus_field(&self.endpoint_name_editor, ctx);
     }
 
     pub fn on_close(&mut self, ctx: &mut ViewContext<Self>) {
@@ -1765,11 +1799,12 @@ impl CustomEndpointModal {
 
     /// The fields in Tab order.
     fn editors(&self) -> Vec<&ViewHandle<EditorView>> {
-        let mut editors: Vec<&ViewHandle<EditorView>> = vec![
-            &self.endpoint_name_editor,
-            &self.endpoint_url_editor,
-            &self.api_key_editor,
-        ];
+        let mut editors: Vec<&ViewHandle<EditorView>> =
+            vec![&self.endpoint_name_editor, &self.endpoint_url_editor];
+        // A CLI agent has no key field.
+        if self.kind == EndpointKind::Api {
+            editors.push(&self.api_key_editor);
+        }
         for row in &self.model_rows {
             editors.push(&row.name_editor);
             editors.push(&row.alias_editor);
@@ -1787,11 +1822,16 @@ impl CustomEndpointModal {
     /// Focus `editor`, scrolling it into view.
     fn focus_field(&self, editor: &ViewHandle<EditorView>, ctx: &mut ViewContext<Self>) {
         ctx.focus(editor);
+        self.scroll_to_field(editor);
+        ctx.notify();
+    }
+
+    /// Scroll `editor` into view when the fields are next painted.
+    fn scroll_to_field(&self, editor: &ViewHandle<EditorView>) {
         self.scroll_state.scroll_to_position(ScrollTarget {
             position_id: field_position_id(editor),
             mode: ScrollToPositionMode::FullyIntoView,
         });
-        ctx.notify();
     }
 
     fn focus_next_editor(&self, current: &ViewHandle<EditorView>, ctx: &mut ViewContext<Self>) {
@@ -2288,6 +2328,13 @@ impl View for CustomEndpointModal {
             }
         }
 
+        let dropdowns = [
+            self.effort_dropdown.clone(),
+            self.effort_style_dropdown.clone(),
+            self.inspect_dropdown.clone(),
+            self.effort_control_dropdown.clone(),
+            self.reasoning_control_dropdown.clone(),
+        ];
         let fields = ClippedScrollable::vertical(
             self.scroll_state.clone(),
             Container::new(column.finish())
@@ -2301,6 +2348,11 @@ impl View for CustomEndpointModal {
         .with_overlayed_scrollbar()
         .with_padding_start(0.)
         .with_padding_end(4.)
+        .with_wheel_blocked_while(move |app| {
+            dropdowns
+                .iter()
+                .any(|dropdown| dropdown.as_ref(app).is_expanded())
+        })
         .finish();
 
         // What stays in view under the fields: why the limits keep Save off, and the
@@ -2367,7 +2419,10 @@ impl View for CustomEndpointModal {
         footer.add_child(buttons_row.finish());
 
         Flex::column()
-            .with_child(Shrinkable::new(1., fields).finish())
+            .with_child(
+                Shrinkable::new(1., SavePosition::new(fields, FIELDS_POSITION_ID).finish())
+                    .finish(),
+            )
             .with_child(
                 Container::new(footer.finish())
                     .with_padding_top(16.)
@@ -2377,6 +2432,9 @@ impl View for CustomEndpointModal {
             .finish()
     }
 }
+
+/// Where the scrolling part, the fields, was painted.
+const FIELDS_POSITION_ID: &str = "connection_editor_fields";
 
 /// Where `editor`'s field was painted, to scroll to it.
 fn field_position_id(editor: &ViewHandle<EditorView>) -> String {

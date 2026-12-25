@@ -128,6 +128,9 @@ impl ScrollbarWidth {
     }
 }
 
+/// See [`Scrollable::with_wheel_blocked_while`].
+type WheelBlocked = Box<dyn Fn(&AppContext) -> bool>;
+
 /// A generic element to handle scrolling of an underlying element.
 /// Delegates to the underlying child element to update child-specific
 /// scrolling parameters.
@@ -178,6 +181,9 @@ pub struct Scrollable {
     // The scrollbar is the runway for the draggable scrollbar. By default the scollbox renders to
     // the side of the child element. This setting makes the scrollbar render over the child instead.
     overlayed_scrollbar: bool,
+
+    /// See [`Self::with_wheel_blocked_while`].
+    wheel_blocked: Option<WheelBlocked>,
 }
 
 impl Scrollable {
@@ -210,6 +216,7 @@ impl Scrollable {
             padding_after_scrollbar: RIGHT_PADDING,
             child_max_z_index: None,
             overlayed_scrollbar: false,
+            wheel_blocked: None,
         }
     }
 
@@ -269,6 +276,17 @@ impl Scrollable {
 
     pub fn with_overlayed_scrollbar(mut self) -> Self {
         self.overlayed_scrollbar = true;
+        self
+    }
+
+    /// Leave the wheel to the child while `blocked`. For a scrollable that is itself in an
+    /// overlay and has dropdowns in it: `child_max_z_index` then includes their open
+    /// menus, so a menu doesn't count as covering the scrollable and both would scroll.
+    pub fn with_wheel_blocked_while(
+        mut self,
+        blocked: impl Fn(&AppContext) -> bool + 'static,
+    ) -> Self {
+        self.wheel_blocked = Some(Box::new(blocked));
         self
     }
 
@@ -657,7 +675,12 @@ impl Element for Scrollable {
                 precise,
                 modifiers: ModifiersState { ctrl: false, .. },
             } => {
-                if !self.child.should_handle_scroll_wheel() {
+                if !self.child.should_handle_scroll_wheel()
+                    || self
+                        .wheel_blocked
+                        .as_ref()
+                        .is_some_and(|blocked| blocked(app))
+                {
                     return handled;
                 }
 
