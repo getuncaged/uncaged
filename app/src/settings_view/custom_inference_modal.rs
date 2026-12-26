@@ -19,7 +19,9 @@ use uncaged_ui::{
 };
 use url::Url;
 
-use super::token_limits::{format_tokens, Budget, LimitFields, LimitNote, LimitText};
+use super::token_limits::{
+    format_tokens, Budget, DefaultOutput, LimitFields, LimitNote, LimitText,
+};
 use crate::appearance::{Appearance, AppearanceEvent};
 use crate::editor::{
     EditorView, Event as EditorEvent, PropagateAndNoOpNavigationKeys, SingleLineEditorOptions,
@@ -62,6 +64,8 @@ pub enum CustomEndpointModalEvent {
         api_key: String,
         models: Vec<(String, Option<String>, Option<String>)>,
         effort: EffortChoice,
+        /// The output limit of every model without its own. `None` for a CLI agent.
+        default_max_output: Option<u32>,
         /// The models whose token limits were edited, with both limits as they should be.
         limits: BTreeMap<String, ModelLimits>,
     },
@@ -72,6 +76,8 @@ pub enum CustomEndpointModalEvent {
         api_key: String,
         models: Vec<(String, Option<String>, Option<String>)>,
         effort: EffortChoice,
+        /// The output limit of every model without its own. `None` for a CLI agent.
+        default_max_output: Option<u32>,
         /// The models whose token limits were edited, with both limits as they should be.
         limits: BTreeMap<String, ModelLimits>,
     },
@@ -109,9 +115,10 @@ pub struct EffortContext {
     pub model_limits: BTreeMap<String, ModelLimits>,
 }
 
-/// One of a model's two token limits.
+/// One of the token limit fields: the connection's, or one of the inspected model's two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitField {
+    DefaultOutput,
     ContextWindow,
     MaxOutput,
 }
@@ -141,7 +148,7 @@ pub enum CustomEndpointModalAction {
     TryAgain(String),
     /// Take a **Don't send** suggestion for the inspected model.
     ApplySuggestion(EffortSubject),
-    /// Clear one of the inspected model's token limits. Saved with the other fields.
+    /// Clear one of the token limit fields. Saved with the other fields.
     ResetLimit(LimitField),
 }
 
@@ -213,6 +220,10 @@ pub struct CustomEndpointModal {
     /// The inspected model's levels, controls, notes and suggestions. Its `model` is
     /// empty when the inspector is hidden.
     inspected: ModelEffortView,
+    /// The connection's **Default maximum output**.
+    default_output_editor: ViewHandle<EditorView>,
+    /// The output limit a new connection starts with, used while that field is empty.
+    standard_output: u32,
     /// The inspected model's **Context window** and **Maximum output**.
     context_window_editor: ViewHandle<EditorView>,
     max_output_editor: ViewHandle<EditorView>,
@@ -225,8 +236,11 @@ pub struct CustomEndpointModal {
     limit_fields: Option<LimitFields>,
     /// The first listed model whose limits, typed or saved, can't work. Blocks Save.
     invalid_limits_model: Option<String>,
+    /// The [`Self::limits_error`] as of the last [`Self::refresh_limits`].
+    shown_limits_error: Option<String>,
     /// The fields scroll when the window is too short for them.
     scroll_state: ClippedScrollStateHandle,
+    reset_default_output_mouse_state: MouseStateHandle,
     reset_window_mouse_state: MouseStateHandle,
     reset_output_mouse_state: MouseStateHandle,
     try_again_mouse_states: Vec<MouseStateHandle>,
@@ -406,7 +420,7 @@ impl CustomEndpointModal {
         ctx.subscribe_to_view(&effort_levels_editor, |me, editor, event, ctx| {
             me.handle_effort_levels_event(&editor, event, ctx);
         });
-        let [context_window_editor, max_output_editor] = [(), ()].map(|()| {
+        let [default_output_editor, context_window_editor, max_output_editor] = [(); 3].map(|()| {
             let limit_text_colors = text_colors.clone();
             let editor = ctx.add_typed_action_view(move |ctx| {
                 let options = SingleLineEditorOptions {
@@ -426,9 +440,16 @@ impl CustomEndpointModal {
             });
             editor
         });
-        context_window_editor.update(ctx, |editor, ctx| {
-            editor.set_placeholder_text("Unknown", ctx);
-        });
+        // Shows what a refresh in the background finds while the editor is open.
+        let _ = ctx.spawn_stream_local(
+            crate::uncaged::watch_connections(),
+            |me, (), ctx| {
+                if me.effort_context.is_some() {
+                    me.update_limits(ctx);
+                }
+            },
+            |_, _| {},
+        );
 
         Self {
             endpoint_name_editor,
@@ -459,13 +480,17 @@ impl CustomEndpointModal {
             inspected_model: None,
             inspectable_models: Vec::new(),
             inspected: ModelEffortView::default(),
+            default_output_editor,
+            standard_output: 0,
             context_window_editor,
             max_output_editor,
             limits_model: None,
             limit_drafts: BTreeMap::new(),
             limit_fields: None,
             invalid_limits_model: None,
+            shown_limits_error: None,
             scroll_state: Default::default(),
+            reset_default_output_mouse_state: Default::default(),
             reset_window_mouse_state: Default::default(),
             reset_output_mouse_state: Default::default(),
             try_again_mouse_states: Vec::new(),
@@ -616,6 +641,15 @@ impl CustomEndpointModal {
         ctx: &mut ViewContext<Self>,
     ) {
         self.effort_styles = crate::uncaged::effort_styles(&context.preset, &context.wire);
+        self.standard_output = crate::uncaged::preset_seed(&context.preset).default_max_output;
+        let default_output =
+            DefaultOutput::text_for(context.default_max_output, self.standard_output);
+        let standard_output = format_tokens(self.standard_output);
+        self.default_output_editor.update(ctx, |editor, ctx| {
+            editor.set_placeholder_text(standard_output, ctx);
+            // Nothing to undo, as in the two fields per model.
+            editor.system_reset_buffer_text(&default_output, ctx);
+        });
         self.discovery = context
             .connection_id
             .as_deref()
@@ -824,6 +858,12 @@ impl CustomEndpointModal {
             .into()
     }
 
+    /// The connection's **Default maximum output** as typed.
+    fn default_output(&self, ctx: &AppContext) -> DefaultOutput {
+        let text = self.default_output_editor.as_ref(ctx).buffer_text(ctx);
+        DefaultOutput::new(&text, self.standard_output)
+    }
+
     /// `model`'s limits as typed (else as saved), against what requests would send with
     /// the rest of the editor as it stands.
     fn limit_fields_for(&self, model: &str, ctx: &AppContext) -> Option<LimitFields> {
@@ -833,7 +873,7 @@ impl CustomEndpointModal {
             .get(model)
             .cloned()
             .unwrap_or_else(|| self.saved_limit_text(model));
-        let output_floor = crate::uncaged::output_floor(
+        let known = crate::uncaged::known_limits(
             context.connection_id.as_deref(),
             &context.preset,
             &context.wire,
@@ -845,11 +885,12 @@ impl CustomEndpointModal {
             ),
             self.effort_style_choice.as_deref(),
         );
-        Some(LimitFields::new(
-            &text,
-            context.default_max_output,
-            output_floor,
-        ))
+        // While the default can't be read, that's what has to be fixed, not these.
+        let default_output = self
+            .default_output(ctx)
+            .tokens()
+            .unwrap_or(context.default_max_output);
+        Some(LimitFields::new(&text, default_output, known))
     }
 
     /// The edited models Save writes: those the inspector still lists. Limits typed for a
@@ -875,9 +916,26 @@ impl CustomEndpointModal {
             .cloned()
     }
 
-    /// Show the inspected model's limits in the two fields, and check every model's that
-    /// has any.
+    /// [`Self::update_limits`] after something the user did, keeping the field being typed
+    /// in in view.
     fn refresh_limits(&mut self, ctx: &mut ViewContext<Self>) {
+        self.update_limits(ctx);
+        // The error takes its room from the fields, which can push the one being typed in
+        // out of view, where typing doesn't reach it.
+        let error = self.limits_error(ctx);
+        if self.shown_limits_error != error {
+            self.shown_limits_error = error;
+            let editors = self.editors();
+            if let Some(editor) = editors.into_iter().find(|editor| editor.is_focused(ctx)) {
+                self.scroll_to_field(editor);
+            }
+        }
+    }
+
+    /// Show the inspected model's limits in the two fields, and check every model's that
+    /// has any. Doesn't scroll: what's found in the background mustn't move the fields
+    /// while they're being read.
+    fn update_limits(&mut self, ctx: &mut ViewContext<Self>) {
         let model = Some(self.inspected.model.clone()).filter(|model| !model.is_empty());
         if self.limits_model != model {
             self.limits_model = model.clone();
@@ -900,30 +958,30 @@ impl CustomEndpointModal {
                     editor.system_reset_buffer_text(text, ctx);
                 });
             }
-            if let Some(context) = &self.effort_context {
-                let default_output = format_tokens(context.default_max_output);
+        }
+        self.limit_fields = model.and_then(|model| self.limit_fields_for(&model, ctx));
+        if let Some(fields) = self.limit_fields {
+            // What an empty field stands for.
+            let window = fields
+                .detected_window()
+                .map_or_else(|| "Unknown".to_string(), format_tokens);
+            self.context_window_editor
+                .update(ctx, |editor, ctx| editor.set_placeholder_text(window, ctx));
+            if let Some(output) = self.default_output(ctx).tokens() {
                 self.max_output_editor.update(ctx, |editor, ctx| {
-                    editor.set_placeholder_text(default_output, ctx);
+                    editor.set_placeholder_text(format_tokens(output), ctx)
                 });
             }
         }
-        let error = self.limits_error();
-        self.limit_fields = model.and_then(|model| self.limit_fields_for(&model, ctx));
         self.invalid_limits_model = self.first_invalid_limits(ctx);
-        // The error takes its room from the fields, which can push the one being typed in
-        // out of view, where typing doesn't reach it.
-        if self.limits_error() != error {
-            let editors = self.editors();
-            if let Some(editor) = editors.into_iter().find(|editor| editor.is_focused(ctx)) {
-                self.scroll_to_field(editor);
-            }
-        }
         ctx.notify();
     }
 
     /// Keep what the two fields now say as the inspected model's draft.
     fn limits_edited(&mut self, ctx: &mut ViewContext<Self>) {
         let Some(model) = self.limits_model.clone() else {
+            // Only the connection's default shows.
+            self.refresh_limits(ctx);
             return;
         };
         let text = LimitText {
@@ -940,6 +998,7 @@ impl CustomEndpointModal {
 
     fn reset_limit(&mut self, field: LimitField, ctx: &mut ViewContext<Self>) {
         let editor = match field {
+            LimitField::DefaultOutput => &self.default_output_editor,
             LimitField::ContextWindow => &self.context_window_editor,
             LimitField::MaxOutput => &self.max_output_editor,
         };
@@ -1129,7 +1188,7 @@ impl CustomEndpointModal {
         self.discovery.describe(crate::uncaged::unix_now())
     }
 
-    /// One of the inspected model's token limits: its field, and where the value comes
+    /// One of the token limits: its field, and where the value comes
     /// from, with **Reset** once it's set.
     fn render_limit(
         &self,
@@ -1141,6 +1200,10 @@ impl CustomEndpointModal {
     ) -> Box<dyn Element> {
         let theme = appearance.theme();
         let (editor, reset_mouse_state) = match field {
+            LimitField::DefaultOutput => (
+                &self.default_output_editor,
+                &self.reset_default_output_mouse_state,
+            ),
             LimitField::ContextWindow => {
                 (&self.context_window_editor, &self.reset_window_mouse_state)
             }
@@ -1447,7 +1510,10 @@ impl CustomEndpointModal {
 
     /// Why the token limits keep Save off, if they do: the shown model's reason first,
     /// since its fields are the ones marked.
-    fn limits_error(&self) -> Option<String> {
+    fn limits_error(&self, app: &AppContext) -> Option<String> {
+        if self.has_default_output() && self.default_output(app).tokens().is_none() {
+            return Some("Fix the default maximum output before you save.".to_string());
+        }
         let model = self.invalid_limits_model.as_ref()?;
         let shown = self.limit_fields.as_ref();
         if let Some(fields) = shown.filter(|fields| fields.limits().is_none()) {
@@ -1649,6 +1715,9 @@ impl CustomEndpointModal {
         self.inspectable_models = Vec::new();
         self.inspected = ModelEffortView::default();
         self.limit_drafts.clear();
+        self.default_output_editor.update(ctx, |editor, ctx| {
+            editor.clear_buffer_and_reset_undo_stack(ctx);
+        });
         // Empties the two fields.
         self.refresh_limits(ctx);
     }
@@ -1668,6 +1737,7 @@ impl CustomEndpointModal {
             editors.push(row.alias_editor.clone());
         }
         editors.push(self.effort_levels_editor.clone());
+        editors.push(self.default_output_editor.clone());
         editors.push(self.context_window_editor.clone());
         editors.push(self.max_output_editor.clone());
         for editor in editors {
@@ -1713,6 +1783,10 @@ impl CustomEndpointModal {
             ),
             style: self.effort_style_choice.clone(),
         };
+        let default_max_output = self
+            .has_default_output()
+            .then(|| self.default_output(ctx).tokens())
+            .flatten();
         let limits: Option<BTreeMap<String, ModelLimits>> = self
             .edited_limits()
             .map(|model| {
@@ -1733,6 +1807,7 @@ impl CustomEndpointModal {
                 api_key,
                 models,
                 effort,
+                default_max_output,
                 limits,
             });
         } else {
@@ -1742,6 +1817,7 @@ impl CustomEndpointModal {
                 api_key,
                 models,
                 effort,
+                default_max_output,
                 limits,
             });
         }
@@ -1779,7 +1855,7 @@ impl CustomEndpointModal {
     fn is_valid(&self, app: &AppContext) -> bool {
         let name = self.endpoint_name_editor.as_ref(app).buffer_text(app);
         let url = self.endpoint_url_editor.as_ref(app).buffer_text(app);
-        if self.invalid_limits_model.is_some() {
+        if self.limits_error(app).is_some() {
             return false;
         }
         let has_models = self.model_rows.iter().any(|row| {
@@ -1812,11 +1888,26 @@ impl CustomEndpointModal {
         if self.effort_context.is_some() {
             editors.push(&self.effort_levels_editor);
         }
+        if self.has_default_output() {
+            editors.push(&self.default_output_editor);
+        }
         if self.limit_fields.is_some() {
             editors.push(&self.context_window_editor);
             editors.push(&self.max_output_editor);
         }
         editors
+    }
+
+    /// Whether the connection has an output limit. A CLI agent keeps its own.
+    fn has_default_output(&self) -> bool {
+        self.effort_context.is_some() && self.kind == EndpointKind::Api
+    }
+
+    /// Focus the inspected model's **Context window**.
+    fn focus_context_window(&self, ctx: &mut ViewContext<Self>) {
+        if self.limit_fields.is_some() {
+            self.focus_field(&self.context_window_editor, ctx);
+        }
     }
 
     /// Focus `editor`, scrolling it into view.
@@ -2272,6 +2363,21 @@ impl View for CustomEndpointModal {
                 .with_margin_bottom(24.)
                 .finish(),
             );
+            if self.has_default_output() {
+                let note = self.default_output(app).note();
+                let has_error = note.is_error;
+                column.add_child(
+                    Container::new(self.render_limit(
+                        label("Default maximum output"),
+                        LimitField::DefaultOutput,
+                        note,
+                        has_error,
+                        appearance,
+                    ))
+                    .with_margin_bottom(24.)
+                    .finish(),
+                );
+            }
 
             // Refresh models: ask the saved connection's provider again (#76).
             if self.refreshable_connection().is_some() {
@@ -2358,7 +2464,7 @@ impl View for CustomEndpointModal {
         // What stays in view under the fields: why the limits keep Save off, and the
         // buttons.
         let mut footer = Flex::column();
-        if let Some(error) = self.limits_error() {
+        if let Some(error) = self.limits_error(app) {
             footer.add_child(Self::render_error(error, appearance));
         }
 
@@ -2630,6 +2736,15 @@ impl CustomEndpointModalViewState {
             modal.body().update(ctx, |body, ctx| {
                 body.on_open(ctx);
             });
+        });
+    }
+
+    /// Focus the **Context window** of the model in use. Call after `open`.
+    pub fn focus_context_window<T: View>(&mut self, ctx: &mut ViewContext<T>) {
+        self.state.view.update(ctx, |modal, ctx| {
+            modal
+                .body()
+                .update(ctx, |body, ctx| body.focus_context_window(ctx));
         });
     }
 

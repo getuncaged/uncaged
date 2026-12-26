@@ -1493,6 +1493,10 @@ pub struct ConversationUsageMetadata {
     pub tool_usage_metadata: ToolUsageMetadata,
     #[serde(default)]
     pub context_window_segments: Vec<ContextWindowSegment>,
+    /// The size of the last request, as its provider counted it. `None` when it didn't
+    /// say, and for conversations saved before it was kept (#139).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_input_tokens: Option<u32>,
 }
 
 impl ConversationUsageMetadata {

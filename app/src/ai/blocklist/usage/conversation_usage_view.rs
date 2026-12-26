@@ -418,8 +418,7 @@ impl ConversationUsageView {
             );
         }
 
-        // Zero means the usage is unknown, not an empty window: the local engine doesn't
-        // report it yet (#139).
+        // Zero means the usage is unknown, not an empty window.
         if self.usage_info.context_window_usage > 0. {
             labels.push(render_label_text("Context window used", appearance));
             let context_usage_pct = self.usage_info.context_window_usage * 100.;

@@ -2,6 +2,7 @@ use uncaged_core::ui::theme::{Fill, WarpTheme};
 use uncaged_core::ui::Icon;
 use uncaged_ui::Element;
 
+pub mod context;
 pub mod conversation_usage_view;
 pub mod rollup;
 
@@ -39,7 +40,7 @@ pub fn render_context_window_usage_icon(
 ) -> Box<dyn Element> {
     let icon = icon_for_context_window_usage(context_window_usage);
 
-    let fill = if context_window_usage >= 0.8 {
+    let fill = if context_window_usage >= context::LOW_SPACE_USAGE {
         Fill::Solid(theme.ansi_fg_red())
     } else {
         color_override.unwrap_or_else(|| theme.main_text_color(theme.background()))

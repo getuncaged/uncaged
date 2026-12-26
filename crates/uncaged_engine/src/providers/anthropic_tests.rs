@@ -19,7 +19,7 @@ use crate::model_cache::{self, EffortSpec, ModelInfo};
 use crate::providers::fake_server::FakeServer;
 use crate::providers::retry::Omissions;
 use crate::providers::sse::SseDecoder;
-use crate::providers::{self, Provider as _, ProviderEvent};
+use crate::providers::{self, Provider as _, ProviderEvent, replay_fallback};
 use crate::reasoning::{
     Reasoning, ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire,
 };
@@ -448,6 +448,7 @@ fn thinking_redacted_thinking_and_signatures_stream_as_reasoning() {
             name: "run_shell_command".into(),
             input: json!({ "command": "ls" }),
         },
+        ProviderEvent::Usage { input_tokens: 10 },
         ProviderEvent::Done,
     ];
     // Whole, and split at every byte (inside the multi-byte characters too).
@@ -510,7 +511,7 @@ data: {"type":"content_block_stop","index":0}
     for chunk in [sse.len(), 7, 1] {
         let events = parse(&sse, chunk);
         assert!(
-            matches!(&events[..], [ProviderEvent::Error(message)]
+            matches!(&events[..], [ProviderEvent::CutOff(message)]
                 if message.contains("output limit") && message.contains("tool call wasn't run")),
             "chunk {chunk}: {events:?}"
         );
@@ -528,7 +529,7 @@ data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta"
     );
     let events = parse(&sse, sse.len());
     assert!(
-        matches!(&events[..], [ProviderEvent::Error(message)]
+        matches!(&events[..], [ProviderEvent::CutOff(message)]
             if message.contains("tool call wasn't run")),
         "{events:?}"
     );
@@ -546,7 +547,7 @@ data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","
         matches!(&events[..], [
             ProviderEvent::ReasoningDelta(_),
             ProviderEvent::ReasoningEnd(None),
-            ProviderEvent::Error(message),
+            ProviderEvent::CutOff(message),
         ] if message.contains("output limit") && !message.contains("wasn't run")),
         "{events:?}"
     );
@@ -566,7 +567,7 @@ data: {"type":"content_block_stop","index":0}
         matches!(&events[..], [
             ProviderEvent::ReasoningDelta(_),
             ProviderEvent::ReasoningEnd(replay),
-            ProviderEvent::Error(message),
+            ProviderEvent::CutOff(message),
         ] if *replay == thinking("EqQBcut")
             && message.contains("output limit")
             && !message.contains("wasn't run")),
@@ -631,7 +632,7 @@ fn a_reply_cut_off_after_its_calls_keeps_its_thinking_and_runs_none() {
             ProviderEvent::ReasoningEnd(first),
             ProviderEvent::ReasoningDelta(_),
             ProviderEvent::ReasoningEnd(second),
-            ProviderEvent::Error(message),
+            ProviderEvent::CutOff(message),
         ] if *first == thinking("EqQBfirst")
             && *second == thinking("EqQBsecond")
             && message.contains("tool calls weren't run")),
@@ -1063,6 +1064,7 @@ fn discovered(server: &FakeServer, model: &str, types: &[&str], takes_effort: bo
                     thinking: Some(caps(types, takes_effort)),
                     ..Default::default()
                 }),
+                ..Default::default()
             }],
             1,
         )
@@ -1275,6 +1277,7 @@ async fn a_partial_report_sends_disabled_at_off_and_adaptive_at_high() {
                     thinking: Some(caps(&["adaptive", "disabled"], false)),
                     ..Default::default()
                 }),
+                ..Default::default()
             }],
             1,
         )
@@ -1759,4 +1762,87 @@ async fn renaming_a_model_changes_nothing_on_the_anthropic_wire_without_capabili
         assert!(sent[0][1].get("thinking").is_none());
         assert!(sent[0][1].get("output_config").is_none());
     }
+}
+
+// ---- the request's size, and the end of the window (#139) ----
+
+/// Events with this `message_start` usage, then a reply that stops with
+/// `stop_reason` and `message_delta`'s usage.
+fn counted(start: &str, stop_reason: &str, delta: &str) -> Vec<ProviderEvent> {
+    let sse = format!(
+        r#"data: {{"type":"message_start","message":{{"id":"m","usage":{start}}}}}
+data: {{"type":"content_block_start","index":0,"content_block":{{"type":"tool_use","id":"toolu_1","name":"run_shell_command","input":{{}}}}}}
+data: {{"type":"content_block_delta","index":0,"delta":{{"type":"input_json_delta","partial_json":"{{\"command\":\"ls\"}}"}}}}
+data: {{"type":"content_block_stop","index":0}}
+data: {{"type":"message_delta","delta":{{"stop_reason":"{stop_reason}"}},"usage":{delta}}}
+data: {{"type":"message_stop"}}
+"#
+    );
+    let events = parse(&sse, sse.len());
+    assert_eq!(events, parse(&sse, 5), "however it's split");
+    events
+}
+
+#[test]
+fn the_requests_size_includes_what_was_cached_and_comes_just_before_the_end() {
+    let start = r#"{"input_tokens":10,"cache_read_input_tokens":5000,"cache_creation_input_tokens":200,"output_tokens":1}"#;
+    let size = |input_tokens| ProviderEvent::Usage { input_tokens };
+    // `message_delta` repeats it only on newer versions, as the total.
+    for (delta, expected) in [
+        (r#"{"output_tokens":9}"#, 5210),
+        (
+            r#"{"input_tokens":12,"cache_read_input_tokens":6000,"output_tokens":9}"#,
+            6012,
+        ),
+    ] {
+        let events = counted(start, "tool_use", delta);
+        assert_eq!(
+            events,
+            [
+                shell_call("toolu_1", "ls"),
+                size(expected),
+                ProviderEvent::Done
+            ]
+        );
+    }
+    for missing in ["{}", "null", r#"{"input_tokens":0}"#] {
+        let events = counted(missing, "tool_use", "{}");
+        assert_eq!(events, [shell_call("toolu_1", "ls"), ProviderEvent::Done]);
+    }
+}
+
+#[test]
+fn a_reply_that_filled_the_window_runs_no_call_and_says_so() {
+    let start = r#"{"input_tokens":199000}"#;
+    let events = counted(start, "model_context_window_exceeded", "{}");
+    assert!(
+        matches!(&events[..], [ProviderEvent::Usage { input_tokens: 199_000 }, ProviderEvent::CutOff(message)]
+            if message.contains("context window") && message.contains("tool call wasn't run")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn the_replay_filter_leaves_out_other_models_and_dropped_blocks() {
+    let provider = provider("claude-gh139-replay", None);
+    let block = |model: &str, signature: &str| Reasoning {
+        text: "Hmm.".into(),
+        replay: ReasoningReplay {
+            origin: ReasoningOrigin::new(ReasoningWire::Anthropic, &provider.base_url, model),
+            payload: ReasoningPayload::AnthropicThinking {
+                signature: signature.into(),
+            },
+        },
+    };
+    let own = block(&provider.model, "gh139-sig");
+    assert!(provider.replay_filter()(&own));
+    assert!(!provider.replay_filter()(&block(
+        "claude-other",
+        "gh139-sig"
+    )));
+    replay_fallback::drop_blocks(
+        &provider.conversation_id,
+        vec![replay_fallback::block_id("gh139-sig")],
+    );
+    assert!(!provider.replay_filter()(&own));
 }

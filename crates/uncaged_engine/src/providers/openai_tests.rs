@@ -463,7 +463,7 @@ fn a_tool_call_cut_off_by_the_output_limit_is_not_run_and_the_reply_fails() {
     for chunk in [sse.len(), 7, 1] {
         let events = parse(deepseek(), &sse, chunk);
         assert!(
-            matches!(&events[..], [ProviderEvent::TextDelta(text), ProviderEvent::Error(message)]
+            matches!(&events[..], [ProviderEvent::TextDelta(text), ProviderEvent::CutOff(message)]
                 if text == "Writing it."
                     && message.contains("output limit")
                     && message.contains("tool call wasn't run")),
@@ -483,7 +483,7 @@ fn a_call_cut_off_before_its_arguments_is_not_run_with_empty_ones() {
     );
     let events = parse(deepseek(), &sse, sse.len());
     assert!(
-        matches!(&events[..], [ProviderEvent::Error(message)]
+        matches!(&events[..], [ProviderEvent::CutOff(message)]
             if message.contains("tool calls weren't run")),
         "{events:?}"
     );
@@ -503,7 +503,7 @@ fn a_reply_cut_off_while_reasoning_fails_after_its_reasoning() {
             ProviderEvent::ReasoningDelta(text),
             // Cut off, so it can't be sent back.
             ProviderEvent::ReasoningEnd(None),
-            ProviderEvent::Error(message),
+            ProviderEvent::CutOff(message),
         ] if text == "Let me think about"
             && message.contains("output limit")
             && !message.contains("wasn't run")),
@@ -526,7 +526,7 @@ data: {"choices":[{"index":0,"delta":{"content":"Here is the long"},"finish_reas
             ProviderEvent::ReasoningDelta(_),
             ProviderEvent::ReasoningEnd(replay),
             ProviderEvent::TextDelta(_),
-            ProviderEvent::Error(message),
+            ProviderEvent::CutOff(message),
         ] if *replay == chat_replay(deepseek(), Some(ChatTextField::ReasoningContent), Vec::new())
             && message.contains("output limit")),
         "{events:?}"
@@ -538,7 +538,7 @@ fn a_cut_off_reply_without_a_done_marker_still_fails() {
     let sse = cut_off_by_the_limit(TEXT_THEN_A_CUT_CALL).replace("data: [DONE]\n\n", "");
     let events = parse(deepseek(), &sse, sse.len());
     assert!(
-        matches!(events.last(), Some(ProviderEvent::Error(message))
+        matches!(events.last(), Some(ProviderEvent::CutOff(message))
             if message.contains("tool call wasn't run")),
         "{events:?}"
     );
@@ -886,7 +886,7 @@ async fn a_reply_cut_off_by_the_output_limit_ends_the_turn_and_is_not_sent_again
     let provider = fake_provider(&server, "cut-off-model");
     let events = run(&provider).await;
     assert!(
-        matches!(&events[..], [ProviderEvent::TextDelta(_), ProviderEvent::Error(message)]
+        matches!(&events[..], [ProviderEvent::TextDelta(_), ProviderEvent::CutOff(message)]
             if message.contains("tool call wasn't run")),
         "{events:?}"
     );
@@ -1652,6 +1652,47 @@ async fn each_dont_send_control_leaves_out_only_its_own_item() {
     assert_eq!(reasoning_content(&requests[1]), None);
 }
 
+#[tokio::test]
+async fn the_replay_filter_agrees_with_the_request() {
+    use crate::effort::{Control, ModelControls};
+    let server = FakeServer::start(vec![(200, SAYS_DONE); 3]).await;
+    let provider = fake_provider(&server, "gh139-replay");
+    let history = replaying_conversation(&provider);
+    let blocks: Vec<Reasoning> = history
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            NeutralMsg::Assistant(turn) => Some(&turn.parts),
+            NeutralMsg::User(_) | NeutralMsg::ToolResults(_) => None,
+        })
+        .flatten()
+        .filter_map(|part| match part {
+            AssistantPart::Reasoning(block) => Some(block.clone()),
+            AssistantPart::Text(_) | AssistantPart::ToolUse(_) => None,
+        })
+        .collect();
+    assert!(!blocks.is_empty());
+    let another_model = fake_provider(&server, "gh139-replay-other");
+    let dont_send = OpenAiProvider {
+        controls: ModelControls {
+            effort: Control::Auto,
+            replay: Control::DontSend,
+        },
+        ..provider.clone()
+    };
+    for (index, (provider, sent)) in [(provider, true), (another_model, false), (dont_send, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let sends_back = provider.replay_filter();
+        assert!(blocks.iter().all(|block| sends_back(block) == sent));
+        let _: Vec<_> = provider.stream(history.clone()).collect().await;
+        let request = &server.requests()[index];
+        let said = reasoning_content(request).is_some_and(|text| !text.is_empty());
+        assert_eq!(said, sent, "{index}");
+    }
+}
+
 /// A provider built from `conn` as a request would be: its saved choice, the
 /// current model's levels and its send style, with nothing discovered.
 fn from_connection(conn: &Connection) -> OpenAiProvider {
@@ -1826,4 +1867,58 @@ async fn missing_history_never_reintroduces_a_rejected_field() {
     for request in &requests[1..] {
         assert!(request["messages"][2].get("reasoning_content").is_none());
     }
+}
+
+// ---- the request's size (#139) ----
+
+#[test]
+fn a_size_sent_unasked_is_read_with_or_without_choices() {
+    let text = r#"data: {"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}],"usage":null}
+
+"#;
+    let stop = |usage: &str| {
+        format!(
+            "{text}data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]{usage}}}\n\n"
+        )
+    };
+    let usage = r#","usage":{"prompt_tokens":1234,"completion_tokens":2}"#;
+    let own_chunk = format!(
+        "{}data: {{\"choices\":[]{usage}}}\n\ndata: [DONE]\n\n",
+        stop("")
+    );
+    let hi = ProviderEvent::TextDelta("Hi".into());
+    let size = ProviderEvent::Usage { input_tokens: 1234 };
+    for sse in [stop(usage), own_chunk] {
+        for chunk in [sse.len(), 3] {
+            assert_eq!(
+                parse(deepseek(), &sse, chunk),
+                [hi.clone(), size.clone(), ProviderEvent::Done],
+                "{sse}"
+            );
+        }
+    }
+    let unsaid = stop("");
+    assert_eq!(
+        parse(deepseek(), &unsaid, unsaid.len()),
+        [hi, ProviderEvent::Done]
+    );
+}
+
+#[test]
+fn a_cut_off_reply_still_has_its_size() {
+    let sse = format!(
+        "{TEXT_THEN_A_CUT_CALL}data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"length\"}}],\"usage\":{{\"prompt_tokens\":7}}}}\n\ndata: [DONE]\n\n"
+    );
+    let events = parse(deepseek(), &sse, sse.len());
+    assert!(
+        matches!(
+            &events[..],
+            [
+                ProviderEvent::TextDelta(_),
+                ProviderEvent::Usage { input_tokens: 7 },
+                ProviderEvent::CutOff(_)
+            ]
+        ),
+        "{events:?}"
+    );
 }

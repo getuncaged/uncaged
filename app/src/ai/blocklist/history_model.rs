@@ -2166,6 +2166,7 @@ impl BlocklistAIHistoryModel {
             .ok_or(UpdateHistoryError::ConversationNotFound(conversation_id))?;
 
         let removed_exchange_ids = conversation.truncate_from_exchange(from_exchange_id, ctx)?;
+        ctx.emit(BlocklistAIHistoryEvent::ConversationUsageMetadataUpdated { conversation_id });
 
         Ok(removed_exchange_ids)
     }

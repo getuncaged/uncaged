@@ -243,6 +243,28 @@ pub struct ModelLimits {
     pub max_output: Option<u32>,
 }
 
+/// What's known about a model's token limits besides what the user set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KnownLimits {
+    /// What the provider or server reported.
+    pub reported: ModelLimits,
+    /// The least output limit requests carry, so the model's thinking leaves room for the
+    /// reply; 0 when nothing raises the limit.
+    pub output_floor: u32,
+}
+
+/// How much of its context window the model in use has for the conversation (#139).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActiveContext {
+    pub connection_id: String,
+    /// The most a conversation can take; `None` while the window isn't known.
+    pub usable_input: Option<u32>,
+    /// The part of the window held back for the reply.
+    pub reserved_output: u32,
+    /// Whether the server settles the window only when it loads the model.
+    pub loads_on_demand: bool,
+}
+
 /// The label for **Don't send an effort parameter**.
 pub const DONT_SEND_EFFORT_LABEL: &str = "Don't send an effort parameter";
 
@@ -325,6 +347,8 @@ pub struct ConnectionEdit {
     pub effort_levels: Vec<String>,
     /// How effort is sent (an [`EffortStyleOption::key`]); `None` follows the preset.
     pub effort_style: Option<String>,
+    /// The output limit of every model without its own; `None` keeps the current one.
+    pub default_max_output: Option<u32>,
     /// The models whose token limits change, with both limits as they should be.
     /// Every other model keeps its own.
     pub model_limits: BTreeMap<String, ModelLimits>,
@@ -382,8 +406,29 @@ pub fn preset_icon(preset: &str) -> Icon {
 static ROSTER_GENERATION: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_ICON_CACHE: Mutex<(u64, Option<Icon>)> = Mutex::new((u64::MAX, None));
 
-fn invalidate_active_provider_icon() {
+/// Who to tell when a connection changes. Each channel holds one message: changes that
+/// come before it's read are read together.
+static WATCHERS: Mutex<Vec<async_channel::Sender<()>>> = Mutex::new(Vec::new());
+
+/// A message after each change to the connections, their models or what's known about
+/// them, from this app. It may come from any thread.
+pub fn watch_connections() -> async_channel::Receiver<()> {
+    let (tx, rx) = async_channel::bounded(1);
+    if let Ok(mut watchers) = WATCHERS.lock() {
+        watchers.push(tx);
+    }
+    rx
+}
+
+/// Call after the change is saved.
+fn connections_changed() {
     ROSTER_GENERATION.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut watchers) = WATCHERS.lock() {
+        watchers.retain(|tx| match tx.try_send(()) {
+            Ok(()) | Err(async_channel::TrySendError::Full(())) => true,
+            Err(async_channel::TrySendError::Closed(())) => false,
+        });
+    }
 }
 
 /// The logo of the platform currently answering, for the reply avatar. `None`
@@ -436,14 +481,43 @@ mod imp {
     };
 
     use super::{
-        CatalogSection, ConnectionEdit, ConnectionView, DiscoveryView, EffortStyleOption,
-        EffortSubject, EffortSuggestion, EffortView, ModelEffortView, ModelLimits, PresetView,
-        Unsent, WithheldNote, DONT_SEND_EFFORT_LABEL, DONT_SEND_REASONING_LABEL,
+        ActiveContext, CatalogSection, ConnectionEdit, ConnectionView, DiscoveryView,
+        EffortStyleOption, EffortSubject, EffortSuggestion, EffortView, KnownLimits,
+        ModelEffortView, ModelLimits, PresetView, Unsent, WithheldNote, DONT_SEND_EFFORT_LABEL,
+        DONT_SEND_REASONING_LABEL,
     };
 
     /// Connections whose models are being discovered in the background, so a burst of
     /// saves and switches asks each provider once.
     static DISCOVERING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+    /// Connections whose loaded models' windows are being checked, likewise.
+    static CHECKING_WINDOWS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+    /// Connections whose models were discovered again since the app started, for a window
+    /// that wasn't known.
+    static REDISCOVERED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+    /// Run `work` for connection `id` on its own thread, unless it's already `running`.
+    fn in_background(
+        id: &str,
+        running: &'static Mutex<HashSet<String>>,
+        work: impl FnOnce(&str) + Send + 'static,
+    ) {
+        if !running
+            .lock()
+            .is_ok_and(|mut running| running.insert(id.to_string()))
+        {
+            return;
+        }
+        let id = id.to_string();
+        std::thread::spawn(move || {
+            work(&id);
+            if let Ok(mut running) = running.lock() {
+                running.remove(&id);
+            }
+        });
+    }
 
     /// Whether the local Uncaged engine is configured and active.
     pub fn engine_active() -> bool {
@@ -802,7 +876,10 @@ mod imp {
         } else {
             Control::Auto
         };
-        uncaged_engine::set_model_control(id, model, subject, control).map_err(|e| e.to_string())
+        let result = uncaged_engine::set_model_control(id, model, subject, control)
+            .map_err(|e| e.to_string());
+        super::connections_changed();
+        result
     }
 
     /// A rejection's identity for **Try again**: what it was rejected for and where,
@@ -837,9 +914,15 @@ mod imp {
                 })
         });
         match rejection {
-            Some(rejection) => uncaged_engine::forget_rejection(&rejection)
-                .map(|_| ())
-                .map_err(|e| e.to_string()),
+            Some(rejection) => {
+                let forgotten =
+                    uncaged_engine::forget_rejection(&rejection).map_err(|e| e.to_string())?;
+                // The effort sent can go up, and with it the space held back for the reply.
+                if forgotten {
+                    super::connections_changed();
+                }
+                Ok(())
+            }
             None => Ok(()),
         }
     }
@@ -931,12 +1014,12 @@ mod imp {
         EffortView { unsent, ..view }
     }
 
-    /// The least output limit requests for `model` carry, so its thinking leaves room for
-    /// the reply; 0 when nothing raises the limit. Takes the editor's fields as they
-    /// stand, like [`effort_view`]. A connection that isn't saved yet is covered too: how
-    /// a model thinks is known per server, whichever connection found out.
+    /// What's known about `model`'s limits. Takes the editor's fields as they stand, like
+    /// [`effort_view`]. A connection that isn't saved yet has no reported limits, but can
+    /// have an output floor: how a model thinks is known per server, whichever connection
+    /// found out.
     #[allow(clippy::too_many_arguments)]
-    pub fn output_floor(
+    pub fn known_limits(
         connection_id: Option<&str>,
         preset: &str,
         wire: &str,
@@ -945,7 +1028,7 @@ mod imp {
         saved: Option<&str>,
         manual_levels: &[String],
         style: Option<&str>,
-    ) -> u32 {
+    ) -> KnownLimits {
         // Only a saved connection has controls.
         let controls = connection_id
             .and_then(|id| {
@@ -956,7 +1039,8 @@ mod imp {
                     .map(|conn| conn.controls_for(model))
             })
             .unwrap_or_default();
-        uncaged_engine::load_model_cache()
+        let cache = uncaged_engine::load_model_cache();
+        let output_floor = cache
             .inspect_query(&uncaged_engine::ModelQuery {
                 id: connection_id.unwrap_or_default(),
                 preset,
@@ -968,7 +1052,70 @@ mod imp {
                 style: style.and_then(EffortStyle::from_key),
                 controls,
             })
-            .output_floor
+            .output_floor;
+        let reported = connection_id
+            .map(|id| cache.limits_reported(id, wire, base_url, model))
+            .unwrap_or_default();
+        KnownLimits {
+            reported: ModelLimits {
+                context_window: reported.context_window,
+                max_output: reported.max_output,
+            },
+            output_floor,
+        }
+    }
+
+    /// The space the model in use has for the conversation. `None` when it isn't a saved
+    /// connection's (one set up by hand, or by `UNCAGED_PROVIDER`), and for a CLI agent,
+    /// which keeps its own context.
+    pub fn active_context() -> Option<ActiveContext> {
+        // Tests that don't set up a connection of their own must not see the developer's.
+        #[cfg(test)]
+        std::env::var_os("UNCAGED_CONNECTIONS")?;
+        let conn = uncaged_engine::answering_connection()?;
+        if conn.wire == "cli" {
+            return None;
+        }
+        let limits = conn.limits_in(&uncaged_engine::load_model_cache(), &conn.model);
+        Some(ActiveContext {
+            connection_id: conn.id,
+            usable_input: limits.usable_input(),
+            reserved_output: limits.max_output.tokens,
+            loads_on_demand: uncaged_engine::windows_need_loading(&conn.preset),
+        })
+    }
+
+    /// Find out, in the background, how large the window of the model in use is. Call after
+    /// a reply: a server that loads models on demand has it loaded then.
+    pub fn check_window(context: &ActiveContext) {
+        // Tests don't ask real servers.
+        if cfg!(test) {
+            return;
+        }
+        // Models found before windows were read (#139) have none. Asked for once: most
+        // servers don't say.
+        let id = &context.connection_id;
+        let ask_again = context.usable_input.is_none()
+            && REDISCOVERED
+                .lock()
+                .is_ok_and(|mut asked| asked.insert(id.clone()));
+        if ask_again {
+            discover_in_background(id);
+        }
+        // Also when asking again: a discovery that was already running can have asked
+        // before the model was loaded. This one waits for it.
+        if !context.loads_on_demand {
+            return;
+        }
+        in_background(
+            id,
+            &CHECKING_WINDOWS,
+            |id| match uncaged_engine::refresh_windows(id) {
+                Ok(true) => super::connections_changed(),
+                Ok(false) => {}
+                Err(err) => log::info!("Uncaged: couldn't check the window of {id}: {err}"),
+            },
+        );
     }
 
     /// The ways a connection from `preset` over `wire` can send effort, with the
@@ -1005,6 +1152,7 @@ mod imp {
             effort: edit.effort,
             effort_levels: edit.effort_levels,
             effort_style: edit.effort_style.as_deref().and_then(EffortStyle::from_key),
+            max_tokens: edit.default_max_output,
             model_limits: edit
                 .model_limits
                 .into_iter()
@@ -1035,19 +1183,9 @@ mod imp {
     /// Discover connection `id`'s models in the background (product invariant 12): after
     /// it's saved or activated. Nothing waits for it; requests use whatever is known.
     fn discover_in_background(id: &str) {
-        if !DISCOVERING
-            .lock()
-            .is_ok_and(|mut running| running.insert(id.to_string()))
-        {
-            return;
-        }
-        let id = id.to_string();
-        std::thread::spawn(move || {
-            if let Err(err) = uncaged_engine::discover_models(&id) {
+        in_background(id, &DISCOVERING, |id| {
+            if let Err(err) = discover_models(id) {
                 log::info!("Uncaged: couldn't refresh the models of {id}: {err}");
-            }
-            if let Ok(mut running) = DISCOVERING.lock() {
-                running.remove(&id);
             }
         });
     }
@@ -1056,7 +1194,7 @@ mod imp {
     /// that preset, switch to it instead of adding a duplicate. Returns the id.
     pub fn connect(preset_id: &str) -> Result<String, String> {
         let result = uncaged_engine::connect_or_focus(preset_id).map_err(|e| e.to_string());
-        super::invalidate_active_provider_icon();
+        super::connections_changed();
         if let Ok(id) = &result {
             discover_in_background(id);
         }
@@ -1086,7 +1224,7 @@ mod imp {
         let result = uncaged_engine::add_configured_connection(preset_id, connection_fields(edit))
             .map(|added| (added.id, added.active))
             .map_err(|e| e.to_string());
-        super::invalidate_active_provider_icon();
+        super::connections_changed();
         if let Ok((id, _)) = &result {
             discover_in_background(id);
         }
@@ -1096,7 +1234,7 @@ mod imp {
     /// Make a saved connection the active one that powers Agent Mode.
     pub fn activate(id: &str) -> Result<(), String> {
         let result = uncaged_engine::set_active_connection(id).map_err(|e| e.to_string());
-        super::invalidate_active_provider_icon();
+        super::connections_changed();
         if result.is_ok() {
             discover_in_background(id);
         }
@@ -1106,7 +1244,7 @@ mod imp {
     /// Remove a saved connection.
     pub fn remove(id: &str) -> Result<(), String> {
         let result = uncaged_engine::remove_connection(id).map_err(|e| e.to_string());
-        super::invalidate_active_provider_icon();
+        super::connections_changed();
         result
     }
 
@@ -1118,7 +1256,7 @@ mod imp {
         let result = uncaged_engine::update_connection(id, connection_fields(edit))
             .map(|outcome| outcome.key_cleared)
             .map_err(|e| e.to_string());
-        super::invalidate_active_provider_icon();
+        super::connections_changed();
         if result.is_ok() {
             discover_in_background(id);
         }
@@ -1128,26 +1266,32 @@ mod imp {
     /// included, so switching back restores it).
     pub fn set_model(id: &str, model: &str) -> Result<(), String> {
         let result = uncaged_engine::set_connection_model(id, model).map_err(|e| e.to_string());
-        super::invalidate_active_provider_icon();
+        super::connections_changed();
         result
     }
     /// Set how hard the connection's model thinks: a level name, or `None` (Default),
     /// which sends nothing.
     pub fn set_effort(id: &str, effort: Option<&str>) -> Result<(), String> {
-        uncaged_engine::set_connection_effort(id, effort).map_err(|e| e.to_string())
+        let result = uncaged_engine::set_connection_effort(id, effort).map_err(|e| e.to_string());
+        super::connections_changed();
+        result
     }
     /// Ask the connection's provider which models it serves, and which effort levels they
     /// take, and record the answer in the model cache, so [`connections`] lists them. On
     /// failure the last good answer stays. Blocking: run it off the UI thread.
     pub fn discover_models(id: &str) -> Result<(), String> {
-        uncaged_engine::discover_models(id).map_err(|e| e.to_string())
+        let result = uncaged_engine::discover_models(id).map_err(|e| e.to_string());
+        super::connections_changed();
+        result
     }
 
     /// [`discover_models`], for the connection editor's **Refresh models** only: when
     /// it succeeds, what the connection's endpoint rejected is cleared too, so requests
     /// try those again. Blocking: run it off the UI thread.
     pub fn refresh_models(id: &str) -> Result<(), String> {
-        uncaged_engine::refresh_models(id).map_err(|e| e.to_string())
+        let result = uncaged_engine::refresh_models(id).map_err(|e| e.to_string());
+        super::connections_changed();
+        result
     }
 
     /// Model discovery's state for connection `id`.
@@ -1165,8 +1309,8 @@ mod imp {
 #[cfg(target_family = "wasm")]
 mod imp {
     use super::{
-        CatalogSection, ConnectionEdit, ConnectionView, DiscoveryView, EffortStyleOption,
-        EffortSubject, EffortView, ModelEffortView,
+        ActiveContext, CatalogSection, ConnectionEdit, ConnectionView, DiscoveryView,
+        EffortStyleOption, EffortSubject, EffortView, KnownLimits, ModelEffortView,
     };
 
     pub fn engine_active() -> bool {
@@ -1186,7 +1330,7 @@ mod imp {
         EffortView::default()
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn output_floor(
+    pub fn known_limits(
         _connection_id: Option<&str>,
         _preset: &str,
         _wire: &str,
@@ -1195,9 +1339,13 @@ mod imp {
         _saved: Option<&str>,
         _manual_levels: &[String],
         _style: Option<&str>,
-    ) -> u32 {
-        0
+    ) -> KnownLimits {
+        KnownLimits::default()
     }
+    pub fn active_context() -> Option<ActiveContext> {
+        None
+    }
+    pub fn check_window(_context: &ActiveContext) {}
     pub fn effort_styles(_preset: &str, _wire: &str) -> Vec<EffortStyleOption> {
         Vec::new()
     }
@@ -1269,10 +1417,10 @@ mod imp {
 }
 
 pub use imp::{
-    activate, add_configured, catalog_sections, connect, connections, discover_models, discovery,
-    effort_styles, effort_view, engine_active, format_effort_levels, model_effort, output_floor,
-    parse_effort_levels, preset_allows_multiple, preset_seed, refresh_models, remove, set_effort,
-    set_model, set_model_control, try_again, update,
+    activate, active_context, add_configured, catalog_sections, check_window, connect, connections,
+    discover_models, discovery, effort_styles, effort_view, engine_active, format_effort_levels,
+    known_limits, model_effort, parse_effort_levels, preset_allows_multiple, preset_seed,
+    refresh_models, remove, set_effort, set_model, set_model_control, try_again, update,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]

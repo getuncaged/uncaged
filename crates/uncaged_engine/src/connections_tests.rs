@@ -792,6 +792,7 @@ fn fields(
         effort_style: None,
         effort_levels: Vec::new(),
         model_limits: Default::default(),
+        max_tokens: None,
     }
 }
 
@@ -1266,6 +1267,7 @@ fn discovered_levels_are_projected_without_rewriting_the_roster() {
                     levels: Some(vec!["low".into(), "medium".into(), "high".into()]),
                     ..Default::default()
                 }),
+                ..Default::default()
             }],
             1,
         )
@@ -1287,6 +1289,85 @@ fn discovered_levels_are_projected_without_rewriting_the_roster() {
             .as_deref(),
         Some("max")
     );
+}
+
+/// #139 review: a window is looked up after a reply, unasked. That mustn't undo a switch
+/// made with `script/uncaged-setup`, which leaves the roster as it was, nor pass the
+/// saved connection's window off as the other model's.
+#[test]
+fn a_provider_set_up_by_a_script_is_not_replaced_by_the_saved_connection() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let edit = fields(
+        "OpenAI".into(),
+        "https://api.openai.com/v1".into(),
+        "gpt-4o".into(),
+        Some("sk-test".into()),
+        vec![],
+    );
+    let added = connections::add_configured("openai", edit).unwrap();
+    assert_eq!(connections::answering_connection().unwrap().id, added.id);
+
+    let engine = dir.join("engine.json");
+    let own = std::fs::read_to_string(&engine).unwrap();
+    for other in [
+        r#"{"enabled":true,"provider":{"kind":"openai_compatible","base_url":"http://localhost:11434/v1","model":"llama3.1:8b"}}"#.to_string(),
+        own.replace("gpt-4o", "gpt-4o-mini"),
+        own.replace("sk-test", "sk-other"),
+        own.replace(r#""enabled": true"#, r#""enabled": false"#),
+    ] {
+        assert_ne!(other, own);
+        std::fs::write(&engine, &other).unwrap();
+        config::reload();
+        connections::reproject_if_active(&added.id).unwrap();
+        assert_eq!(std::fs::read_to_string(&engine).unwrap(), other);
+        assert!(connections::answering_connection().is_none(), "{other}");
+    }
+    // Nor is an engine that was turned off turned on again.
+    std::fs::remove_file(&engine).unwrap();
+    config::reload();
+    connections::reproject_if_active(&added.id).unwrap();
+    assert!(!engine.exists());
+    assert!(connections::answering_connection().is_none());
+}
+
+#[test]
+fn a_connection_seeded_from_a_hand_made_config_is_the_one_that_answers() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    for key in [
+        "",
+        r#""api_key":"","#,
+        r#""api_key":null,"#,
+        r#""api_key":"sk","#,
+    ] {
+        let _ = std::fs::remove_file(dir.join("connections.json"));
+        let config = format!(
+            r#"{{"enabled":true,"provider":{{"kind":"openai_compatible",{key}"base_url":"http://localhost:11434/v1","model":"llama3.1:8b"}}}}"#
+        );
+        std::fs::write(dir.join("engine.json"), config).unwrap();
+        config::reload();
+        let conn = connections::answering_connection();
+        assert_eq!(conn.expect(key).preset, "ollama");
+    }
+}
+
+/// #139 review: the Anthropic preset needs a key, so a connection seeded from a config
+/// without one can't be used as it is, though its server answers.
+#[test]
+fn discovery_leaves_a_working_config_without_a_key_on() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let engine = dir.join("engine.json");
+    let config = r#"{"enabled":true,"provider":{"kind":"anthropic","api_key":"","base_url":"http://localhost:8000","model":"m"}}"#;
+    std::fs::write(&engine, config).unwrap();
+    config::reload();
+    let conn = connections::answering_connection().unwrap();
+    assert!(!conn.usable());
+
+    connections::reproject_if_active(&conn.id).unwrap();
+    assert_eq!(std::fs::read_to_string(&engine).unwrap(), config);
+    assert!(config::active().is_some());
 }
 
 #[test]
@@ -1466,6 +1547,9 @@ fn only_openais_own_host_is_openai() {
     for (base_url, openai) in [
         ("https://api.openai.com/v1", true),
         (" https://API.OpenAI.com/v1/ ", true),
+        ("https://eu.api.openai.com/v1", true),
+        ("https://notapi.openai.com/v1", false),
+        ("https://eu.api.openai.com.example.com/v1", false),
         ("https://api.openai.com.example.com/v1", false),
         ("https://my-resource.openai.azure.com/openai/v1", false),
         ("https://openrouter.ai/api/v1", false),
@@ -1474,4 +1558,37 @@ fn only_openais_own_host_is_openai() {
     ] {
         assert_eq!(connections::is_openai_host(base_url), openai, "{base_url}");
     }
+}
+
+#[test]
+fn the_editor_can_change_the_default_output_limit_and_leaves_it_when_it_says_nothing() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    isolate();
+    let save = |id: Option<&str>, max_tokens| {
+        let fields = connections::ConnectionFields {
+            max_tokens,
+            ..fields(
+                "Local".into(),
+                "http://localhost:1/v1".into(),
+                "qwen".into(),
+                None,
+                Vec::new(),
+            )
+        };
+        match id {
+            Some(id) => connections::update(id, fields).map(|_| id.to_string()),
+            None => connections::add_configured("custom", fields).map(|added| added.id),
+        }
+        .unwrap()
+    };
+    let max_tokens = |id: &str| connections::load().get(id).unwrap().max_tokens;
+
+    let id = save(None, None);
+    assert_eq!(max_tokens(&id), 8192);
+    save(Some(&id), Some(20_000));
+    assert_eq!(max_tokens(&id), 20_000);
+    save(Some(&id), None);
+    assert_eq!(max_tokens(&id), 20_000);
+    save(Some(&id), Some(0));
+    assert_eq!(max_tokens(&id), 20_000, "0 isn't a limit");
 }

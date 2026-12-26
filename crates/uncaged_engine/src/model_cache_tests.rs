@@ -32,6 +32,7 @@ fn model(id: &str, levels: Option<&[&str]>) -> ModelInfo {
             levels: Some(levels.iter().map(|level| level.to_string()).collect()),
             ..Default::default()
         }),
+        ..Default::default()
     }
 }
 
@@ -497,14 +498,17 @@ fn a_level_only_a_thinking_shape_carries_goes_out_unless_the_switch_holds_it() {
             ModelInfo {
                 id: "claude-budget".into(),
                 effort: thinking(&["enabled", "disabled"], false),
+                ..Default::default()
             },
             ModelInfo {
                 id: "claude-budget-effort".into(),
                 effort: thinking(&["enabled"], true),
+                ..Default::default()
             },
             ModelInfo {
                 id: "claude-adaptive".into(),
                 effort: thinking(&["adaptive"], true),
+                ..Default::default()
             },
         ],
         1,
@@ -579,6 +583,7 @@ fn a_level_whose_only_shape_was_refused_is_not_sent_but_earns_no_badge() {
                 }),
                 ..Default::default()
             }),
+            ..Default::default()
         }],
         1,
     );
@@ -620,6 +625,7 @@ fn a_hand_added_level_the_model_cant_take_is_not_sent_and_earns_no_badge() {
                 }),
                 ..Default::default()
             }),
+            ..Default::default()
         }],
         1,
     );
@@ -665,6 +671,7 @@ fn the_inspector_reads_thinking_from_any_discovery_on_the_server_as_requests_do(
                 }),
                 ..Default::default()
             }),
+            ..Default::default()
         }],
         1,
     );
@@ -698,6 +705,7 @@ fn a_partial_report_offers_the_tables_levels_and_keeps_its_thinking() {
                 }),
                 ..Default::default()
             }),
+            ..Default::default()
         }],
         1,
     );
@@ -728,6 +736,7 @@ fn a_repeated_id_takes_its_levels_and_thinking_from_whichever_row_reports_them()
                     thinking: Some(thinking.clone()),
                     ..Default::default()
                 }),
+                ..Default::default()
             },
             ModelInfo {
                 id: "claude-twice".into(),
@@ -735,6 +744,7 @@ fn a_repeated_id_takes_its_levels_and_thinking_from_whichever_row_reports_them()
                     levels: Some(vec!["high".into()]),
                     ..Default::default()
                 }),
+                ..Default::default()
             },
         ],
         1,
@@ -758,6 +768,7 @@ fn the_newest_report_on_a_server_decides_how_a_model_thinks() {
                 }),
                 ..Default::default()
             }),
+            ..Default::default()
         }]
     };
     let server = server_key("anthropic", ANTHROPIC);
@@ -783,6 +794,7 @@ fn a_repeated_id_without_a_report_doesnt_hide_the_one_with_it() {
             ModelInfo {
                 id: "m".into(),
                 effort: None,
+                ..Default::default()
             },
             ModelInfo {
                 id: "m".into(),
@@ -793,6 +805,7 @@ fn a_repeated_id_without_a_report_doesnt_hide_the_one_with_it() {
                     }),
                     ..Default::default()
                 }),
+                ..Default::default()
             },
         ],
         1,
@@ -834,4 +847,34 @@ fn a_suggestion_shows_after_two_rescued_turns_and_effort_ones_follow_the_style()
     let mut object = conn.clone();
     object.effort_style = Some(EffortStyle::ReasoningObject);
     assert_eq!(cache.inspect(&object, "m").suggestions, [Omission::Replay]);
+}
+
+#[test]
+fn a_cache_from_before_windows_were_read_still_loads_and_unknown_ones_arent_written() {
+    let old = r#"{"connections": {"c": {"server": "http://s", "models": [{"id": "m"}]}}}"#;
+    let cache: ModelCache = serde_json::from_str(old).unwrap();
+    let limits = cache.limits_reported("c", "openai_compatible", "http://s/", "m");
+    assert_eq!(limits, crate::limits::ModelLimits::default());
+    let written = serde_json::to_string(&cache).unwrap();
+    assert!(!written.contains("context_window") && !written.contains("max_output"));
+}
+
+#[test]
+fn a_model_listed_twice_has_the_smaller_limits() {
+    let mut cache = ModelCache::default();
+    let row = |context_window, max_output| ModelInfo {
+        id: "m".into(),
+        context_window,
+        max_output,
+        ..Default::default()
+    };
+    let models = vec![
+        row(Some(9000), None),
+        row(Some(8000), Some(70)),
+        row(None, None),
+    ];
+    cache.record_success("c", "http://s", models, 1);
+    let limits = cache.limits_reported("c", "openai_compatible", "http://s", "m");
+    assert_eq!(limits.context_window, Some(8000));
+    assert_eq!(limits.max_output, Some(70));
 }

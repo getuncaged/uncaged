@@ -20083,6 +20083,12 @@ impl TypedActionView for Workspace {
                 });
                 ctx.notify();
             }
+            SetContextWindow => {
+                self.show_settings_with_section(Some(SettingsSection::WarpAgent), ctx);
+                self.settings_pane.update(ctx, |settings, ctx| {
+                    settings.set_context_window(ctx);
+                });
+            }
             OpenFileInNewTab {
                 full_path,
                 line_and_column,

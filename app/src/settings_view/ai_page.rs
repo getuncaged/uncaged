@@ -140,6 +140,8 @@ struct UncagedEditorFields<'a> {
     api_key: &'a str,
     models: &'a [(String, Option<String>, Option<String>)],
     effort: &'a EffortChoice,
+    /// The output limit of every model without its own; `None` for a CLI agent.
+    default_max_output: Option<u32>,
     /// The models whose token limits were edited.
     limits: &'a BTreeMap<String, ModelLimits>,
 }
@@ -1834,6 +1836,22 @@ impl AISettingsPageView {
         self.open_uncaged_connection_editor(&conn, pending, ctx);
     }
 
+    /// Open the editor for the active connection, on the context window of its current
+    /// model. An editor that's already open keeps what's typed in it.
+    pub fn set_context_window(&mut self, ctx: &mut ViewContext<Self>) {
+        if self.custom_endpoint_modal_state.is_open() {
+            return;
+        }
+        let Some(index) = crate::uncaged::connections()
+            .iter()
+            .position(|conn| conn.is_active)
+        else {
+            return;
+        };
+        self.uncaged_configure_connection(index, ctx);
+        self.custom_endpoint_modal_state.focus_context_window(ctx);
+    }
+
     /// Open the shared endpoint modal prefilled from a roster connection (or a
     /// preset's unsaved draft), and arm `pending_uncaged_connection` so its
     /// save/remove route to the roster.
@@ -1907,6 +1925,7 @@ impl AISettingsPageView {
             api_key,
             models,
             effort,
+            default_max_output,
             limits,
         } = fields;
         let model = models
@@ -1944,6 +1963,7 @@ impl AISettingsPageView {
             effort: effort.effort.clone(),
             effort_levels: effort.levels.clone(),
             effort_style: effort.style.clone(),
+            default_max_output,
             model_limits: limits.clone(),
         };
         let result = match pending {
@@ -2045,6 +2065,7 @@ impl AISettingsPageView {
                 api_key,
                 models,
                 effort,
+                default_max_output,
                 limits,
             }
             | CustomEndpointModalEvent::SaveEndpoint {
@@ -2053,6 +2074,7 @@ impl AISettingsPageView {
                 api_key,
                 models,
                 effort,
+                default_max_output,
                 limits,
                 ..
             } => {
@@ -2066,6 +2088,7 @@ impl AISettingsPageView {
                             api_key,
                             models,
                             effort,
+                            default_max_output: *default_max_output,
                             limits,
                         };
                         self.commit_uncaged_connection(&pending, fields, ctx)

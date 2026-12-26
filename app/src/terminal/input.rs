@@ -6971,6 +6971,12 @@ impl Input {
     }
 
     fn editor_escape(&mut self, ctx: &mut ViewContext<Self>) {
+        let closed_context_details = self
+            .agent_input_footer
+            .update(ctx, |footer, ctx| footer.close_context_details(ctx));
+        if closed_context_details {
+            return;
+        }
         let vim_mode = self.editor.as_ref(ctx).vim_mode(ctx);
         let has_attached_context = {
             let context_model = self.ai_context_model.as_ref(ctx);

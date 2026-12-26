@@ -81,7 +81,6 @@ pub(crate) mod settings_page;
 mod theme_creator_page;
 mod theme_gallery_page;
 mod token_limits;
-
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use ai_page::cli_agent_settings_widget_id;
 pub use code_page::CodeSettingsPageView;
@@ -91,6 +90,7 @@ pub use settings_page::{
     render_body_item_label, render_info_icon, render_input_list, render_separator, AdditionalInfo,
     InputListItem, ToggleState,
 };
+pub(crate) use token_limits::format_tokens;
 
 /// Original sidebar width used when the settings-file footer is not
 /// enabled. Preserved for Preview/Stable until `FeatureFlag::SettingsFile`
@@ -1603,6 +1603,13 @@ impl SettingsView {
                 view.update(ctx, |view, ctx| view.update_page(page, ctx))
             }
         }
+    }
+
+    /// Open the active connection's editor on the context window of the model in use. Call
+    /// once the page with the connections is showing.
+    pub fn set_context_window(&mut self, ctx: &mut ViewContext<Self>) {
+        self.ai_page_handle
+            .update(ctx, |view, ctx| view.set_context_window(ctx));
     }
 
     /// Puts the theme gallery into picking mode for one "Sync with OS" slot, or (with `None`) back
