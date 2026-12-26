@@ -317,6 +317,28 @@ pub fn system_query_message(
     }
 }
 
+/// A skill the user ran, echoed into the task as the message the client
+/// restores it from. The message has no context of its own, so `context` (as
+/// in [`user_query_message`]) goes with what the user typed after the skill's
+/// name, which is added empty when they typed nothing.
+pub fn invoke_skill_message(
+    message_id: &str,
+    mut invoked: api::message::InvokeSkill,
+    context: Option<api::InputContext>,
+    request_id: &str,
+) -> api::Message {
+    if context.is_some() {
+        invoked.user_query.get_or_insert_default().context = context;
+    }
+    api::Message {
+        id: message_id.to_string(),
+        message: Some(api::message::Message::InvokeSkill(invoked)),
+        request_id: request_id.to_string(),
+        timestamp: Some(now_timestamp()),
+        ..Default::default()
+    }
+}
+
 /// An agent-output (prose) message.
 pub fn agent_text_message(message_id: &str, text: &str, request_id: &str) -> api::Message {
     api::Message {

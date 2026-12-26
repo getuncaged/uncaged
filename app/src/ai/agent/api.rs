@@ -339,8 +339,8 @@ impl RequestParams {
 
 /// Every directory the conversation has been in, as saved with the messages
 /// of `tasks`: the local engine saves the terminal's working directory with
-/// each user turn and each tool result it records, and with the system
-/// queries it saves (Warp's server saves others, such as a hand-off's, whose
+/// each user turn, each skill the user runs and each tool result it records,
+/// and with the system queries it saves (Warp's server saves others, such as a hand-off's, whose
 /// context the engine doesn't use).
 pub(crate) fn conversation_directories<'a>(
     tasks: impl IntoIterator<Item = &'a uncaged_agent_api::Task>,
@@ -361,6 +361,7 @@ pub(crate) fn conversation_directories<'a>(
                 | SystemQueryType::HandoffRehydration(_) => None,
             },
             Message::ToolCallResult(result) => result.context.as_ref(),
+            Message::InvokeSkill(invoked) => invoked.user_query.as_ref()?.context.as_ref(),
             // The engine saves no other message with a context. A passive
             // suggestion's result has one, but only Warp's server saved those.
             Message::AgentOutput(_)
@@ -375,7 +376,6 @@ pub(crate) fn conversation_directories<'a>(
             | Message::WebFetch(_)
             | Message::DebugOutput(_)
             | Message::ArtifactEvent(_)
-            | Message::InvokeSkill(_)
             | Message::MessagesReceivedFromAgents(_)
             | Message::ModelUsed(_)
             | Message::EventsFromAgents(_)
