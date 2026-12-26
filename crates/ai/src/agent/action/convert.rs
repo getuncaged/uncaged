@@ -18,12 +18,35 @@ use crate::document::AIDocumentId;
 
 impl From<api::message::tool_call::RunShellCommand> for AIAgentActionType {
     fn from(value: api::message::tool_call::RunShellCommand) -> Self {
+        use api::RiskCategory;
+
+        let risk = value.risk_category();
+        // Only a command labelled read-only may skip the user's approval. The deprecated
+        // `is_risky` is false both when a command was judged safe and when nobody judged it, so
+        // a false one says nothing.
+        let is_risky = match risk {
+            RiskCategory::ReadOnly => Some(value.is_risky),
+            RiskCategory::TrivialLocalChange
+            | RiskCategory::NontrivialLocalChange
+            | RiskCategory::ExternalChange
+            | RiskCategory::Risky => Some(true),
+            RiskCategory::Unspecified => value.is_risky.then_some(true),
+        };
+        let is_read_only = match risk {
+            RiskCategory::ReadOnly => true,
+            RiskCategory::TrivialLocalChange
+            | RiskCategory::NontrivialLocalChange
+            | RiskCategory::ExternalChange
+            | RiskCategory::Risky => false,
+            RiskCategory::Unspecified => value.is_read_only,
+        };
+
         AIAgentActionType::RequestCommandOutput {
             command: value.command,
-            is_read_only: Some(value.is_read_only),
+            is_read_only: Some(is_read_only),
             rationale: None,
             uses_pager: Some(value.uses_pager),
-            is_risky: Some(value.is_risky),
+            is_risky,
             wait_until_completion: value.wait_until_complete_value.is_none_or(
                 |api::message::tool_call::run_shell_command::WaitUntilCompleteValue::WaitUntilComplete(
                     should_wait,
@@ -529,3 +552,7 @@ impl From<api::message::tool_call::insert_review_comments::Comment> for InsertRe
         }
     }
 }
+
+#[cfg(test)]
+#[path = "convert_tests.rs"]
+mod tests;
