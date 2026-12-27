@@ -304,7 +304,7 @@ impl TerminalView {
                 let is_from_input = matches!(origin, AgentViewEntryOrigin::Input { .. });
                 let is_held_back = self.input.update(ctx, |input, ctx| {
                     let is_held_back =
-                        input.holds_back_prompt(&initial_prompt, conversation_id, ctx);
+                        input.holds_back_literal_prompt(&initial_prompt, conversation_id, ctx);
                     if is_from_input && !is_held_back {
                         input.stop_loading_images(ctx);
                     }

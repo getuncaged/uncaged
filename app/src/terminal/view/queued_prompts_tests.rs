@@ -1185,3 +1185,60 @@ fn a_prompt_that_wont_fit_isnt_lost_and_keeps_the_rows_after_it_waiting() {
         });
     });
 }
+
+#[test]
+fn a_prompt_that_wont_fit_comes_back_from_a_cancelled_reply_as_a_message() {
+    App::test((), |mut app| async move {
+        initialize_app_for_terminal_view(&mut app);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        let _usage = FeatureFlag::ContextWindowUsageV2.override_enabled(true);
+
+        let terminal = add_window_with_terminal(&mut app, None);
+        let conversation_id = terminal.update(&mut app, |view, ctx| {
+            let conversation_id = enter_agent_view_with_conversation(view, ctx);
+            let footer = view.input.as_ref(ctx).agent_input_footer().clone();
+            footer.update(ctx, |footer, ctx| {
+                let context = ActiveContext {
+                    usable_input: Some(1),
+                    ..Default::default()
+                };
+                footer.set_active_context_for_test(Some(context), ctx);
+            });
+            QueuedQueryModel::handle(ctx).update(ctx, |model, ctx| {
+                let first = query_with_attachments("echo one", vec![image_attachment("a.png")]);
+                model.append(conversation_id, first, ctx);
+            });
+            conversation_id
+        });
+
+        // It doesn't join what's attached to a draft.
+        terminal.update(&mut app, |view, ctx| {
+            view.ai_context_model.update(ctx, |model, ctx| {
+                model.append_pending_attachments(vec![image_attachment("draft.png")], ctx);
+            });
+            view.drain_queued_prompts(conversation_id, FinishReason::Cancelled, ctx);
+            assert_eq!(queue_texts(view, ctx).len(), 1);
+            assert_eq!(view.input.as_ref(ctx).buffer_text(ctx), "");
+            view.ai_context_model.update(ctx, |model, ctx| {
+                model.clear_pending_attachments(ctx);
+            });
+            view.input.update(ctx, |input, ctx| {
+                input.set_input_mode_terminal(/* steal_focus */ false, ctx);
+            });
+        });
+
+        // Enter mustn't run it in the shell.
+        terminal.update(&mut app, |view, ctx| {
+            assert!(!view.ai_input_model.as_ref(ctx).is_ai_input_enabled());
+            view.drain_queued_prompts(conversation_id, FinishReason::Cancelled, ctx);
+            assert!(queue_texts(view, ctx).is_empty());
+        });
+        terminal.read(&app, |view, ctx| {
+            assert_eq!(view.input.as_ref(ctx).buffer_text(ctx), "echo one");
+            let config = view.ai_input_model.as_ref(ctx).input_config();
+            assert!(config.input_type.is_ai() && config.is_locked);
+            let context_model = view.ai_context_model.as_ref(ctx);
+            assert_eq!(context_model.pending_attachments().len(), 1);
+        });
+    });
+}

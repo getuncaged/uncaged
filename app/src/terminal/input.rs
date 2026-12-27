@@ -1280,10 +1280,11 @@ pub struct Input {
     fit_warning: ViewHandle<FitWarningView>,
     /// Set while the user sends a message although it won't fit.
     is_sending_anyway: bool,
-    /// Whether the held message is on its way to a new conversation.
-    is_moving_held_message: bool,
-    /// Queued messages to warn about when their conversation is opened.
-    held_in_background: HashMap<AIConversationId, QueuedQueryId>,
+    /// Whether the input has a held message that the user moved to a new conversation.
+    is_moved_message_in_input: bool,
+    /// Queued messages to warn about once their conversation is open and has no other
+    /// warning.
+    held_rows: HashMap<AIConversationId, QueuedQueryId>,
     prompt_suggestions_view: ViewHandle<PromptSuggestionsView>,
 
     inline_slash_commands_view: ViewHandle<InlineSlashCommandView>,
@@ -1738,7 +1739,6 @@ impl Input {
             use crate::ai::blocklist::agent_view::AgentViewControllerEvent;
             if let AgentViewControllerEvent::EnteredAgentView { origin, .. } = event {
                 me.close_suggestion_modes_for_new_conversation(ctx);
-                me.keep_moved_message_in_agent_mode(ctx);
                 // Entering Agent View can remove multiline same-line prompt decorator content in a
                 // single render pass. Reset shrink-delay so we don't hold onto stale input height
                 // for one frame (which shows up as extra bottom padding/jitter).
@@ -1755,7 +1755,7 @@ impl Input {
                 }
             }
             me.refresh_fit_warning(ctx);
-            me.show_held_in_background(ctx);
+            me.show_held_row(ctx);
             ctx.notify();
         });
 
@@ -2828,8 +2828,8 @@ impl Input {
             agent_input_footer,
             fit_warning,
             is_sending_anyway: false,
-            is_moving_held_message: false,
-            held_in_background: HashMap::new(),
+            is_moved_message_in_input: false,
+            held_rows: HashMap::new(),
             agent_shortcut_view_model,
             slash_command_data_source,
             ephemeral_message_model,

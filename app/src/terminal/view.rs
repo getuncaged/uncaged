@@ -4395,8 +4395,7 @@ impl TerminalView {
                     return;
                 }
 
-                let input_is_empty = self.input.as_ref(ctx).buffer_text(ctx).is_empty();
-                if !input_is_empty {
+                if self.input.as_ref(ctx).is_input_in_use(ctx) {
                     return;
                 }
 
@@ -4418,6 +4417,10 @@ impl TerminalView {
                         self.ai_context_model.update(ctx, |context_model, ctx| {
                             context_model
                                 .append_pending_attachments(query.attachments().to_vec(), ctx);
+                        });
+                        // It isn't being sent, but it may have been held back already.
+                        self.input.update(ctx, |input, ctx| {
+                            input.holds_back_input(ctx);
                         });
                     }
                 }

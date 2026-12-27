@@ -12,8 +12,8 @@ use uncaged_ui::{App, ModelHandle};
 use super::*;
 use crate::ai::agent::conversation::ConversationStatus;
 use crate::ai::blocklist::{
-    BlocklistAIContextModel, BlocklistAIControllerEvent, PendingAttachment, PendingFile,
-    QueuedQuery, QueuedQueryOrigin,
+    BlocklistAIContextModel, BlocklistAIControllerEvent, InputTypeAutoDetectionSource,
+    PendingAttachment, PendingFile, QueuedQuery, QueuedQueryOrigin,
 };
 use crate::search::slash_command_menu::static_commands::commands;
 use crate::settings::AISettings;
@@ -780,8 +780,25 @@ fn a_message_moved_to_a_new_conversation_stays_a_message_until_its_sent() {
         fixture.click(app, FitWarningAction::NewConversation);
         assert_eq!(fixture.warning(app), None);
         assert_eq!(fixture.text(app), "echo hello");
-        let mode = fixture.mode(app);
-        assert!(mode.input_type.is_ai() && mode.is_locked);
+        let is_locked_to_agent = |app: &App| {
+            let mode = fixture.mode(app);
+            mode.input_type.is_ai() && mode.is_locked
+        };
+        assert!(is_locked_to_agent(app));
+
+        // A command from a prompt chip, or another conversation, doesn't change that.
+        fixture.input.update(app, |input, ctx| {
+            input.input_contents_before_prompt_chip_command = Some("echo hello".to_string());
+            input.latest_block_id = BlockId::new();
+            let completed = completed_command("cd /tmp");
+            input.handle_block_completed_event(completed.clone(), ctx);
+            input.handle_after_block_completed_event(completed.block_type, ctx);
+        });
+        assert_eq!(fixture.text(app), "echo hello");
+        assert!(is_locked_to_agent(app));
+        fixture.open_conversation(app, None);
+        assert_eq!(fixture.text(app), "echo hello");
+        assert!(is_locked_to_agent(app));
 
         fixture.press_enter(app);
         assert_eq!(fixture.sent.get(), 1);
@@ -964,5 +981,105 @@ fn the_warning_follows_what_a_finished_command_leaves_in_the_input() {
         finish_command(app, None);
         assert_eq!(fixture.text(app), "");
         assert_eq!(fixture.warning(app), None);
+    });
+}
+
+#[test]
+fn the_warning_about_a_queued_message_comes_back_after_the_one_about_the_input() {
+    test(|app, fixture| {
+        fixture.set_space(app, Some(CONVERSATION));
+        let id = fixture.queue(app, MESSAGE);
+        fixture.write(app, "a draft");
+        fixture.fire(app, MESSAGE, id);
+        let about_the_row = fixture.warning(app);
+        assert_eq!(about_the_row.unwrap().message, HeldMessage::Queued(id));
+
+        fixture.press_enter(app);
+        assert_eq!(fixture.warning(app).unwrap().message, HeldMessage::Input);
+        fixture.write(app, "");
+        assert_eq!(fixture.warning(app), about_the_row);
+
+        // Escape takes them one at a time.
+        fixture.write(app, "a draft");
+        fixture.press_enter(app);
+        assert_eq!(fixture.warning(app).unwrap().message, HeldMessage::Input);
+        let escape = |app: &mut App| {
+            fixture
+                .input
+                .update(app, |input, ctx| input.editor_escape(ctx));
+        };
+        escape(app);
+        assert_eq!(fixture.warning(app), about_the_row);
+        escape(app);
+        assert_eq!(fixture.warning(app), None);
+        assert_eq!(fixture.queued(app), 1);
+    });
+}
+
+#[test]
+fn text_that_isnt_a_command_any_more_is_checked_from_the_terminal_too() {
+    test(|app, fixture| {
+        fixture.terminal.update(app, |view, ctx| {
+            view.agent_view_controller()
+                .clone()
+                .update(ctx, |controller, ctx| controller.exit_agent_view(ctx));
+        });
+        let text = "/new is what I typed";
+        fixture.set_space(app, Some(message_tokens([text]) - 1));
+        fixture.write(app, text);
+        fixture.input.update(app, |input, ctx| {
+            // As the toggle beside the input does.
+            input.ai_input_model.update(ctx, |model, ctx| {
+                let agent = InputConfig {
+                    input_type: InputType::AI,
+                    is_locked: true,
+                };
+                let source = InputTypeAutoDetectionSource::ManualToggle;
+                model.set_input_config(agent, false, Some(source), ctx);
+            });
+            input
+                .slash_command_model
+                .update(ctx, |model, ctx| model.disable(ctx));
+        });
+        fixture.press_enter(app);
+        assert_eq!(fixture.over(app), Some(1));
+        assert_eq!(fixture.text(app), text);
+        assert_eq!(fixture.sent.get(), 0);
+        fixture.click(app, FitWarningAction::SendAnyway);
+        assert_eq!(fixture.sent.get(), 1);
+    });
+}
+
+#[test]
+fn a_queued_message_keeps_its_place_while_a_queued_command_runs() {
+    test(|app, fixture| {
+        fixture.set_space(app, Some(CONVERSATION));
+        let id = fixture.queue(app, MESSAGE);
+        QueuedQueryModel::handle(app).update(app, |model, _| {
+            model.arm_command_in_flight(fixture.conversation_id);
+        });
+        assert!(!fixture.fire(app, MESSAGE, id));
+        assert_eq!(fixture.queued(app), 1);
+        assert_eq!(fixture.text(app), "");
+        assert!(fixture.warning(app).is_some());
+    });
+}
+
+#[test]
+fn a_new_conversation_is_offered_when_only_the_commands_run_are_too_much() {
+    test(|app, fixture| {
+        fixture.open_conversation(app, None);
+        fixture.run_command(app);
+        fixture.set_space(app, Some(message_tokens([MESSAGE])));
+        fixture.write(app, MESSAGE);
+        fixture.press_enter(app);
+        let warning = fixture.warning(app).expect("a warning");
+        assert!(!warning.excess.has_conversation);
+        assert!(warning.offers_new_conversation());
+        fixture.click(app, FitWarningAction::NewConversation);
+        assert_eq!(fixture.text(app), MESSAGE);
+        fixture.press_enter(app);
+        assert_eq!(fixture.warning(app), None);
+        assert_eq!(fixture.sent.get(), 1);
     });
 }
