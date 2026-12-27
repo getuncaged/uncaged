@@ -846,6 +846,25 @@ impl AgentInputFooter {
         ContextUsage::of(conversation, self.active_context.as_ref()?)
     }
 
+    /// The most a conversation can take. `None` while the model's context window isn't
+    /// known, and for an agent that keeps its own context.
+    pub fn usable_input(&self) -> Option<u32> {
+        FeatureFlag::ContextWindowUsageV2
+            .is_enabled()
+            .then(|| self.active_context.as_ref()?.usable_input)
+            .flatten()
+    }
+
+    #[cfg(test)]
+    pub fn set_active_context_for_test(
+        &mut self,
+        active_context: Option<ActiveContext>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        self.active_context = active_context;
+        self.update_context_window_button(ctx);
+    }
+
     fn refresh_active_context(&mut self, ctx: &mut ViewContext<Self>) {
         self.active_context = crate::uncaged::active_context();
         self.update_context_window_button(ctx);
@@ -853,6 +872,7 @@ impl AgentInputFooter {
     }
 
     fn update_context_window_button(&mut self, ctx: &mut ViewContext<Self>) {
+        ctx.emit(AgentInputFooterEvent::ContextUsageChanged);
         let Some(usage) = self.context_usage(ctx) else {
             return;
         };
@@ -1310,6 +1330,8 @@ impl TypedActionView for AgentInputFooter {
 }
 
 pub enum AgentInputFooterEvent {
+    /// The conversation's size, or the space there is for it, may have changed.
+    ContextUsageChanged,
     SelectFile,
     WriteToPty(String),
     /// Insert text into the CLI agent rich input.

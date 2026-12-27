@@ -140,3 +140,16 @@ fn the_details_lay_out_with_every_part_of_the_bar_in_view() {
         }
     });
 }
+
+#[test]
+fn a_message_is_over_only_beyond_the_usable_space() {
+    assert_eq!(tokens_over(Some(900), 99, 1_000), None);
+    assert_eq!(tokens_over(Some(900), 100, 1_000), None);
+    assert_eq!(tokens_over(Some(900), 101, 1_000), Some(1));
+    // Alone, as the first message of a conversation.
+    assert_eq!(tokens_over(None, 1_000, 1_000), None);
+    assert_eq!(tokens_over(None, 1_001, 1_000), Some(1));
+    // The reply takes the whole window.
+    assert_eq!(tokens_over(None, 5, 0), Some(5));
+    assert_eq!(tokens_over(Some(u32::MAX), 5, 0), Some(u32::MAX));
+}

@@ -11381,6 +11381,15 @@ impl Workspace {
                         },
                     );
                 }
+                let is_held_back = terminal_view
+                    .input()
+                    .clone()
+                    .update(terminal_view_ctx, |input, ctx| {
+                        input.holds_back_prompt(&prompt, forked_conversation_id, ctx)
+                    });
+                if is_held_back {
+                    return;
+                }
                 terminal_view
                     .ai_controller()
                     .update(terminal_view_ctx, |controller, ctx| {

@@ -27,6 +27,16 @@ const BAR_GAP: f32 = 2.;
 /// The least width of any part of the bar, so a small one still shows, as a dot.
 const BAR_MIN_PART: f32 = BAR_HEIGHT;
 
+/// How far a message would take a conversation (or itself alone) over the usable space.
+/// `None` if it fits.
+pub fn tokens_over(conversation: Option<u32>, message: u32, usable_input: u32) -> Option<u32> {
+    let over = conversation
+        .unwrap_or_default()
+        .saturating_add(message)
+        .saturating_sub(usable_input);
+    (over > 0).then_some(over)
+}
+
 /// A conversation's size, against the space the model in use has for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContextUsage {

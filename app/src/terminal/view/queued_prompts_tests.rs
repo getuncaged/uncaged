@@ -25,6 +25,7 @@ use crate::features::FeatureFlag;
 use crate::terminal::input::{Event as InputEvent, Input};
 use crate::test_util::settings::initialize_settings_for_tests;
 use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
+use crate::uncaged::ActiveContext;
 
 fn user_query(text: &str) -> QueuedQuery {
     QueuedQuery::new(text.to_owned(), QueuedQueryOrigin::QueueSlashCommand)
@@ -1122,6 +1123,65 @@ fn finished_receiving_output_drains_queue_when_sibling_block_masks_turn_end() {
                 model.queue(streaming_conversation)[0].text(),
                 "sibling stays queued"
             );
+        });
+    });
+}
+
+#[test]
+fn a_prompt_that_wont_fit_isnt_lost_and_keeps_the_rows_after_it_waiting() {
+    // One held back for its size goes to the empty input with its attachments; while the
+    // input has a draft, it stays at the head of the queue.
+    App::test((), |mut app| async move {
+        initialize_app_for_terminal_view(&mut app);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        let _usage = FeatureFlag::ContextWindowUsageV2.override_enabled(true);
+
+        let terminal = add_window_with_terminal(&mut app, None);
+        terminal.update(&mut app, |view, ctx| {
+            let conversation_id = enter_agent_view_with_conversation(view, ctx);
+            let footer = view.input.as_ref(ctx).agent_input_footer().clone();
+            footer.update(ctx, |footer, ctx| {
+                let context = ActiveContext {
+                    usable_input: Some(1),
+                    ..Default::default()
+                };
+                footer.set_active_context_for_test(Some(context), ctx);
+            });
+            QueuedQueryModel::handle(ctx).update(ctx, |model, ctx| {
+                let first = query_with_attachments("first", vec![image_attachment("a.png")]);
+                model.append(conversation_id, first, ctx);
+                model.append(conversation_id, user_query("second"), ctx);
+            });
+            let queued = |view: &TerminalView, ctx: &ViewContext<TerminalView>| {
+                queue_texts(view, ctx)
+                    .into_iter()
+                    .map(|(text, _)| text)
+                    .collect::<Vec<_>>()
+            };
+
+            view.input.update(ctx, |input, ctx| {
+                input.replace_buffer_content("a draft", ctx);
+            });
+            view.drain_queued_prompts(conversation_id, FinishReason::Complete, ctx);
+            assert_eq!(queued(view, ctx), ["first", "second"]);
+            assert_eq!(view.input.as_ref(ctx).buffer_text(ctx), "a draft");
+
+            view.input.update(ctx, |input, ctx| {
+                input.replace_buffer_content("", ctx);
+            });
+            view.drain_queued_prompts(conversation_id, FinishReason::Complete, ctx);
+            assert_eq!(queued(view, ctx), ["second"]);
+            assert_eq!(view.input.as_ref(ctx).buffer_text(ctx), "first");
+            let context_model = view.ai_context_model.as_ref(ctx);
+            assert_eq!(context_model.pending_attachments().len(), 1);
+
+            // One that fits is sent, and leaves the queue.
+            footer.update(ctx, |footer, ctx| {
+                footer.set_active_context_for_test(None, ctx);
+            });
+            view.drain_queued_prompts(conversation_id, FinishReason::Complete, ctx);
+            assert!(queued(view, ctx).is_empty());
+            assert_eq!(view.input.as_ref(ctx).buffer_text(ctx), "first");
         });
     });
 }

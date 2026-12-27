@@ -5,6 +5,7 @@ mod cli_agent;
 mod common;
 pub mod conversations;
 pub mod decorations;
+mod fit_warning;
 pub mod inline_history;
 pub mod inline_menu;
 pub mod message_bar;
@@ -94,6 +95,7 @@ use vec1::Vec1;
 use vim::vim::{VimHandler, VimMode};
 
 use self::decorations::InputBackgroundJobOptions;
+use self::fit_warning::FitWarningView;
 use super::alias::is_expandable_alias;
 use super::block_list_viewport::InputMode;
 use super::event::{BlockCompletedEvent, BlockType, UserBlockCompleted};
@@ -1274,6 +1276,14 @@ pub struct Input {
     terminal_input_message_bar: ViewHandle<TerminalInputMessageBar>,
 
     agent_input_footer: ViewHandle<AgentInputFooter>,
+    /// The card about a message that was held back because it won't fit.
+    fit_warning: ViewHandle<FitWarningView>,
+    /// Set while the user sends a message although it won't fit.
+    is_sending_anyway: bool,
+    /// Whether the held message is on its way to a new conversation.
+    is_moving_held_message: bool,
+    /// Queued messages to warn about when their conversation is opened.
+    held_in_background: HashMap<AIConversationId, QueuedQueryId>,
     prompt_suggestions_view: ViewHandle<PromptSuggestionsView>,
 
     inline_slash_commands_view: ViewHandle<InlineSlashCommandView>,
@@ -1728,6 +1738,7 @@ impl Input {
             use crate::ai::blocklist::agent_view::AgentViewControllerEvent;
             if let AgentViewControllerEvent::EnteredAgentView { origin, .. } = event {
                 me.close_suggestion_modes_for_new_conversation(ctx);
+                me.keep_moved_message_in_agent_mode(ctx);
                 // Entering Agent View can remove multiline same-line prompt decorator content in a
                 // single render pass. Reset shrink-delay so we don't hold onto stale input height
                 // for one frame (which shows up as extra bottom padding/jitter).
@@ -1743,6 +1754,8 @@ impl Input {
                     me.set_zero_state_hint_text(ctx);
                 }
             }
+            me.refresh_fit_warning(ctx);
+            me.show_held_in_background(ctx);
             ctx.notify();
         });
 
@@ -1780,8 +1793,14 @@ impl Input {
         let mode_toggle = input_mode_toggle.as_ref(ctx).segmented_control().clone();
         agent_input_footer.update(ctx, |footer, ctx| footer.set_mode_toggle(mode_toggle, ctx));
 
+        let fit_warning = ctx.add_typed_action_view(FitWarningView::new);
+        ctx.subscribe_to_view(&fit_warning, |me, _, action, ctx| {
+            me.handle_fit_warning_action(action, ctx);
+        });
+
         ctx.subscribe_to_view(&agent_input_footer, |me, _, event, ctx| {
             match event {
+                AgentInputFooterEvent::ContextUsageChanged => me.refresh_fit_warning(ctx),
                 AgentInputFooterEvent::SelectFile => {
                     me.select_image(ctx);
                 }
@@ -2307,6 +2326,7 @@ impl Input {
         });
 
         ctx.subscribe_to_model(&ai_input_model, |me, _, event, ctx| {
+            me.refresh_fit_warning(ctx);
             let _ = me
                 .debounce_input_background_tx
                 .try_send(InputBackgroundJobOptions::default().with_command_decoration());
@@ -2373,6 +2393,7 @@ impl Input {
             },
         );
         ctx.subscribe_to_model(&QueuedQueryModel::handle(ctx), |me, _, event, ctx| {
+            me.refresh_fit_warning(ctx);
             let affects_hint = match event {
                 QueuedQueryEvent::QueueNextPromptToggled { conversation_id } => me
                     .ai_context_model
@@ -2446,6 +2467,7 @@ impl Input {
                             index: i,
                         })
                         .collect_vec();
+                    me.refresh_fit_warning(ctx);
                 }
             }
             ctx.notify();
@@ -2804,6 +2826,10 @@ impl Input {
             queued_prompts_panel,
             agent_view_controller,
             agent_input_footer,
+            fit_warning,
+            is_sending_anyway: false,
+            is_moving_held_message: false,
+            held_in_background: HashMap::new(),
             agent_shortcut_view_model,
             slash_command_data_source,
             ephemeral_message_model,
@@ -2880,8 +2906,7 @@ impl Input {
         let dispatched = if is_command {
             self.execute_queued_command(&text, conversation_id, ctx)
         } else {
-            self.submit_queued_prompt(text, conversation_id, query_id, ctx);
-            true
+            self.submit_queued_prompt(text, conversation_id, query_id, ctx)
         };
         if !dispatched {
             return;
@@ -4049,14 +4074,6 @@ impl Input {
             }
         };
 
-        // Clear the buffer (unless this is a queued-prompt auto-send, in which case
-        // the buffer may contain new input the user has started typing).
-        if !is_queued_prompt {
-            self.editor.update(ctx, |editor, ctx| {
-                editor.clear_buffer(ctx);
-            });
-        }
-
         // Enter agent view if not already active
         if FeatureFlag::AgentView.is_enabled()
             && !self.agent_view_controller.as_ref(ctx).is_active()
@@ -4069,6 +4086,19 @@ impl Input {
                     },
                     ctx,
                 );
+            });
+        }
+
+        // A queued prompt was checked before it got here.
+        if !is_queued_prompt && self.holds_back_input(ctx) {
+            return true;
+        }
+
+        // Clear the buffer (unless this is a queued-prompt auto-send, in which case
+        // the buffer may contain new input the user has started typing).
+        if !is_queued_prompt {
+            self.editor.update(ctx, |editor, ctx| {
+                editor.clear_buffer(ctx);
             });
         }
 
@@ -6974,7 +7004,7 @@ impl Input {
         let closed_context_details = self
             .agent_input_footer
             .update(ctx, |footer, ctx| footer.close_context_details(ctx));
-        if closed_context_details {
+        if closed_context_details || self.dismiss_fit_warning(ctx) {
             return;
         }
         let vim_mode = self.editor.as_ref(ctx).vim_mode(ctx);
@@ -7706,6 +7736,8 @@ impl Input {
 
         match event {
             EditorEvent::Edited(edit_origin) => {
+                self.refresh_fit_warning(ctx);
+
                 // We should ideally be handling all `Edited` events, not just those that are
                 // marked EditOrigin. However, we receive the notification that the block has
                 // completed, in the same event we clear the input box per-command. Due to how
@@ -10555,11 +10587,7 @@ impl Input {
         })
     }
 
-    pub(crate) fn initiate_create_new_project(
-        &mut self,
-        ai_query: String,
-        ctx: &mut ViewContext<Self>,
-    ) {
+    fn enter_agent_view_for_project(&mut self, ctx: &mut ViewContext<Self>) {
         if FeatureFlag::AgentView.is_enabled()
             && !self.agent_view_controller.as_ref(ctx).is_active()
         {
@@ -10568,6 +10596,14 @@ impl Input {
                     controller.try_enter_agent_view(None, AgentViewEntryOrigin::ProjectEntry, ctx);
             });
         }
+    }
+
+    pub(crate) fn initiate_create_new_project(
+        &mut self,
+        ai_query: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        self.enter_agent_view_for_project(ctx);
         self.ai_controller.update(ctx, move |controller, ctx| {
             controller.send_slash_command_request(
                 SlashCommandRequest::CreateNewProject { query: ai_query },
@@ -10577,14 +10613,7 @@ impl Input {
     }
 
     pub(crate) fn initiate_clone_repository(&mut self, url: String, ctx: &mut ViewContext<Self>) {
-        if FeatureFlag::AgentView.is_enabled()
-            && !self.agent_view_controller.as_ref(ctx).is_active()
-        {
-            self.agent_view_controller.update(ctx, |controller, ctx| {
-                let _ =
-                    controller.try_enter_agent_view(None, AgentViewEntryOrigin::ProjectEntry, ctx);
-            });
-        }
+        self.enter_agent_view_for_project(ctx);
         self.ai_controller.update(ctx, move |controller, ctx| {
             controller.send_slash_command_request(SlashCommandRequest::CloneRepository { url }, ctx)
         });
@@ -11049,13 +11078,20 @@ impl Input {
     /// Cancels the in-flight stream first so slash/skill paths don't trip the in-flight assertion.
     /// `is_for_same_conversation: true` keeps the conversation status `InProgress` so the warping
     /// indicator stays visible.
+    ///
+    /// Returns whether the prompt was submitted: one that won't fit in the context window
+    /// is held back ([`Self::holds_back_queued_prompt`]).
     pub(crate) fn submit_queued_prompt(
         &mut self,
         prompt: String,
         conversation_id: AIConversationId,
         query_id: QueuedQueryId,
         ctx: &mut ViewContext<Self>,
-    ) {
+    ) -> bool {
+        if self.holds_back_queued_prompt(&prompt, conversation_id, query_id, ctx) {
+            return false;
+        }
+
         self.ai_controller.update(ctx, |controller, ctx| {
             controller.cancel_conversation_progress(
                 conversation_id,
@@ -11095,7 +11131,7 @@ impl Input {
         };
 
         if handled {
-            return;
+            return true;
         }
 
         // A fired queued row always belongs to the existing conversation that finished, so we
@@ -11111,6 +11147,7 @@ impl Input {
         });
 
         ctx.emit(Event::ExecuteAIQuery);
+        true
     }
 
     /// Submits `prompt` immediately as a regular (non-queued) user query — the same controller
@@ -11290,16 +11327,19 @@ impl Input {
         true
     }
 
+    /// Call when a message is sent, so an image that's still loading doesn't go to the next.
+    pub(crate) fn stop_loading_images(&mut self, ctx: &mut ViewContext<Self>) {
+        self.editor.update(ctx, |editor, ctx| {
+            editor.abort_attached_images_future_handle(ctx);
+        });
+    }
+
     /// Submit the input buffer contents as an AI query.
     fn submit_ai_query(
         &mut self,
         zero_state_prompt_suggestion_type: Option<ZeroStatePromptSuggestionType>,
         ctx: &mut ViewContext<Self>,
     ) {
-        self.editor.update(ctx, |editor, ctx| {
-            editor.abort_attached_images_future_handle(ctx);
-        });
-
         // If the agent view is inactive but the current input is detected as AI, submitting
         // this query triggers entering the agent view.
         if FeatureFlag::AgentView.is_enabled()
@@ -11342,6 +11382,7 @@ impl Input {
         }
 
         if let Some(zero_state_prompt_suggestion_type) = zero_state_prompt_suggestion_type {
+            self.stop_loading_images(ctx);
             return self.ai_controller.update(ctx, move |controller, ctx| {
                 controller.send_zero_state_prompt_suggestion(zero_state_prompt_suggestion_type, ctx)
             });
@@ -11355,6 +11396,12 @@ impl Input {
         if ai_query.is_empty() {
             return;
         }
+
+        if self.holds_back_input(ctx) {
+            return;
+        }
+
+        self.stop_loading_images(ctx);
 
         IgnoredSuggestionsModel::handle(ctx).update(ctx, |model, ctx| {
             model.remove_ignored_suggestion(ai_query.clone(), SuggestionType::AIQuery, ctx);
@@ -11704,6 +11751,7 @@ impl Input {
                             reason: InputEmptyStateChangeReason::UserCommandCompleted,
                         });
                     }
+                    self.refresh_fit_warning(ctx);
                 }
             } else {
                 // For agent-executed commands, still update the latest block ID but don't clear the buffer
