@@ -283,6 +283,7 @@ struct Seen {
     /// `x-api-key` or `authorization`, whichever was sent.
     key: Option<String>,
     anthropic_version: Option<String>,
+    headers: HeaderMap,
     body: String,
 }
 
@@ -365,6 +366,7 @@ async fn answer(
         path,
         key: header_text("x-api-key").or_else(|| header_text("authorization")),
         anthropic_version: header_text("anthropic-version"),
+        headers,
         body,
     };
     shared.seen.lock().unwrap().push(request.clone());
@@ -1867,4 +1869,135 @@ fn a_custom_servers_window_is_llamacpps_or_vllms_and_never_litellms() {
     // LiteLLM's is the largest of a group's deployments.
     let groups = ok(json!({"data": [{"model_group": "m", "max_input_tokens": 200_000}]}));
     assert_eq!(refreshed(none(), groups, one()), None);
+}
+
+#[test]
+fn go_catalog_uses_workspace_auth_without_inference_headers() {
+    let server = FakeServer::start(|_| {
+        ok(json!({"data":[
+            {"id":"embedding","type":"embedding"},
+            {"id":"decision","type":"decision"},
+            {"id":"translated","type":"chat","limit":{"context":1050000,"input":922000,"output":128000},
+            "capabilities":{"reasoning":{"toggle":true,"effort":["future","max","low"],"default":{"type":"effort","value":"low"}}}},
+            {"id":"native","type":"chat","limit":{"context":500000,"output":500000},"capabilities":{"reasoning":{"toggle":true}}}
+        ]}))
+    });
+    let catalog = format!("{}/v1/models", server.base_url);
+    for key in [None, Some("workspace-key")] {
+        let mut conn = connection("go", "opencode-go", &server.base_url, key);
+        conn.headers = serde_json::from_str(r#"{"x-other":"${SESSION_UUID}"}"#).unwrap();
+        let profile = headers::Profile {
+            models: &catalog,
+            user_agent: "Uncaged/test",
+            session_header: "x-opencode-session",
+        };
+        let found = go_models(fetcher(&conn, &server.base_url, FAST).unwrap(), profile).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].context_window, Some(922000));
+        assert_eq!(found[0].max_output, Some(128000));
+        assert_eq!(levels(&found[0]), Some(vec!["low", "max", "future"]));
+        assert_eq!(
+            found[0].effort.as_ref().unwrap().default.as_deref(),
+            Some("low")
+        );
+        assert_eq!(levels(&found[1]), Some(vec![]));
+        let mut cache = ModelCache::default();
+        cache.record_success(&conn.id, &server.base_url, found, 1);
+        let limits = conn.limits_in(&cache, "native");
+        assert_eq!(limits.max_output.tokens, 8192);
+        assert!(limits.usable_input().unwrap() > 0);
+        assert_eq!(
+            conn.limits_in(&cache, "translated").usable_input(),
+            Some(895_368)
+        );
+        conn.model_limits.insert(
+            "translated".into(),
+            crate::ModelLimits {
+                context_window: Some(100_000),
+                max_output: Some(4_000),
+            },
+        );
+        assert_eq!(
+            conn.limits_in(&cache, "translated").usable_input(),
+            Some(94_000)
+        );
+        let seen = server.seen().pop().unwrap();
+        assert_eq!(seen.key, key.map(|k| format!("Bearer {k}")));
+        assert_eq!(seen.path, "/v1/models");
+        assert_eq!(seen.headers["user-agent"], "Uncaged/test");
+        assert!(!seen.headers.contains_key("x-opencode-session"));
+        assert!(!seen.headers.contains_key("x-other"));
+    }
+}
+
+#[test]
+fn go_catalog_does_not_retry_rejected_credentials_or_cache_partial_keys() {
+    let server = FakeServer::start(|_| (401, None, format!("{}private-sentinel", "a".repeat(195))));
+    let conn = connection(
+        "go",
+        "opencode-go",
+        &server.base_url,
+        Some("private-sentinel"),
+    );
+    let profile = headers::Profile {
+        models: &server.base_url,
+        user_agent: "Uncaged/test",
+        session_header: "x-opencode-session",
+    };
+    let err = go_models(fetcher(&conn, &server.base_url, FAST).unwrap(), profile)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("401"));
+    assert!(!err.contains("priva"));
+    assert_eq!(server.seen().len(), 1);
+}
+
+#[test]
+fn unusable_go_catalog_preserves_last_good_metadata_on_disk() {
+    let server = FakeServer::start(|path| match path {
+        "/valid" => ok(json!({"data":[
+            {"id":"m","type":"chat","limit":{"input":922000,"output":128000},
+             "capabilities":{"reasoning":{"effort":["low","high"]}}},
+            {"id":"sparse","type":"chat"}
+        ]})),
+        "/missing" => ok(json!({"data":[{"id":"m","type":"chat"}]})),
+        "/empty" => ok(json!({"data":[]})),
+        "/forbidden" => (403, None, "access denied".into()),
+        _ => ok(json!({"data":[{"id":" ","type":"chat"},{"id":"m","type":"embedding"}]})),
+    });
+    let conn = connection("go", "opencode-go", &server.base_url, Some("workspace-key"));
+    let path = temp_cache();
+    let run = |route: &str| {
+        let catalog = format!("{}{route}", server.base_url);
+        let profile = headers::Profile {
+            models: &catalog,
+            user_agent: "Uncaged/test",
+            session_header: "x-opencode-session",
+        };
+        refresh_using(&conn, &path, || {
+            go_models(fetcher(&conn, &server.base_url, FAST)?, profile).map(Found::complete)
+        })
+    };
+    assert_eq!(run("/valid").unwrap(), RefreshOutcome::Refreshed);
+    let original = load_from(&path);
+    let good = original.entry("go", &server.base_url).unwrap();
+    assert_eq!(good.models.len(), 2);
+    assert_eq!(good.models[0].context_window, Some(922000));
+    assert_eq!(good.models[0].max_output, Some(128000));
+    assert_eq!(levels(&good.models[0]), Some(vec!["low", "high"]));
+    for (route, reason) in [
+        ("/missing", "without metadata"),
+        ("/empty", "no chat models"),
+        ("/unusable", "no chat models"),
+        ("/forbidden", "403"),
+    ] {
+        let error = run(route).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+        let persisted = load_from(&path);
+        let cached = persisted.entry("go", &server.base_url).unwrap();
+        assert_eq!(cached.models, good.models);
+        assert_eq!(cached.fetched_at, good.fetched_at);
+        assert_eq!(cached.error.as_ref().unwrap().message, error);
+    }
+    assert_eq!(server.seen().len(), 5);
 }

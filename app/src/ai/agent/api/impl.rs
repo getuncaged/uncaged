@@ -137,7 +137,11 @@ pub async fn generate_multi_agent_output(
     // model connected (or on wasm, where the engine is not built) the turn fails with
     // `NO_MODEL_CONNECTED`; Uncaged never sends the prompt to a remote server.
     #[cfg(not(target_family = "wasm"))]
-    if let Some(stream) = uncaged_engine::run_if_active(&request) {
+    let options = uncaged_engine::RunOptions {
+        sessions: params.provider_sessions,
+    };
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(stream) = uncaged_engine::run_if_active(&request, &options) {
         log::info!("Uncaged: routing Agent Mode turn to local engine");
         return Ok(Box::pin(
             stream

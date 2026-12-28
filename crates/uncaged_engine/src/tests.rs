@@ -84,6 +84,7 @@ fn config_serializes_with_expected_tag() {
             effort_style: None,
             model_controls: Default::default(),
             label: Some("lmstudio".into()),
+            headers: Default::default(),
             router: false,
         },
     };
@@ -965,6 +966,7 @@ fn effort_serializes_as_lowercase_and_is_omitted_when_unset() {
         model: "qwen".into(),
         max_tokens: 8192,
         label: None,
+        headers: Default::default(),
         router: false,
         effort_choice: None,
         effort_levels: None,

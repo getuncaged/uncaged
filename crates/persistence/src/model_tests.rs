@@ -104,6 +104,7 @@ fn is_restorable_accepts_empty_and_single_task_conversations() {
 #[test]
 fn agent_conversation_data_roundtrips_last_event_sequence() {
     let data = AgentConversationData {
+        provider_sessions: Default::default(),
         server_conversation_token: None,
         conversation_usage_metadata: None,
         reverted_action_ids: None,
@@ -141,6 +142,7 @@ fn agent_conversation_data_accepts_legacy_orchestration_avatar_id() {
 #[test]
 fn agent_conversation_data_roundtrips_remote_child_marker() {
     let data = AgentConversationData {
+        provider_sessions: Default::default(),
         server_conversation_token: None,
         conversation_usage_metadata: None,
         reverted_action_ids: None,
@@ -165,6 +167,7 @@ fn agent_conversation_data_roundtrips_remote_child_marker() {
 #[test]
 fn agent_conversation_data_roundtrips_optimistic_root_marker() {
     let data = AgentConversationData {
+        provider_sessions: Default::default(),
         server_conversation_token: None,
         conversation_usage_metadata: None,
         reverted_action_ids: None,
@@ -201,6 +204,7 @@ fn agent_conversation_data_deserializes_legacy_payload_without_last_event_sequen
 #[test]
 fn agent_conversation_data_skips_serializing_none_last_event_sequence() {
     let data = AgentConversationData {
+        provider_sessions: Default::default(),
         server_conversation_token: None,
         conversation_usage_metadata: None,
         reverted_action_ids: None,
@@ -227,6 +231,7 @@ fn agent_conversation_data_skips_serializing_none_last_event_sequence() {
 #[test]
 fn agent_conversation_data_roundtrips_pinned() {
     let data = AgentConversationData {
+        provider_sessions: Default::default(),
         server_conversation_token: None,
         conversation_usage_metadata: None,
         reverted_action_ids: None,
@@ -251,6 +256,7 @@ fn agent_conversation_data_roundtrips_pinned() {
 #[test]
 fn agent_conversation_data_skips_serializing_unpinned() {
     let data = AgentConversationData {
+        provider_sessions: Default::default(),
         server_conversation_token: None,
         conversation_usage_metadata: None,
         reverted_action_ids: None,

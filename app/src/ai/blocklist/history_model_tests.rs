@@ -348,6 +348,7 @@ fn test_initialize_historical_conversations_resolves_parent_agent_id_children_vi
             persisted_agent_conversation(
                 child_id,
                 AgentConversationData {
+                    provider_sessions: Default::default(),
                     server_conversation_token: Some("child-token".to_string()),
                     conversation_usage_metadata: None,
                     reverted_action_ids: None,
@@ -370,6 +371,7 @@ fn test_initialize_historical_conversations_resolves_parent_agent_id_children_vi
             persisted_agent_conversation(
                 parent_id,
                 AgentConversationData {
+                    provider_sessions: Default::default(),
                     server_conversation_token: Some("parent-token".to_string()),
                     conversation_usage_metadata: None,
                     reverted_action_ids: None,
@@ -420,6 +422,7 @@ fn test_initialize_historical_conversations_uses_root_task_description_title() {
                 id: 0,
                 conversation_id: conversation_id.to_string(),
                 conversation_data: serde_json::to_string(&AgentConversationData {
+                    provider_sessions: Default::default(),
                     server_conversation_token: Some("renamed-title-token".to_string()),
                     conversation_usage_metadata: None,
                     reverted_action_ids: None,
@@ -484,6 +487,7 @@ fn test_initialize_historical_conversations_eagerly_hydrates_orchestration_child
             persisted_agent_conversation(
                 child_id,
                 AgentConversationData {
+                    provider_sessions: Default::default(),
                     server_conversation_token: Some("child-token".to_string()),
                     conversation_usage_metadata: None,
                     reverted_action_ids: None,
@@ -507,6 +511,7 @@ fn test_initialize_historical_conversations_eagerly_hydrates_orchestration_child
             persisted_agent_conversation(
                 parent_id,
                 AgentConversationData {
+                    provider_sessions: Default::default(),
                     server_conversation_token: Some("parent-token".to_string()),
                     conversation_usage_metadata: None,
                     reverted_action_ids: None,
@@ -2115,9 +2120,15 @@ fn test_truncate_from_exchange_to_empty_persist_event_has_empty_updated_tasks() 
                 .update_cost_and_usage_for_request(None, vec![], Some(usage), true, ctx)
                 .expect("usage should update");
             assert_eq!(conversation.estimated_tokens(), Some(700));
+            #[cfg(not(target_family = "wasm"))]
+            {
+                conversation.provider_sessions = test_provider_sessions();
+            }
             conversation
                 .truncate_from_exchange(exchange_id, ctx)
                 .expect("truncating from an existing exchange must succeed");
+            #[cfg(not(target_family = "wasm"))]
+            assert!(conversation.provider_sessions.snapshot().is_empty());
             assert_eq!(conversation.estimated_tokens(), None);
             assert_eq!(conversation.reported_input_tokens(), None);
         });
@@ -2283,6 +2294,17 @@ fn test_two_restart_cycles_keep_exactly_one_server_root_task_row() {
     });
 }
 
+#[cfg(not(target_family = "wasm"))]
+fn test_provider_sessions() -> uncaged_engine::SessionIds {
+    uncaged_engine::SessionIds::restore(
+        &[(
+            "https://example.org/v1".to_string(),
+            Uuid::new_v4().to_string(),
+        )]
+        .into(),
+    )
+}
+
 #[test]
 fn test_initialize_output_for_response_stream_persists_updated_conversation_state() {
     App::test((), |mut app| async move {
@@ -2330,6 +2352,15 @@ fn test_initialize_output_for_response_stream_persists_updated_conversation_stat
                 .unwrap();
         });
 
+        #[cfg(not(target_family = "wasm"))]
+        let sessions = test_provider_sessions();
+        #[cfg(not(target_family = "wasm"))]
+        history_model.update(&mut app, |history_model, _| {
+            history_model
+                .conversation_mut(&conversation_id)
+                .unwrap()
+                .provider_sessions = sessions.clone();
+        });
         let server_token = "stream-init-token".to_string();
         let run_id = Uuid::new_v4().to_string();
         history_model.update(&mut app, |history_model, ctx| {
@@ -2354,6 +2385,8 @@ fn test_initialize_output_for_response_stream_persists_updated_conversation_stat
         let restored =
             convert_persisted_conversation_to_ai_conversation_with_metadata(persisted_conversation)
                 .expect("persisted StreamInit conversation should be restorable");
+        #[cfg(not(target_family = "wasm"))]
+        assert_eq!(restored.provider_sessions.snapshot(), sessions.snapshot());
 
         assert_eq!(
             restored
@@ -2633,6 +2666,7 @@ fn test_find_by_token_after_insert_forked_conversation_from_tasks() {
 
         let forked_conversation_id = AIConversationId::new();
         let conversation_data = AgentConversationData {
+            provider_sessions: Default::default(),
             server_conversation_token: Some("forked-token".to_string()),
             conversation_usage_metadata: None,
             reverted_action_ids: None,
@@ -2827,6 +2861,7 @@ fn test_fork_then_bind_handoff_token_resolves_to_forked_conversation() {
             source_id,
             vec![root_task],
             Some(AgentConversationData {
+                provider_sessions: Default::default(),
                 server_conversation_token: Some("src-token".to_string()),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
@@ -2914,6 +2949,7 @@ fn test_fork_then_bind_handoff_token_persists_to_restored_conversation() {
             source_id,
             vec![root_task],
             Some(AgentConversationData {
+                provider_sessions: Default::default(),
                 server_conversation_token: Some("src-token".to_string()),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
@@ -3026,6 +3062,7 @@ fn test_fork_then_bind_handoff_token_updates_cached_metadata_and_emits_refresh_e
             source_id,
             vec![root_task],
             Some(AgentConversationData {
+                provider_sessions: Default::default(),
                 server_conversation_token: Some("src-token".to_string()),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
@@ -3154,6 +3191,12 @@ fn test_fork_conversation_preserves_task_ids_when_requested() {
             source_id,
             vec![root_task, subtask],
             Some(AgentConversationData {
+                #[cfg(not(target_family = "wasm"))]
+                provider_sessions: crate::persistence::model::ProviderSessions(
+                    test_provider_sessions().snapshot(),
+                ),
+                #[cfg(target_family = "wasm")]
+                provider_sessions: Default::default(),
                 server_conversation_token: Some("src-token".to_string()),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
@@ -3185,6 +3228,11 @@ fn test_fork_conversation_preserves_task_ids_when_requested() {
                 .fork_conversation(&source, "[Fork] ", true, None, ctx)
                 .expect("fork must succeed when sqlite sender is wired up");
 
+            #[cfg(not(target_family = "wasm"))]
+            {
+                assert!(!source.provider_sessions.snapshot().is_empty());
+                assert!(forked.provider_sessions.snapshot().is_empty());
+            }
             let forked_tasks: Vec<&uncaged_agent_api::Task> =
                 forked.all_tasks().filter_map(|t| t.source()).collect();
             let forked_root = forked_tasks
@@ -3304,6 +3352,7 @@ fn test_fork_conversation_title_override_replaces_prefix() {
             source_id,
             vec![root_task],
             Some(AgentConversationData {
+                provider_sessions: Default::default(),
                 server_conversation_token: None,
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
@@ -3396,6 +3445,7 @@ fn hydrate_remote_child_placeholder_with_cloud_transcript_preserves_placeholder_
             placeholder_id,
             vec![placeholder_root],
             Some(AgentConversationData {
+                provider_sessions: Default::default(),
                 server_conversation_token: None,
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
@@ -3442,6 +3492,7 @@ fn hydrate_remote_child_placeholder_with_cloud_transcript_preserves_placeholder_
             cloud_id,
             cloud_tasks.clone(),
             Some(AgentConversationData {
+                provider_sessions: Default::default(),
                 server_conversation_token: Some("cloud-token".to_string()),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,

@@ -1215,7 +1215,7 @@ async fn the_limit_the_editor_shows_is_the_one_sent() {
             provider: conn.to_provider(),
         };
 
-        providers::build(&config, "gh139", None)
+        providers::build(&config, "gh139", None, &Default::default())
             .stream(plain_conversation())
             .collect::<Vec<_>>()
             .await;

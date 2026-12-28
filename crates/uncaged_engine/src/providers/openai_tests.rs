@@ -22,6 +22,7 @@ use crate::rejections::{self, Omission, RejectedItem, Rejection, Target};
 fn provider(base_url: &str, model: &str, effort: Option<&str>) -> OpenAiProvider {
     OpenAiProvider {
         base_url: base_url.into(),
+        headers: Ok(Default::default()),
         api_key: None,
         model: model.into(),
         max_tokens: 4096,
@@ -757,6 +758,7 @@ const NO_EFFORT: &str = r#"{"error":{"message":"reasoning_effort is not supporte
 fn fake_provider(server: &FakeServer, model: &str) -> OpenAiProvider {
     OpenAiProvider {
         base_url: server.base_url.clone(),
+        headers: Ok(Default::default()),
         api_key: None,
         model: model.into(),
         max_tokens: 1024,
@@ -1518,7 +1520,7 @@ async fn effort_sent_by(fields: Value) -> Option<String> {
         .extend(fields.as_object().unwrap().clone());
     let config: UncagedConfig =
         serde_json::from_value(json!({"enabled": true, "provider": provider})).unwrap();
-    let events: Vec<_> = providers::build(&config, "c", None)
+    let events: Vec<_> = providers::build(&config, "c", None, &Default::default())
         .stream(conversation(None, Vec::new()))
         .collect()
         .await;
@@ -1604,7 +1606,7 @@ async fn a_saved_rejection_leaves_its_item_out_at_its_own_endpoint_until_forgott
         .unwrap()
     };
     let send = |base_url: String| async move {
-        let events: Vec<_> = providers::build(&config(&base_url), "c", None)
+        let events: Vec<_> = providers::build(&config(&base_url), "c", None, &Default::default())
             .stream(conversation(None, Vec::new()))
             .collect()
             .await;
@@ -1699,6 +1701,7 @@ fn from_connection(conn: &Connection) -> OpenAiProvider {
     let state = conn.effort_state(&Default::default());
     OpenAiProvider {
         base_url: conn.base_url.clone(),
+        headers: Ok(Default::default()),
         api_key: None,
         model: conn.model.clone(),
         max_tokens: 1024,
@@ -1920,5 +1923,144 @@ fn a_cut_off_reply_still_has_its_size() {
             ]
         ),
         "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn go_request_has_one_managed_session_and_client_identity() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let base = crate::headers::GO_BASE;
+    let mut client = provider(base, "glm-5.3-flash", None);
+    let rules: crate::StoredHeaders =
+        serde_json::from_str(r#"{"X-OpenCode-Session":"${SESSION_UUID}"}"#).unwrap();
+    client.headers = rules.resolve(base, crate::headers::profile(base), &Default::default());
+    let req = client.request(&json!({})).unwrap().build().unwrap();
+    assert_eq!(req.url().as_str(), format!("{base}/chat/completions"));
+    assert_eq!(
+        req.headers().get_all("x-opencode-session").iter().count(),
+        1
+    );
+    assert!(
+        req.headers()["user-agent"]
+            .to_str()
+            .unwrap()
+            .starts_with("Uncaged-Engine/")
+    );
+}
+
+#[tokio::test]
+async fn configured_session_survives_retry_and_redacts_echoed_headers() {
+    let server = FakeServer::start(vec![(400, NO_EFFORT), (200, SAYS_DONE)]).await;
+    let mut client = fake_provider(&server, "gh136");
+    let rules: crate::StoredHeaders =
+        serde_json::from_str(r#"{"x-test":"${SESSION_UUID}"}"#).unwrap();
+    client.headers = rules.resolve(&server.base_url, None, &Default::default());
+    client.api_key = Some("secret-sentinel".into());
+    assert!(matches!(
+        run(&client).await.last(),
+        Some(ProviderEvent::Done)
+    ));
+    let requests = server.headers();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["x-test"], requests[1]["x-test"]);
+    assert_eq!(requests[0]["authorization"], "Bearer secret-sentinel");
+    let session = requests[0]["x-test"].to_str().unwrap();
+    let echo = format!("reset in 10 minutes, secret-sentinel {session}");
+    let sse = format!("data: {{\"error\":{{\"message\":\"{echo}\"}}}}\n\n");
+    let after_output = format!(
+        "data: {}\n\n{sse}",
+        json!({"choices":[{"index":0,"delta":{"content":"Hello"}}]})
+    );
+    for (status, body) in [
+        (429, echo.as_str()),
+        (200, sse.as_str()),
+        (200, after_output.as_str()),
+    ] {
+        let failure = FakeServer::start(vec![(status, body)]).await;
+        client.base_url = failure.base_url.clone();
+        let events = run(&client).await;
+        let Some(ProviderEvent::Error(message)) = events.last() else {
+            panic!("{events:?}")
+        };
+        assert!(message.contains("reset in 10 minutes"));
+        assert!(!message.contains("secret-sentinel") && !message.contains(session));
+    }
+}
+
+#[tokio::test]
+async fn invalid_headers_stop_before_network_and_redirects_are_not_followed() {
+    let server = FakeServer::start(vec![(307, "/redirected"), (200, SAYS_DONE)]).await;
+    let mut client = fake_provider(&server, "gh136-redirect");
+    let invalid: crate::StoredHeaders = serde_json::from_str(r#"{"x":"private-value"}"#).unwrap();
+    client.headers = invalid.resolve(&server.base_url, None, &Default::default());
+    assert!(
+        matches!(run(&client).await.as_slice(), [ProviderEvent::Error(e)] if e.contains("headers[0]") && !e.contains("private-value"))
+    );
+    assert!(server.requests().is_empty());
+    client.headers = crate::StoredHeaders::default().resolve(
+        &server.base_url,
+        crate::headers::profile(crate::headers::GO_BASE),
+        &Default::default(),
+    );
+    assert!(matches!(
+        run(&client).await.as_slice(),
+        [ProviderEvent::Error(_)]
+    ));
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn custom_session_from_config_is_stable_across_engine_turns_and_header_errors_are_terminal() {
+    use crate::proto::api;
+    let server = FakeServer::start(vec![(200, SAYS_DONE), (200, SAYS_DONE)]).await;
+    let config = |value: &str| {
+        serde_json::from_value::<UncagedConfig>(json!({
+            "enabled":true, "provider":{
+                "kind":"openai_compatible","base_url":server.base_url,"model":"chat",
+                "headers":{"X-Conversation-ID":value}
+            }
+        }))
+        .unwrap()
+    };
+    let options = crate::RunOptions::default();
+    let request = api::Request {
+        metadata: Some(api::request::Metadata {
+            conversation_id: "copyable-debug-id".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        let stream = crate::run_turn(&config("${SESSION_UUID}"), &request, &options);
+        assert_eq!(options.sessions.snapshot().len(), 1);
+        let events: Vec<_> = stream.collect().await;
+        assert!(events.iter().all(Result::is_ok));
+    }
+    let sent = server.headers();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["x-conversation-id"], sent[1]["x-conversation-id"]);
+    assert_ne!(sent[0]["x-conversation-id"], "copyable-debug-id");
+    assert!(!sent[0].contains_key("x-opencode-session"));
+
+    let events: Vec<_> = crate::run_turn(&config("private-sentinel"), &request, &options)
+        .collect()
+        .await;
+    assert!(events.iter().all(Result::is_ok));
+    let finished = events.last().unwrap().as_ref().unwrap();
+    assert_eq!(
+        finished,
+        &crate::wire::finished_error("Connection headers[0]: unsupported header source", None)
+    );
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn local_placeholder_key_keeps_recovery_instructions_readable() {
+    let server = FakeServer::start(vec![(404, "model not found, try ollama pull llama3")]).await;
+    let mut client = fake_provider(&server, "gh136-placeholder");
+    client.api_key = Some("ollama".into());
+    let events = run(&client).await;
+    assert!(
+        matches!(events.last(), Some(ProviderEvent::Error(message)) if message.contains("ollama pull llama3"))
     );
 }

@@ -64,7 +64,7 @@ pub struct UncagedConfig {
 /// dialect, so a single variant + base URL covers "any API" and "any local
 /// model". `Anthropic` gets its own variant because the Messages API differs.
 /// `Acp` delegates the whole agent loop to a CLI you already pay for.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum ProviderConfig {
     #[serde(rename = "anthropic")]
@@ -118,6 +118,8 @@ pub enum ProviderConfig {
     /// Any OpenAI Chat Completions-compatible endpoint.
     #[serde(rename = "openai_compatible")]
     OpenAiCompatible {
+        #[serde(default, skip_serializing_if = "crate::StoredHeaders::is_empty")]
+        headers: crate::StoredHeaders,
         /// Full base URL including the `/v1` suffix, e.g.
         /// `https://api.openai.com/v1` or `http://localhost:11434/v1`.
         base_url: String,
@@ -240,6 +242,12 @@ fn default_max_tokens() -> u32 {
     DEFAULT_MAX_TOKENS
 }
 
+impl std::fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProviderConfig(..)")
+    }
+}
+
 impl UncagedConfig {
     /// A short human description of the active backend, for logs and the
     /// settings UI status line.
@@ -354,7 +362,12 @@ fn read_file_config() -> Option<UncagedConfig> {
     match serde_json::from_str::<UncagedConfig>(&contents) {
         Ok(cfg) => Some(cfg),
         Err(err) => {
-            tracing::warn!("uncaged: failed to parse {}: {err}", path.display());
+            tracing::warn!(
+                "uncaged: failed to parse {} at {}:{}",
+                path.display(),
+                err.line(),
+                err.column()
+            );
             None
         }
     }
@@ -392,6 +405,7 @@ fn read_env_config() -> Option<UncagedConfig> {
                 model: model.unwrap_or_else(|| "gpt-4o".to_string()),
                 max_tokens: DEFAULT_MAX_TOKENS,
                 label: Some(provider.clone()),
+                headers: Default::default(),
                 router: provider == "openrouter",
                 effort_choice: None,
                 effort_levels: None,

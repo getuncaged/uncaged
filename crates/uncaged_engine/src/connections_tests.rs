@@ -82,6 +82,7 @@ fn usable_rules() {
         label: "Claude Code".into(),
         wire: "cli".into(),
         base_url: String::new(),
+        headers: Default::default(),
         api_key: None,
         model: "sonnet".into(),
         cli_command: vec!["claude-code-acp".into()],
@@ -106,6 +107,7 @@ fn usable_rules() {
         label: "OpenAI".into(),
         wire: "openai_compatible".into(),
         base_url: "https://api.openai.com/v1".into(),
+        headers: Default::default(),
         api_key: None,
         model: "gpt-4o".into(),
         cli_command: vec![],
@@ -135,6 +137,7 @@ fn to_provider_maps_each_wire() {
         label: "Anthropic".into(),
         wire: "anthropic".into(),
         base_url: String::new(),
+        headers: Default::default(),
         api_key: Some("sk-ant".into()),
         model: "claude-sonnet-4-5".into(),
         cli_command: vec![],
@@ -168,6 +171,7 @@ fn to_provider_maps_each_wire() {
         label: "Gemini".into(),
         wire: "cli".into(),
         base_url: String::new(),
+        headers: Default::default(),
         api_key: None,
         model: String::new(),
         cli_command: vec!["gemini".into(), "--experimental-acp".into()],
@@ -196,6 +200,7 @@ fn cli_connection(preset: &str, command: &str, effort: Option<&str>) -> connecti
         label: preset.into(),
         wire: "cli".into(),
         base_url: String::new(),
+        headers: Default::default(),
         api_key: None,
         model: "sonnet".into(),
         cli_command: vec![command.into()],
@@ -403,6 +408,7 @@ fn seeds_roster_from_existing_engine_json() {
         enabled: true,
         provider: ProviderConfig::OpenAiCompatible {
             base_url: "http://127.0.0.1:1234/v1".into(),
+            headers: Default::default(),
             api_key: None,
             model: "local-model".into(),
             max_tokens: 8192,
@@ -1216,6 +1222,7 @@ fn a_seeding_engine_json_keeps_a_style_that_differs_from_the_presets() {
         enabled: true,
         provider: ProviderConfig::OpenAiCompatible {
             base_url: "https://openrouter.ai/api/v1".into(),
+            headers: Default::default(),
             api_key: Some("sk-test".into()),
             model: "openai/gpt-5".into(),
             max_tokens: 8192,
@@ -1376,6 +1383,7 @@ fn an_http_connection_projects_its_choice_its_levels_and_the_level_for_earlier_v
     let conn = connections::Connection {
         id: "openai-conn".into(),
         preset: "openai".into(),
+        headers: Default::default(),
         api_key: None,
         label: "OpenAI".into(),
         wire: "openai_compatible".into(),
@@ -1591,4 +1599,100 @@ fn the_editor_can_change_the_default_output_limit_and_leaves_it_when_it_says_not
     assert_eq!(max_tokens(&id), 20_000);
     save(Some(&id), Some(0));
     assert_eq!(max_tokens(&id), 20_000, "0 isn't a limit");
+}
+
+#[test]
+fn session_headers_survive_seeding_and_guard_standalone_config_edits() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let engine = dir.join("engine.json");
+    let initial = r#"{"enabled":true,"provider":{"kind":"openai_compatible","model":"chat","api_key":"sentinel","base_url":"https://example.org/v1","headers":{"X-Test":"${SESSION_UUID}"}}}"#;
+    std::fs::write(&engine, initial).unwrap();
+    let roster = connections::load_or_seed();
+    let conn = roster.active().unwrap();
+    connections::set_active(&conn.id).unwrap();
+    let projected: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&engine).unwrap()).unwrap();
+    assert_eq!(
+        projected["provider"]["headers"]["X-Test"],
+        "${SESSION_UUID}"
+    );
+    for edit in [
+        initial.replace("X-Test", "X-Other"),
+        initial.replace("X-Test", r#"X-Test":"bad","X-Test"#),
+    ] {
+        std::fs::write(&engine, &edit).unwrap();
+        connections::refresh_projection().unwrap();
+        connections::reproject_if_active(&conn.id).unwrap();
+        assert_eq!(std::fs::read_to_string(&engine).unwrap(), edit);
+    }
+}
+
+#[test]
+fn unsupported_secret_does_not_hide_or_break_other_connections() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let mut invalid = Connection::from_preset(catalog::preset_by_id("custom"), "broken".into());
+    invalid.headers = serde_json::from_str(
+        r#"{"X-Secret":{"secret":"private-value","destination":"https://example.org"}}"#,
+    )
+    .unwrap();
+    let valid = Connection::from_preset(catalog::preset_by_id("ollama"), "local".into());
+    let roster = connections::Roster {
+        active_id: Some("local".into()),
+        connections: vec![invalid, valid],
+    };
+    std::fs::write(
+        dir.join("connections.json"),
+        serde_json::to_string(&roster).unwrap(),
+    )
+    .unwrap();
+    connections::set_active("local").unwrap();
+    let read = connections::load();
+    assert_eq!(read.connections.len(), 2);
+    assert!(read.active().unwrap().usable());
+    assert!(!format!("{read:?}").contains("private-value"));
+    assert!(
+        serde_json::to_string(&read)
+            .unwrap()
+            .contains("private-value")
+    );
+}
+
+#[test]
+fn go_setup_seeds_the_preset_and_key_changes_supersede_in_flight_discovery() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let cache = dir.join("test-models.json");
+    std::fs::write(
+        dir.join("engine.json"),
+        r#"{"enabled":true,"provider":{"kind":"openai_compatible","base_url":"https://opencode.ai/inference/go/openai/v1","api_key":"first","model":"glm-5.3-flash","max_tokens":8192,"label":"OpenCode Go"}}"#,
+    )
+    .unwrap();
+    let mut roster = connections::load_or_seed();
+    assert_eq!(roster.active().unwrap().preset, "opencode-go");
+    for (key, outcome) in [
+        (Some("second".into()), Ok(crate::models::Found::default())),
+        (None, Err(anyhow::anyhow!("old workspace error"))),
+    ] {
+        let before = roster.active().unwrap().clone();
+        let result = crate::models::refresh_using(&before, &cache, || {
+            roster.connections[0].api_key = key;
+            std::fs::write(
+                dir.join("connections.json"),
+                serde_json::to_vec(&roster).unwrap(),
+            )
+            .unwrap();
+            outcome
+        });
+        assert_eq!(result.unwrap(), crate::models::RefreshOutcome::Superseded);
+        assert_eq!(
+            crate::models::refresh_and_clear(&before, &cache).unwrap(),
+            crate::models::RefreshOutcome::Superseded
+        );
+        assert!(!cache.exists());
+    }
+    crate::models::refresh_using(roster.active().unwrap(), &cache, || Ok(Default::default()))
+        .unwrap();
+    assert!(cache.exists());
 }
