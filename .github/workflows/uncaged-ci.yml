@@ -149,7 +149,8 @@ jobs:
         with:
           lfs: true
 
-      # The same packages as in the Linux build below.
+      # The same packages as in the Linux build below, plus the shells some tests start
+      # (as in script/linux/install_test_deps).
       - name: Install system dependencies
         if: runner.os == 'Linux'
         run: |
@@ -159,7 +160,8 @@ jobs:
             libssl-dev libfreetype-dev libexpat1-dev libgit2-dev \
             libfontconfig1-dev jq brotli libclang-dev \
             libx11-dev libxcb1-dev libxi-dev libxcursor-dev \
-            libxkbcommon-x11-dev libwayland-dev libegl1-mesa-dev
+            libxkbcommon-x11-dev libwayland-dev libegl1-mesa-dev \
+            zsh fish
 
       - name: Install pinned Rust toolchain
         run: |
