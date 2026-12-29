@@ -268,7 +268,8 @@ fn openrouter_models_carry_their_reasoning_efforts() {
 #[test]
 fn other_servers_list_ids_only() {
     let body = json!({"object": "list", "data": [{"id": "qwen"}, {"id": 7}, {"id": "llama"}]});
-    assert_eq!(parse_model_ids(&body), ["qwen", "llama"]);
+    let ids: Vec<String> = parse_model_ids(&body).into_iter().map(|m| m.id).collect();
+    assert_eq!(ids, ["qwen", "llama"]);
     assert!(parse_model_ids(&json!({"error": "nope"})).is_empty());
 }
 
@@ -545,6 +546,7 @@ fn a_redirect_to_another_server_is_not_followed_and_the_last_good_result_stays()
             vec![ModelInfo {
                 id: "claude-known".into(),
                 effort: None,
+                ..Default::default()
             }],
             5,
         )
@@ -848,21 +850,30 @@ fn llamacpp_props_give_the_served_model_and_its_template_levels() {
     let props = llamacpp_props(json!(["none", "low", "medium", "high"]));
     assert_eq!(
         parse_llamacpp_props(&props),
-        Some((
-            Some("qwen3-8b-q4".to_string()),
-            vec!["none".into(), "low".into(), "medium".into(), "high".into()]
-        ))
+        LlamaCppProps {
+            alias: Some("qwen3-8b-q4".to_string()),
+            levels: Some(vec![
+                "none".into(),
+                "low".into(),
+                "medium".into(),
+                "high".into()
+            ]),
+            context_window: Some(4096),
+        }
     );
     assert_eq!(
-        parse_llamacpp_props(&llamacpp_props(json!([]))),
+        parse_llamacpp_props(&llamacpp_props(json!([]))).levels,
         None,
         "a template without levels says nothing"
     );
     assert_eq!(
         parse_llamacpp_props(&json!({"chat_template_caps": {}})),
-        None
+        LlamaCppProps::default()
     );
-    assert_eq!(parse_llamacpp_props(&json!({"error": "not found"})), None);
+    assert_eq!(
+        parse_llamacpp_props(&json!({"error": "not found"})),
+        LlamaCppProps::default()
+    );
 }
 
 /// Shaped like LiteLLM's `GET /model_group/info` (`ModelGroupInfo`).
@@ -913,10 +924,12 @@ fn unresolved_models_keep_the_levels_an_earlier_refresh_found() {
             ModelInfo {
                 id: "a".into(),
                 effort: spec(&["low"], None),
+                ..Default::default()
             },
             ModelInfo {
                 id: "b".into(),
                 effort: spec(&["high"], None),
+                ..Default::default()
             },
         ],
         ..Default::default()
@@ -926,20 +939,24 @@ fn unresolved_models_keep_the_levels_an_earlier_refresh_found() {
             ModelInfo {
                 id: "a".into(),
                 effort: None,
+                ..Default::default()
             },
             ModelInfo {
                 id: "b".into(),
                 effort: None,
+                ..Default::default()
             },
             ModelInfo {
                 id: "c".into(),
                 effort: None,
+                ..Default::default()
             },
         ],
         unresolved: vec!["a".into(), "c".into()],
         router: Some(false),
+        ..Default::default()
     };
-    let models = keep_earlier_levels(found, Some(&earlier));
+    let models = keep_earlier(found, Some(&earlier));
     assert_eq!(models[0].effort, spec(&["low"], None), "unresolved: kept");
     assert_eq!(models[1].effort, None, "answered \"unknown\": not kept");
     assert_eq!(models[2].effort, None, "nothing earlier");
@@ -1044,6 +1061,7 @@ fn ollama_show_calls_stop_at_the_cap_and_the_rest_keep_earlier_levels() {
             vec![ModelInfo {
                 id: "m4".into(),
                 effort: spec(&["low"], None),
+                ..Default::default()
             }],
             5,
         )
@@ -1094,6 +1112,7 @@ fn a_slow_ollama_show_times_out_and_keeps_earlier_levels() {
             vec![ModelInfo {
                 id: "slow".into(),
                 effort: spec(&["medium"], None),
+                ..Default::default()
             }],
             5,
         )
@@ -1167,6 +1186,7 @@ fn an_ollama_without_api_tags_falls_back_to_the_openai_list() {
             vec![ModelInfo {
                 id: "qwen3:8b".into(),
                 effort: spec(&["low", "high"], None),
+                ..Default::default()
             }],
             5,
         )
@@ -1196,6 +1216,7 @@ fn a_stopped_ollama_fails_the_refresh_and_keeps_the_last_good_result() {
             vec![ModelInfo {
                 id: "qwen3:8b".into(),
                 effort: spec(&["low"], None),
+                ..Default::default()
             }],
             5,
         )
@@ -1399,6 +1420,7 @@ fn failing_best_effort_probes_keep_the_ids_and_the_earlier_levels() {
             vec![ModelInfo {
                 id: "local-gguf".into(),
                 effort: spec(&["low", "high"], None),
+                ..Default::default()
             }],
             5,
         )
@@ -1595,6 +1617,7 @@ fn unknown_levels_stay_off_the_file_so_an_older_build_still_reads_it() {
                 }),
                 ..Default::default()
             }),
+            ..Default::default()
         },
         ModelInfo {
             id: "listed".into(),
@@ -1602,6 +1625,7 @@ fn unknown_levels_stay_off_the_file_so_an_older_build_still_reads_it() {
                 levels: Some(vec!["low".into(), "high".into()]),
                 ..Default::default()
             }),
+            ..Default::default()
         },
     ];
     let written = serde_json::to_value(&models).unwrap();
@@ -1617,4 +1641,230 @@ fn unknown_levels_stay_off_the_file_so_an_older_build_still_reads_it() {
     let older_none: ModelInfo =
         serde_json::from_value(json!({"id": "m", "effort": {"levels": []}})).unwrap();
     assert_eq!(older_none.effort.unwrap().levels, Some(Vec::new()));
+}
+
+// ── context windows (#139) ──────────────────────────────────────────────────
+
+fn windows(models: &[ModelInfo]) -> Vec<(&str, Option<u32>, Option<u32>)> {
+    models
+        .iter()
+        .map(|model| (model.id.as_str(), model.context_window, model.max_output))
+        .collect()
+}
+
+#[test]
+fn hosted_lists_give_their_limits_and_an_unknown_one_is_left_out() {
+    let (models, _) = parse_anthropic_page(&json!({"data": [
+        {"id": "known", "max_input_tokens": 1_000_000, "max_tokens": 128_000},
+        {"id": "zero", "max_input_tokens": 0, "max_tokens": 0},
+        {"id": "null", "max_input_tokens": null, "max_tokens": null},
+        {"id": "missing"},
+    ]}));
+    assert_eq!(
+        windows(&models),
+        [
+            ("known", Some(1_000_000), Some(128_000)),
+            ("zero", None, None),
+            ("null", None, None),
+            ("missing", None, None),
+        ]
+    );
+    // The provider's own window counts, not the model's larger one.
+    let (models, _) = parse_openrouter_page(&json!({"data": [
+        {"id": "a/both", "context_length": 200_000,
+         "top_provider": {"context_length": 131_072, "max_completion_tokens": 16_384}},
+        {"id": "a/model-only", "context_length": 32_768,
+         "top_provider": {"context_length": null, "max_completion_tokens": null}},
+        {"id": "a/neither"},
+        {"id": "a/odd", "context_length": -5, "top_provider": {"context_length": "big"}},
+    ]}));
+    assert_eq!(
+        windows(&models),
+        [
+            ("a/both", Some(131_072), Some(16_384)),
+            ("a/model-only", Some(32_768), None),
+            ("a/neither", None, None),
+            ("a/odd", None, None),
+        ]
+    );
+    // vLLM adds what it serves. Other fields in a list aren't that.
+    let models = parse_model_ids(&json!({"data": [
+        {"id": "vllm", "max_model_len": 40_960},
+        {"id": "llamacpp", "meta": {"n_ctx_train": 131_072}},
+        {"id": "other", "context_window": 8192, "max_context_length": 9000},
+    ]}));
+    assert_eq!(
+        windows(&models),
+        [
+            ("vllm", Some(40_960), None),
+            ("llamacpp", None, None),
+            ("other", None, None),
+        ]
+    );
+}
+
+#[test]
+fn lm_studios_window_is_the_smallest_loaded_and_never_the_models_maximum() {
+    let models = parse_lmstudio_models(&json!({"models": [
+        {"type": "llm", "key": "two", "max_context_length": 262_144, "loaded_instances": [
+            {"id": "two", "config": {"context_length": 16_384}},
+            {"id": "two:2", "config": {"context_length": 4096}}
+        ]},
+        {"type": "llm", "key": "unloaded", "max_context_length": 131_072, "loaded_instances": []},
+    ]}))
+    .unwrap();
+    assert_eq!(
+        windows(&models),
+        [("two", Some(4096), None), ("unloaded", None, None)]
+    );
+}
+
+fn window_of(path: &Path, conn: &Connection, model: &str) -> Option<u32> {
+    load_from(path)
+        .limits_reported(&conn.id, &conn.wire, &conn.base_url, model)
+        .context_window
+}
+
+/// An Ollama with `qwen` and `llama` whose `/api/ps` answers what's in the cell.
+fn ollama_running(running: Arc<Mutex<Option<Value>>>) -> FakeServer {
+    FakeServer::start(move |path| match path {
+        "/api/tags" => ok(json!({"models": [{"model": "qwen"}, {"model": "llama"}]})),
+        "/api/show" => ok(json!({"model_info": {"qwen3.context_length": 262_144}})),
+        "/api/ps" => match running.lock().unwrap().clone() {
+            Some(models) => ok(json!({"models": models})),
+            None => (500, None, String::new()),
+        },
+        _ => (404, None, String::new()),
+    })
+}
+
+#[test]
+fn ollamas_window_is_known_once_loaded_and_kept_while_it_cant_say() {
+    let running = Arc::new(Mutex::new(Some(json!([]))));
+    let server = ollama_running(running.clone());
+    let path = temp_cache();
+    let conn = connection("o", "ollama", &format!("{}/v1", server.base_url), None);
+    refresh_with(&conn, &path, FAST).unwrap();
+    assert_eq!(window_of(&path, &conn, "qwen"), None, "not its maximum");
+    assert!(!refresh_windows_at(&conn, &path).unwrap());
+
+    // The first reply loads it.
+    let load = |window: u32| {
+        *running.lock().unwrap() = Some(json!([{"name": "qwen", "context_length": window}]));
+    };
+    load(32_768);
+    assert!(refresh_windows_at(&conn, &path).unwrap());
+    assert_eq!(window_of(&path, &conn, "qwen"), Some(32_768));
+    assert_eq!(window_of(&path, &conn, "llama"), None);
+    let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert!(!refresh_windows_at(&conn, &path).unwrap());
+    let unchanged = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(unchanged, written, "nothing new isn't written");
+
+    // Unloaded, or failing: the last size it ran with. Loaded again with another
+    // one: that.
+    for silent in [Some(json!([])), None] {
+        *running.lock().unwrap() = silent;
+        refresh_with(&conn, &path, FAST).unwrap();
+        assert_eq!(window_of(&path, &conn, "qwen"), Some(32_768));
+    }
+    load(4096);
+    refresh_with(&conn, &path, FAST).unwrap();
+    assert_eq!(window_of(&path, &conn, "qwen"), Some(4096));
+}
+
+#[test]
+fn an_older_answer_never_replaces_a_newer_one() {
+    let checks = Arc::new(AtomicU32::new(0));
+    let server = FakeServer::start({
+        let checks = checks.clone();
+        move |path| match path {
+            "/api/tags" => ok(json!({"models": [{"model": "qwen"}]})),
+            "/api/ps" => {
+                // The second is slow to arrive, and reloaded with less by the third.
+                let window = match checks.fetch_add(1, Ordering::SeqCst) {
+                    0 => return ok(json!({"models": []})),
+                    1 => {
+                        std::thread::sleep(Duration::from_millis(200));
+                        65_536
+                    }
+                    2.. => 4096,
+                };
+                ok(json!({"models": [{"name": "qwen", "context_length": window}]}))
+            }
+            _ => (404, None, String::new()),
+        }
+    });
+    let path = temp_cache();
+    let conn = connection("race", "ollama", &format!("{}/v1", server.base_url), None);
+    refresh_with(&conn, &path, FAST).unwrap();
+    std::thread::scope(|scope| {
+        let check = scope.spawn(|| refresh_windows_at(&conn, &path).unwrap());
+        while checks.load(Ordering::SeqCst) < 2 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        refresh_with(&conn, &path, FAST).unwrap();
+        assert!(check.join().unwrap());
+    });
+    assert_eq!(window_of(&path, &conn, "qwen"), Some(4096));
+}
+
+#[test]
+fn a_model_loaded_twice_has_its_smallest_window_and_doesnt_keep_changing() {
+    let running = Arc::new(Mutex::new(Some(json!([
+        {"name": "qwen", "context_length": 4096},
+        {"name": "qwen", "context_length": 32_768},
+    ]))));
+    let server = ollama_running(running);
+    let path = temp_cache();
+    let conn = connection("twice", "ollama", &format!("{}/v1", server.base_url), None);
+    refresh_with(&conn, &path, FAST).unwrap();
+    assert_eq!(window_of(&path, &conn, "qwen"), Some(4096));
+    assert!(!refresh_windows_at(&conn, &path).unwrap());
+    assert_eq!(window_of(&path, &conn, "qwen"), Some(4096));
+}
+
+#[test]
+fn windows_are_asked_again_only_of_servers_that_load_models() {
+    let server = FakeServer::start(|_| ok(json!({"data": [{"id": "m", "max_model_len": 9}]})));
+    let path = temp_cache();
+    for preset in ["custom", "openai", "openrouter"] {
+        let conn = connection(preset, preset, &server.base_url, None);
+        assert!(!windows_need_loading(preset));
+        assert!(!refresh_windows_at(&conn, &path).unwrap());
+    }
+    assert!(server.seen().is_empty());
+}
+
+#[test]
+fn a_custom_servers_window_is_llamacpps_or_vllms_and_never_litellms() {
+    let refreshed = |props: Answer, groups: Answer, list: Value| {
+        let server = FakeServer::start(move |path| match path {
+            "/v1/models" => ok(list.clone()),
+            "/props" => props.clone(),
+            "/v1/model_group/info" | "/model_group/info" => groups.clone(),
+            _ => (404, None, String::new()),
+        });
+        let path = temp_cache();
+        let conn = connection("c", "custom", &format!("{}/v1", server.base_url), None);
+        refresh_with(&conn, &path, FAST).unwrap();
+        window_of(&path, &conn, "m")
+    };
+    let none = || (404, None, String::new());
+    let props = |alias: &str, n_ctx: u32| {
+        ok(json!({"model_alias": alias, "default_generation_settings": {"n_ctx": n_ctx}}))
+    };
+    let one = || json!({"data": [{"id": "m"}]});
+    assert_eq!(refreshed(props("m", 8192), none(), one()), Some(8192));
+    // Without reasoning levels to go with it, and by the only model's place.
+    assert_eq!(refreshed(props("", 8192), none(), one()), Some(8192));
+    assert_eq!(refreshed(props("m", 0), none(), one()), None);
+    // It describes one model: not this one.
+    let two = json!({"data": [{"id": "m"}, {"id": "n"}]});
+    assert_eq!(refreshed(props("n", 8192), none(), two), None);
+    let vllm = json!({"data": [{"id": "m", "max_model_len": 40_960}]});
+    assert_eq!(refreshed(none(), none(), vllm), Some(40_960));
+    // LiteLLM's is the largest of a group's deployments.
+    let groups = ok(json!({"data": [{"model_group": "m", "max_input_tokens": 200_000}]}));
+    assert_eq!(refreshed(none(), groups, one()), None);
 }

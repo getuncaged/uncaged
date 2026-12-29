@@ -5,7 +5,26 @@ fn fields(window: &str, output: &str, output_floor: u32) -> LimitFields {
         window: window.into(),
         output: output.into(),
     };
-    LimitFields::new(&text, 8192, output_floor)
+    let known = KnownLimits {
+        output_floor,
+        ..Default::default()
+    };
+    LimitFields::new(&text, 8192, known)
+}
+
+/// [`fields`] for a model whose provider reported these limits.
+fn reported(window: &str, output: &str, reported: (Option<u32>, Option<u32>)) -> LimitFields {
+    let (context_window, max_output) = reported;
+    LimitFields {
+        known: KnownLimits {
+            reported: ModelLimits {
+                context_window,
+                max_output,
+            },
+            output_floor: 0,
+        },
+        ..fields(window, output, 0)
+    }
 }
 
 #[test]
@@ -163,4 +182,85 @@ fn each_note_says_where_the_value_comes_from() {
     for invalid in [invalid.window_note(), invalid.output_note()] {
         assert_eq!(note(invalid), (text(NOT_A_NUMBER), true, true));
     }
+}
+
+#[test]
+fn a_detected_window_is_used_until_the_user_sets_one_and_never_blocks_save() {
+    let budget = |fields: LimitFields| {
+        fields
+            .budget()
+            .map(|budget| (budget.conversation, budget.reply))
+    };
+    let unset = ModelLimits::default();
+    let detected = reported("", "", (Some(32_768), None));
+    assert_eq!(detected.window_note().text, "Detected.");
+    assert!(!detected.window_note().can_reset);
+    assert_eq!(budget(detected), Some((24_576, 8192)));
+    assert_eq!(detected.limits(), Some(unset), "it isn't saved as theirs");
+
+    let set = reported("40000", "", (Some(32_768), None));
+    assert_eq!(set.window_note().text, "Set by you. Detected: 32,768.");
+    assert!(set.window_note().can_reset);
+    assert_eq!(budget(set), Some((31_808, 8192)));
+
+    // Such as Ollama's own 4,096 against the default output.
+    let tight = reported("", "", (Some(4096), None));
+    assert_eq!(tight.limits(), Some(unset));
+    assert_eq!(tight.conflict(), None);
+    assert_eq!(tight.budget(), None);
+    assert_eq!(
+        tight.window_note(),
+        LimitNote {
+            text: "Detected. The maximum output leaves no room for the conversation.".into(),
+            is_error: false,
+            can_reset: false,
+        }
+    );
+    // One the user set still does.
+    assert_eq!(reported("4096", "", (Some(4096), None)).limits(), None);
+}
+
+#[test]
+fn an_output_over_the_providers_maximum_is_noted_and_saved_as_it_is() {
+    let over = "Sent as 200,000. The provider allows 128,000, so requests may fail.";
+    let fields = reported("", "200000", (None, Some(128_000)));
+    assert_eq!(fields.output_note().text, over);
+    assert!(!fields.output_note().is_error);
+    assert!(fields.output_note().can_reset);
+    assert_eq!(
+        fields.limits(),
+        Some(ModelLimits {
+            context_window: None,
+            max_output: Some(200_000),
+        })
+    );
+    assert_eq!(
+        reported("", "128000", (None, Some(128_000)))
+            .output_note()
+            .text,
+        "Set by you. Includes reasoning."
+    );
+    // The connection's default can be over it too.
+    let default = reported("", "", (None, Some(4096))).output_note();
+    assert_eq!(
+        default.text,
+        "Sent as 8,192. The provider allows 4,096, so requests may fail."
+    );
+    assert!(!default.can_reset);
+}
+
+#[test]
+fn the_default_output_is_the_standard_one_while_empty() {
+    assert_eq!(DefaultOutput::text_for(8192, 8192), "");
+    assert_eq!(DefaultOutput::text_for(0, 8192), "");
+    assert_eq!(DefaultOutput::text_for(20_000, 8192), "20,000");
+    let empty = DefaultOutput::new(" ", 8192);
+    assert_eq!(empty.tokens(), Some(8192));
+    assert!(!empty.note().can_reset);
+    let set = DefaultOutput::new("20,000", 8192);
+    assert_eq!(set.tokens(), Some(20_000));
+    assert!(set.note().can_reset && !set.note().is_error);
+    let invalid = DefaultOutput::new("lots", 8192);
+    assert_eq!(invalid.tokens(), None);
+    assert!(invalid.note().is_error);
 }

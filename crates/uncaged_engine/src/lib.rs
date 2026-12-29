@@ -37,6 +37,7 @@ mod connections;
 mod effort;
 mod effort_style;
 mod engine;
+mod estimate;
 mod fsutil;
 mod limits;
 mod model;
@@ -74,10 +75,10 @@ pub use config::{
 };
 pub use connections::{
     Added, Connection, ConnectionFields, Roster, UpdateOutcome, add as add_connection,
-    add_configured as add_configured_connection, connect_or_focus, load as load_roster,
-    load_or_seed as roster, remove as remove_connection, set_active as set_active_connection,
-    set_effort as set_connection_effort, set_model as set_connection_model, set_model_control,
-    update as update_connection,
+    add_configured as add_configured_connection, answering_connection, connect_or_focus,
+    load as load_roster, load_or_seed as roster, remove as remove_connection,
+    set_active as set_active_connection, set_effort as set_connection_effort,
+    set_model as set_connection_model, set_model_control, update as update_connection,
 };
 pub use effort::{
     Control, EffortInputs, EffortState, LevelSource, ModelControls, Subject, Withheld,
@@ -91,7 +92,9 @@ pub use model_cache::{
     DiscoveredEffort, DiscoveryStatus, ModelCache, ModelEffort, ModelQuery,
     load as load_model_cache, merged_models,
 };
-pub use models::{discover as discover_models, refresh_models};
+pub use models::{
+    discover as discover_models, refresh_models, refresh_windows, windows_need_loading,
+};
 pub use rejections::{Omission, RejectedItem, Rejection, forget_rejection};
 
 /// Whether the local engine is currently active (enabled with a valid backend).

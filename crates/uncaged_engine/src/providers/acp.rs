@@ -152,6 +152,11 @@ pub struct AcpProvider {
 }
 
 impl Provider for AcpProvider {
+    /// The agent keeps the conversation in its own session.
+    fn sends_conversation(&self) -> bool {
+        false
+    }
+
     fn stream(&self, conversation: Conversation) -> BoxStream<'static, ProviderEvent> {
         let (tx, rx) = mpsc::unbounded();
         let provider = self.clone();

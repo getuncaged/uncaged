@@ -707,7 +707,7 @@ fn unusable_limits_keep_save_off_until_fixed() {
         assert!(valid(&app));
         type_limits(&mut app, &editor, "8000", "8000");
         assert!(!valid(&app), "no room for the conversation");
-        let error = |app: &App| editor.read(app, |editor, _| editor.limits_error());
+        let error = |app: &App| editor.read(app, |editor, ctx| editor.limits_error(ctx));
         assert!(error(&app).unwrap().contains("leaves no room"));
         type_limits(&mut app, &editor, "lots", "");
         assert!(!valid(&app), "not a number");
@@ -1131,7 +1131,7 @@ fn save_checks_saved_limits_against_what_discovery_just_found() {
         let events = saved_events(&mut app, &editor);
         editor.update(&mut app, |editor, ctx| editor.save(ctx));
         assert!(events.borrow().is_empty());
-        let error = editor.read(&app, |editor, _| editor.limits_error());
+        let error = editor.read(&app, |editor, ctx| editor.limits_error(ctx));
         assert!(error.unwrap().contains("leaves no room"));
     });
 }
@@ -1171,7 +1171,7 @@ fn the_shown_models_conflict_is_explained_before_anothers() {
         initialize_app(&mut app);
         let (editor, _) = editor_on_saved_connection(&mut app);
         let other = other_model(&app, &editor);
-        let error = |app: &App| editor.read(app, |editor, _| editor.limits_error().unwrap());
+        let error = |app: &App| editor.read(app, |editor, ctx| editor.limits_error(ctx).unwrap());
         type_limits(&mut app, &editor, "lots", "");
         inspect_model(&mut app, &editor, &other);
         assert!(error(&app).contains("gpt-5"));
@@ -1467,6 +1467,72 @@ fn typing_a_window_in_a_short_window_keeps_the_field_in_view() {
     });
 }
 
+/// #139 review: the same for the connection's own default.
+#[test]
+fn typing_a_wrong_default_output_in_a_short_window_keeps_the_field_in_view() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (window_id, editor) = editor_in_short_window(&mut app);
+        let default_output = editor.update(&mut app, |editor, ctx| {
+            // Enough rows to put the field at the end of the view.
+            for _ in 0..12 {
+                editor.add_model(ctx);
+            }
+            let default_output = editor.default_output_editor.clone();
+            editor.focus_field(&default_output, ctx);
+            default_output
+        });
+        let without_error = painted_viewport(&app, window_id);
+        assert!(is_in_view(&app, window_id, &default_output));
+        for letter in ["l", "o", "t", "s"] {
+            let chars = letter.to_string();
+            send(&mut app, window_id, Event::TypedCharacters { chars });
+            let viewport = painted_viewport(&app, window_id);
+            assert!(viewport.max_y() < without_error.max_y(), "the error shows");
+            assert!(is_in_view(&app, window_id, &default_output));
+        }
+        default_output.read(&app, |field, ctx| {
+            assert_eq!(field.buffer_text(ctx), "lots");
+        });
+    });
+}
+
+/// #139 review: an error that a refresh in the background brings up doesn't scroll away
+/// from what's being read, until the next edit.
+#[test]
+fn an_error_from_the_background_does_not_scroll_the_fields() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (window_id, editor) = editor_in_short_window(&mut app);
+        let (name, output) = editor.update(&mut app, |editor, ctx| {
+            editor.scroll_to_field(&editor.max_output_editor);
+            ctx.notify();
+            (
+                editor.endpoint_name_editor.clone(),
+                editor.max_output_editor.clone(),
+            )
+        });
+        assert!(name.read(&app, |field, _| field.is_focused()));
+        assert!(is_in_view(&app, window_id, &output));
+
+        editor.update(&mut app, |editor, ctx| {
+            let model = editor.inspected.model.clone();
+            let limits = ModelLimits {
+                context_window: Some(100),
+                max_output: Some(200),
+            };
+            let context = editor.effort_context.as_mut().unwrap();
+            context.model_limits.insert(model, limits);
+            editor.update_limits(ctx);
+            assert!(editor.limits_error(ctx).is_some());
+        });
+        assert!(!is_in_view(&app, window_id, &name));
+
+        editor.update(&mut app, |editor, ctx| editor.refresh_limits(ctx));
+        assert!(is_in_view(&app, window_id, &name));
+    });
+}
+
 /// The same for an error that another field brings up: here the name of a model whose
 /// saved limits don't work.
 #[test]
@@ -1495,7 +1561,7 @@ fn typing_a_model_name_in_a_short_window_keeps_the_field_in_view() {
         }
         editor.read(&app, |editor, ctx| {
             assert_eq!(name.as_ref(ctx).buffer_text(ctx), "qwen");
-            assert!(editor.limits_error().is_some());
+            assert!(editor.limits_error(ctx).is_some());
         });
         assert!(is_in_view(&app, window_id, &name));
     });
@@ -1648,5 +1714,112 @@ fn the_wheel_scrolls_an_open_menu_and_not_the_fields() {
         assert!(!picker.read(&app, |picker, _| picker.is_expanded()));
         wheel(&mut app, beside);
         assert_eq!(scrolled(&app), start + Pixels::new(40.));
+    });
+}
+
+fn placeholders(
+    app: &App,
+    editor: &uncaged_ui::ViewHandle<CustomEndpointModal>,
+) -> (String, String) {
+    editor.read(app, |editor, ctx| {
+        let text = |field: &ViewHandle<EditorView>| {
+            field
+                .as_ref(ctx)
+                .placeholder_text("")
+                .unwrap_or_default()
+                .to_string()
+        };
+        (
+            text(&editor.context_window_editor),
+            text(&editor.max_output_editor),
+        )
+    })
+}
+
+/// #139: the empty field shows the window the provider reported, also when that arrives
+/// while the editor is open, and never saves it as the user's.
+#[test]
+fn a_detected_window_shows_in_the_empty_field_as_soon_as_its_known() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, id) = editor_on_claude(&mut app, Default::default());
+        assert_eq!(placeholders(&app, &editor).0, "Unknown");
+        write_model_cache(
+            &id,
+            serde_json::json!([{"id": CLAUDE, "context_window": 200_000, "max_output": 4096}]),
+        );
+        editor.update(&mut app, |editor, ctx| editor.refresh_limits(ctx));
+        assert_eq!(placeholders(&app, &editor).0, "200,000");
+        editor.read(&app, |editor, ctx| {
+            let fields = editor.limit_fields.unwrap();
+            assert_eq!(fields.window_note().text, "Detected.");
+            assert!(fields.output_note().text.contains("allows 4,096"));
+            assert!(fields.budget().is_some() && editor.is_valid(ctx));
+        });
+        let events = saved_events(&mut app, &editor);
+        editor.update(&mut app, |editor, ctx| editor.save(ctx));
+        assert_eq!(emitted_limits(&events.borrow()), []);
+    });
+}
+
+/// #139 review: the connection's own output limit, used by every model without one.
+#[test]
+fn the_default_output_applies_as_its_typed_and_is_saved() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (editor, _) = editor_on_saved_connection(&mut app);
+        let field = editor.read(&app, |editor, _| editor.default_output_editor.clone());
+        let type_default = |app: &mut App, text: &str| {
+            field.update(app, |field, ctx| field.set_buffer_text(text, ctx));
+            editor.read(app, |editor, ctx| editor.is_valid(ctx))
+        };
+        assert_eq!(placeholders(&app, &editor).1, "8,192");
+        assert!(type_default(&mut app, "20,000"));
+        assert_eq!(placeholders(&app, &editor).1, "20,000");
+
+        // It counts against a window like the model's own does.
+        type_limits(&mut app, &editor, "16000", "");
+        assert!(!editor.read(&app, |editor, ctx| editor.is_valid(ctx)));
+        assert!(type_default(&mut app, "8000"));
+
+        assert!(!type_default(&mut app, "lots"));
+        editor.read(&app, |editor, ctx| {
+            let error = editor.limits_error(ctx).unwrap();
+            assert!(error.contains("default maximum output"), "{error}");
+        });
+        let events = saved_events(&mut app, &editor);
+        editor.update(&mut app, |editor, ctx| editor.save(ctx));
+        assert!(events.borrow().is_empty());
+
+        editor.update(&mut app, |editor, ctx| {
+            editor.handle_action(
+                &CustomEndpointModalAction::ResetLimit(LimitField::DefaultOutput),
+                ctx,
+            );
+            editor.save(ctx);
+        });
+        assert!(matches!(
+            &events.borrow()[..],
+            [CustomEndpointModalEvent::SaveEndpoint {
+                default_max_output: Some(8192),
+                ..
+            }]
+        ));
+    });
+}
+
+/// The footer's **Set context window** lands on the field, wherever it is.
+#[test]
+fn the_context_window_can_be_focused_from_outside() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (_, editor) = editor_in_short_window(&mut app);
+        editor.update(&mut app, |editor, ctx| {
+            editor.on_open(ctx);
+            editor.focus_context_window(ctx);
+        });
+        editor.read(&app, |editor, ctx| {
+            assert!(editor.context_window_editor.is_focused(ctx))
+        });
     });
 }

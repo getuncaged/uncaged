@@ -38,6 +38,7 @@ fn reported(model: &str, types: &[&str]) -> ModelCache {
                 }),
                 ..Default::default()
             }),
+            ..Default::default()
         }],
         1,
     );
@@ -178,4 +179,91 @@ fn unusable_saved_limits_are_dropped_and_the_rest_kept() {
     saved["model_limits"] = json!("lots");
     let conn: Connection = serde_json::from_value(saved).unwrap();
     assert!(conn.model_limits.is_empty());
+}
+
+fn with_window(conn: &Connection, model: &str, window: u32) -> ModelCache {
+    let mut cache = ModelCache::default();
+    cache.record_success(
+        &conn.id,
+        &model_cache::server_key(&conn.wire, &conn.base_url),
+        vec![ModelInfo {
+            id: model.into(),
+            context_window: Some(window),
+            ..Default::default()
+        }],
+        1,
+    );
+    cache
+}
+
+#[test]
+fn a_window_is_the_users_then_the_servers_and_a_reset_goes_back_to_the_servers() {
+    let mut conn = connection("custom", "qwen");
+    conn.base_url = "http://localhost:1/v1".into();
+    let cache = with_window(&conn, "qwen", 40_960);
+    let discovered = Some(Limit {
+        tokens: 40_960,
+        source: LimitSource::Discovered,
+    });
+    assert_eq!(conn.limits_in(&cache, " qwen ").context_window, discovered);
+    // Setting only the output leaves the window.
+    conn.model_limits
+        .insert("qwen".into(), limits(None, Some(4096)));
+    assert_eq!(conn.limits_in(&cache, "qwen").context_window, discovered);
+    conn.model_limits
+        .insert("qwen".into(), limits(Some(8192), None));
+    assert_eq!(
+        conn.limits_in(&cache, "qwen").context_window,
+        Some(Limit {
+            tokens: 8192,
+            source: LimitSource::Override,
+        })
+    );
+    conn.model_limits.clear();
+    assert_eq!(conn.limits_in(&cache, "qwen").context_window, discovered);
+
+    // Another model, or the same one on another server, isn't known.
+    assert_eq!(conn.limits_in(&cache, "llama").context_window, None);
+    conn.base_url = "http://localhost:2/v1".into();
+    assert_eq!(conn.limits_in(&cache, "qwen").context_window, None);
+}
+
+#[test]
+fn a_model_without_a_tag_is_ollamas_latest_unless_listed_itself() {
+    let conn = connection("ollama", "qwen2.5-coder");
+    let window = |cache: &ModelCache, model: &str| {
+        let limit = conn.limits_in(cache, model).context_window;
+        limit.map(|limit| limit.tokens)
+    };
+    let latest = with_window(&conn, "qwen2.5-coder:latest", 4096);
+    assert_eq!(window(&latest, "qwen2.5-coder"), Some(4096));
+    assert_eq!(window(&latest, "qwen2.5-coder:latest"), Some(4096));
+    assert_eq!(window(&latest, "qwen2.5-coder:7b"), None);
+    assert_eq!(window(&latest, "qwen2.5"), None);
+    let tagged = with_window(&conn, "qwen2.5-coder:7b", 4096);
+    assert_eq!(window(&tagged, "qwen2.5-coder"), None);
+}
+
+#[test]
+fn usable_input_is_what_the_reply_and_the_margin_leave() {
+    let usable = |window: Option<u32>, output: u32| {
+        TokenLimits {
+            context_window: window.map(|tokens| Limit {
+                tokens,
+                source: LimitSource::Override,
+            }),
+            max_output: Limit {
+                tokens: output,
+                source: LimitSource::ConnectionDefault,
+            },
+        }
+        .usable_input()
+    };
+    assert_eq!(usable(Some(128_000), 32_000), Some(93_440), "2%");
+    assert_eq!(usable(Some(32_768), 8192), Some(23_552), "at least 1,024");
+    assert_eq!(usable(Some(9217), 8192), Some(1));
+    assert_eq!(usable(Some(9216), 8192), Some(0));
+    assert_eq!(usable(Some(4096), 8192), Some(0), "never below 0");
+    assert_eq!(usable(Some(u32::MAX), u32::MAX), Some(0));
+    assert_eq!(usable(None, 8192), None);
 }

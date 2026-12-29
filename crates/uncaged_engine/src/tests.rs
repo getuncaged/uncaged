@@ -913,7 +913,7 @@ fn wire_init_and_finished_have_expected_variants() {
         init.r#type,
         Some(api::response_event::Type::Init(_))
     ));
-    let finished = wire::finished_done();
+    let finished = wire::finished_done(None);
     match finished.r#type {
         Some(api::response_event::Type::Finished(f)) => assert!(matches!(
             f.reason,
@@ -1001,8 +1001,11 @@ fn effort_serializes_as_lowercase_and_is_omitted_when_unset() {
 fn model_ids_parse_from_a_models_list() {
     let body = json!({ "data": [{ "id": "claude-opus-5-5", "display_name": "Claude Opus 5.5" }, { "id": "qwen" }, { "name": "no id" }] });
     assert_eq!(
-        crate::models::parse_model_ids(&body),
-        vec!["claude-opus-5-5".to_string(), "qwen".to_string()]
+        crate::models::parse_model_ids(&body)
+            .into_iter()
+            .map(|model| model.id)
+            .collect::<Vec<_>>(),
+        ["claude-opus-5-5", "qwen"]
     );
     assert!(crate::models::parse_model_ids(&json!({})).is_empty());
 }
@@ -5560,4 +5563,129 @@ fn calling_one_mcp_installation_renames_no_other() {
     let names = McpToolNames::from_request(&after);
     assert_eq!(names.offered_name("a", "get.issue").unwrap(), first);
     assert_eq!(names.offered_name("b", "get.issue").unwrap(), second);
+}
+
+// ---- how large the conversation is (#139) ----
+
+/// A provider that streams `reply`; `keeps_context` as a CLI agent does.
+struct SizedProvider {
+    reply: Vec<crate::providers::ProviderEvent>,
+    keeps_context: bool,
+}
+
+impl crate::providers::Provider for SizedProvider {
+    fn stream(
+        &self,
+        _: crate::model::Conversation,
+    ) -> futures::stream::BoxStream<'static, crate::providers::ProviderEvent> {
+        use futures::StreamExt as _;
+        futures::stream::iter(self.reply.clone()).boxed()
+    }
+
+    fn sends_conversation(&self) -> bool {
+        !self.keeps_context
+    }
+}
+
+/// The usage a turn finishes with: (the estimate, the provider's count).
+async fn finished_usage(
+    request: &api::Request,
+    reply: Vec<crate::providers::ProviderEvent>,
+    keeps_context: bool,
+) -> Option<(u32, u32)> {
+    use futures::StreamExt as _;
+    let provider = SizedProvider {
+        reply,
+        keeps_context,
+    };
+    let events: Vec<_> = crate::engine::run_turn_with(request, |_, _| Box::new(provider))
+        .collect()
+        .await;
+    let Some(api::response_event::Type::Finished(finished)) =
+        events.into_iter().last().unwrap().unwrap().r#type
+    else {
+        panic!("the turn didn't finish");
+    };
+    finished.conversation_usage_metadata.map(|usage| {
+        let segments = &usage.context_window_segments;
+        (
+            segments.iter().map(|segment| segment.token_count).sum(),
+            usage.total_input_tokens,
+        )
+    })
+}
+
+#[tokio::test]
+async fn a_finished_turn_says_how_large_the_conversation_is() {
+    use crate::providers::ProviderEvent;
+    let request = follow_up_request(vec![user_query("list files")], "and hidden ones?");
+    let reply = |text: usize, mut end: Vec<ProviderEvent>| {
+        end.insert(0, ProviderEvent::TextDelta("a".repeat(text)));
+        end
+    };
+    let (short, reported) = finished_usage(&request, reply(0, vec![ProviderEvent::Done]), false)
+        .await
+        .unwrap();
+    assert_eq!(reported, 0, "nothing reported");
+    let (long, _) = finished_usage(&request, reply(3500, vec![ProviderEvent::Done]), false)
+        .await
+        .unwrap();
+    assert!((999..=1001).contains(&(long - short)), "the reply counts");
+
+    // The provider's count, with the estimate scaled to it.
+    let count = |input_tokens| ProviderEvent::Usage { input_tokens };
+    let end = vec![count(short * 3 / 2), ProviderEvent::Done];
+    let (scaled, reported) = finished_usage(&request, reply(0, end), false)
+        .await
+        .unwrap();
+    assert_eq!(reported, short * 3 / 2);
+    assert!(scaled.abs_diff(reported) <= 3, "{scaled} of {reported}");
+
+    // A reply cut off counts too, whether or not the provider counted it; a request
+    // that failed changes nothing.
+    let cut_off = ProviderEvent::CutOff("cut off".into());
+    let uncounted = reply(3500, vec![cut_off.clone()]);
+    assert_eq!(
+        finished_usage(&request, uncounted, false).await,
+        Some((long, 0))
+    );
+    let counted = reply(0, vec![count(short), cut_off]);
+    assert_eq!(
+        finished_usage(&request, counted, false).await.unwrap().1,
+        short
+    );
+    let failed = ProviderEvent::Error("no".into());
+    assert_eq!(finished_usage(&request, vec![failed], false).await, None);
+}
+
+#[tokio::test]
+async fn reasoning_counts_only_when_its_sent_back() {
+    use crate::providers::ProviderEvent;
+    use crate::reasoning::{ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire};
+    let request = follow_up_request(vec![user_query("hi")], "again");
+    let size = async |replay| {
+        let reply = vec![
+            ProviderEvent::ReasoningDelta("a".repeat(3500)),
+            ProviderEvent::ReasoningEnd(replay),
+            ProviderEvent::TextDelta("hello".into()),
+            ProviderEvent::Done,
+        ];
+        finished_usage(&request, reply, false).await.unwrap().0
+    };
+    let replay = ReasoningReplay {
+        origin: ReasoningOrigin::new(ReasoningWire::Anthropic, "", "m"),
+        payload: ReasoningPayload::AnthropicThinking {
+            signature: "s".into(),
+        },
+    };
+    let (kept, dropped) = (size(Some(replay)).await, size(None).await);
+    assert!((999..=1001).contains(&(kept - dropped)), "{kept} {dropped}");
+}
+
+#[tokio::test]
+async fn an_agent_with_its_own_context_and_a_passive_suggestion_say_nothing() {
+    let request = follow_up_request(vec![user_query("hi")], "again");
+    assert_eq!(finished_usage(&request, says_done(), true).await, None);
+    let passive = passive_suggestion_request(vec![api::ToolType::SuggestPrompt.into()]);
+    assert_eq!(finished_usage(&passive, says_done(), false).await, None);
 }

@@ -25,7 +25,7 @@ use crate::config::{ProviderConfig, UncagedConfig};
 use crate::effort::RequestEffort;
 use crate::effort_style::EffortStyle;
 use crate::model::Conversation;
-use crate::reasoning::ReasoningReplay;
+use crate::reasoning::{Reasoning, ReasoningReplay};
 use crate::{connections, model_cache};
 
 /// A normalized streaming event from any provider.
@@ -46,20 +46,51 @@ pub enum ProviderEvent {
         name: String,
         input: Value,
     },
+    /// How large the request was by the provider's own count, whatever part of it
+    /// was cached. Sent last, before [`Self::Done`] or [`Self::CutOff`].
+    Usage { input_tokens: u32 },
     /// The turn finished normally.
     Done,
+    /// The reply was cut off by a limit; carries a user-facing message. The request
+    /// itself went through, unlike with [`Self::Error`].
+    CutOff(String),
     /// The provider failed; carries a user-facing message.
     Error(String),
+}
+
+/// A provider's token count, from its `usage`.
+fn token_count(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|tokens| *tokens > 0)
+}
+
+fn usage_event(input_tokens: u64) -> ProviderEvent {
+    ProviderEvent::Usage {
+        input_tokens: u32::try_from(input_tokens).unwrap_or(u32::MAX),
+    }
+}
+
+/// What the user is told when a reply filled what was left of the context window,
+/// having dropped `dropped_calls` tool calls.
+fn window_full_message(dropped_calls: usize) -> String {
+    format!(
+        "The reply filled the model's context window before it finished{}. Start a new \
+         conversation, or choose a model with a larger window.",
+        calls_not_run(dropped_calls)
+    )
+}
+
+fn calls_not_run(dropped_calls: usize) -> &'static str {
+    match dropped_calls {
+        0 => "",
+        1 => ", so its tool call wasn't run",
+        2.. => ", so its tool calls weren't run",
+    }
 }
 
 /// What the user is told when a reply hit its output limit, which both HTTP
 /// wires send, having dropped `dropped_calls` tool calls.
 fn cut_off_message(dropped_calls: usize) -> String {
-    let not_run = match dropped_calls {
-        0 => "",
-        1 => ", so its tool call wasn't run",
-        2.. => ", so its tool calls weren't run",
-    };
+    let not_run = calls_not_run(dropped_calls);
     format!(
         "The reply hit its output limit before it finished{not_run}. Try again, choose a lower \
          effort level, or raise this model's maximum output: Settings > Models, then Edit on \
@@ -67,10 +98,26 @@ fn cut_off_message(dropped_calls: usize) -> String {
     )
 }
 
+/// Whether requests send a reasoning block back.
+pub type ReplayFilter = Box<dyn Fn(&Reasoning) -> bool + Send>;
+
 /// A backend that can stream a turn. Implementations spawn their own work and
 /// return a stream of events, so the engine just consumes.
 pub trait Provider: Send + Sync {
     fn stream(&self, conversation: Conversation) -> BoxStream<'static, ProviderEvent>;
+
+    /// Whether requests carry the whole [`Conversation`], so its size is how full
+    /// the model's window is. An agent that keeps its own context gets only the
+    /// latest prompt.
+    fn sends_conversation(&self) -> bool {
+        true
+    }
+
+    /// Which of a conversation's reasoning blocks a request sends back, by what's
+    /// known before it's sent.
+    fn replay_filter(&self) -> ReplayFilter {
+        Box::new(|_| true)
+    }
 }
 
 /// Construct the provider selected by config. `conversation_id` keys the CLI/ACP

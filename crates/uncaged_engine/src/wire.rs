@@ -6,6 +6,7 @@
 //! helpers construct those events; the engine sequences them.
 
 use crate::proto::api;
+use crate::proto::api::response_event::stream_finished::ConversationUsageMetadata;
 
 /// The agent-output field path used by `AppendToMessageContent` to stream text
 /// deltas into an existing message.
@@ -37,20 +38,27 @@ pub fn client_actions(actions: Vec<api::ClientAction>) -> api::ResponseEvent {
     }
 }
 
-pub fn finished_done() -> api::ResponseEvent {
+/// The turn ended normally. `usage` is `None` when no request says how large the
+/// conversation is now: the client then keeps what it had.
+pub fn finished_done(usage: Option<ConversationUsageMetadata>) -> api::ResponseEvent {
     api::ResponseEvent {
         r#type: Some(api::response_event::Type::Finished(
             api::response_event::StreamFinished {
                 reason: Some(api::response_event::stream_finished::Reason::Done(
                     api::response_event::stream_finished::Done {},
                 )),
+                conversation_usage_metadata: usage,
                 ..Default::default()
             },
         )),
     }
 }
 
-pub fn finished_error(message: impl Into<String>) -> api::ResponseEvent {
+/// The turn failed. `usage` as for [`finished_done`].
+pub fn finished_error(
+    message: impl Into<String>,
+    usage: Option<ConversationUsageMetadata>,
+) -> api::ResponseEvent {
     api::ResponseEvent {
         r#type: Some(api::response_event::Type::Finished(
             api::response_event::StreamFinished {
@@ -59,6 +67,7 @@ pub fn finished_error(message: impl Into<String>) -> api::ResponseEvent {
                         message: message.into(),
                     },
                 )),
+                conversation_usage_metadata: usage,
                 ..Default::default()
             },
         )),

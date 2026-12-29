@@ -83,6 +83,8 @@ pub(crate) fn deserialize_model_limits<'de, D: Deserializer<'de>>(
 pub enum LimitSource {
     /// The user set it for this model.
     Override,
+    /// The connection's server reported it for this model.
+    Discovered,
     /// The connection's own `max_tokens`.
     ConnectionDefault,
 }
@@ -101,6 +103,22 @@ pub struct TokenLimits {
     /// The output limit requests really carry: above `source`'s own value when
     /// the model's thinking needs more room.
     pub max_output: Limit,
+}
+
+impl TokenLimits {
+    /// How much of the window the conversation can fill: what's left beside the
+    /// reply and a margin for the estimate being off (1,024 tokens or 2% of the
+    /// window, whichever is more). 0 when the reply leaves no room, and `None`
+    /// when the window is unknown.
+    pub fn usable_input(&self) -> Option<u32> {
+        let window = self.context_window?.tokens;
+        let margin = (window / 50).max(1_024);
+        Some(
+            window
+                .saturating_sub(self.max_output.tokens)
+                .saturating_sub(margin),
+        )
+    }
 }
 
 #[cfg(test)]

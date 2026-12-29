@@ -302,6 +302,50 @@ fn update_cost_and_usage_resolves_custom_endpoint_alias_for_footer_usage() {
     });
 }
 
+/// #139: a connected model's reply says only how large the conversation is.
+#[test]
+fn a_reply_without_totals_keeps_those_from_before() {
+    use api::response_event::stream_finished::{ContextWindowSegment, ConversationUsageMetadata};
+    App::test((), |mut app| async move {
+        initialize_custom_endpoint_usage_test_app(&mut app);
+        app.add_singleton_model(LLMPreferences::new);
+        let mut conversation = AIConversation::new(false, false);
+        let mut update = |usage| {
+            app.read(|ctx| {
+                conversation
+                    .update_cost_and_usage_for_request(None, vec![], Some(usage), false, ctx)
+                    .unwrap()
+            });
+            conversation.usage_metadata()
+        };
+        let before = update(ConversationUsageMetadata {
+            credits_spent: 3.,
+            platform_credits_spent: 1.,
+            context_window_usage: 0.5,
+            tool_usage_metadata: Some(Default::default()),
+            ..custom_endpoint_usage_metadata("config-key", 6)
+        });
+        let after = update(ConversationUsageMetadata {
+            context_window_segments: vec![ContextWindowSegment {
+                token_count: 700,
+                ..Default::default()
+            }],
+            total_input_tokens: 650,
+            ..Default::default()
+        });
+        assert_eq!(after.credits_spent, 3.);
+        assert_eq!(after.platform_credits_spent, 1.);
+        assert_eq!(after.token_usage.len(), 1);
+        assert_eq!(
+            after.token_usage[0].custom_endpoint_tokens,
+            before.token_usage[0].custom_endpoint_tokens
+        );
+        assert_eq!(after.context_window_usage, 0., "that was the server's");
+        assert_eq!(conversation.estimated_tokens(), Some(700));
+        assert_eq!(conversation.reported_input_tokens(), Some(650));
+    });
+}
+
 #[test]
 fn update_cost_and_usage_uses_fallback_label_for_unknown_custom_endpoint() {
     App::test((), |mut app| async move {

@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use super::retry::{self, Next, Omissions, Retrier, SentEffort, SentRequest, Wire};
 use super::sse::SseDecoder;
 use super::{
-    Provider, ProviderEvent, StreamEnd, cut_off_message, error_kind, next_turn, request_effort,
-    with_note,
+    Provider, ProviderEvent, ReplayFilter, StreamEnd, cut_off_message, error_kind, next_turn,
+    request_effort, token_count, usage_event, with_note,
 };
 use crate::effort::{self, ModelControls, RequestEffort, WithheldInputs};
 use crate::effort_style::EffortStyle;
@@ -56,6 +56,17 @@ impl Provider for OpenAiProvider {
             }
         });
         rx.boxed()
+    }
+
+    fn replay_filter(&self) -> ReplayFilter {
+        let origin = self.origin();
+        let endpoint = self.endpoint();
+        let omissions = self.saved_omissions(self.target(&endpoint));
+        Box::new(move |block| {
+            let mut message = json!({});
+            add_reasoning(&mut message, [block], &origin, &omissions);
+            message != json!({})
+        })
     }
 }
 
@@ -121,6 +132,32 @@ impl OpenAiProvider {
         ReasoningOrigin::new(ReasoningWire::ChatCompletions, &self.base_url, &self.model)
     }
 
+    fn endpoint(&self) -> String {
+        rejections::endpoint_key(Wire::ChatCompletions.key(), &self.base_url)
+    }
+
+    /// Who rejections are recorded for, at [`Self::endpoint`].
+    fn target<'a>(&'a self, endpoint: &'a str) -> Target<'a> {
+        Target {
+            endpoint,
+            wire: Wire::ChatCompletions.key(),
+            style: Some(self.effort_style.key()),
+            model: &self.model,
+        }
+    }
+
+    /// What a request to `target` leaves out before any retry.
+    fn saved_omissions(&self, target: Target) -> Omissions {
+        // Chat Completions has no signed blocks for a conversation to drop.
+        let withheld = effort::withheld(&WithheldInputs {
+            style: Some(self.effort_style),
+            controls: self.controls,
+            rejections: &rejections::lookup(target),
+            conversation_dropped: false,
+        });
+        Omissions::from_withheld(&withheld, Default::default())
+    }
+
     async fn send(&self, body: &Value) -> anyhow::Result<reqwest::Response> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let mut builder = reqwest::Client::new()
@@ -141,24 +178,12 @@ impl OpenAiProvider {
         tx: &mpsc::UnboundedSender<ProviderEvent>,
     ) -> anyhow::Result<()> {
         let wire = Wire::ChatCompletions;
-        let endpoint = rejections::endpoint_key(wire.key(), &self.base_url);
+        let endpoint = self.endpoint();
         let style = self.effort_style.key();
-        let target = Target {
-            endpoint: &endpoint,
-            wire: wire.key(),
-            style: Some(style),
-            model: &self.model,
-        };
+        let target = self.target(&endpoint);
         let discovered_router =
             model_cache::load().is_router(&model_cache::server_key(wire.key(), &self.base_url));
-        // Chat Completions has no signed blocks for a conversation to drop.
-        let withheld = effort::withheld(&WithheldInputs {
-            style: Some(self.effort_style),
-            controls: self.controls,
-            rejections: &rejections::lookup(target),
-            conversation_dropped: false,
-        });
-        let mut retrier = Retrier::new(Omissions::from_withheld(&withheld, Default::default()));
+        let mut retrier = Retrier::new(self.saved_omissions(target));
         let turn = next_turn();
         let (mut body, mut sent) = self.build(&conversation, &retrier.omissions());
         loop {
@@ -341,6 +366,9 @@ struct StreamState {
     /// has partial arguments. The turn ends with an error, not
     /// [`ProviderEvent::Done`] (#124).
     cut_off: Option<usize>,
+    /// The request's size by the server's count (`usage.prompt_tokens`), from
+    /// the last chunk that had one.
+    input_tokens: Option<u64>,
     /// An error arrived inside the stream: an `error` payload, or a
     /// `finish_reason` of `"error"`.
     error: Option<StreamError>,
@@ -365,6 +393,7 @@ impl StreamState {
             reasoning: None,
             finished_normally: false,
             cut_off: None,
+            input_tokens: None,
             error: None,
         }
     }
@@ -382,6 +411,10 @@ impl StreamState {
         if let Some(error) = event.get("error").filter(|error| error.is_object()) {
             self.error = Some(StreamError::from_value(error));
             return true;
+        }
+        // Some servers send it unasked, in a last chunk without choices.
+        if let Some(input_tokens) = token_count(&event["usage"]["prompt_tokens"]) {
+            self.input_tokens = Some(input_tokens);
         }
         let Some(choice) = event.get("choices").and_then(|c| c.get(0)) else {
             return false;
@@ -444,8 +477,9 @@ impl StreamState {
         if !self.flushed {
             flush_tool_calls(&mut self.tools, out);
         }
+        out.extend(self.input_tokens.take().map(usage_event));
         out.push(match self.cut_off {
-            Some(dropped) => ProviderEvent::Error(cut_off_message(dropped)),
+            Some(dropped) => ProviderEvent::CutOff(cut_off_message(dropped)),
             None => ProviderEvent::Done,
         });
     }

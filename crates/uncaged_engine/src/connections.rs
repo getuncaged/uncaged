@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::catalog::{Preset, Wire};
 use crate::config::{AcpEffort, ProviderConfig, UncagedConfig};
@@ -233,7 +233,7 @@ impl Connection {
     }
 
     /// [`Self::limits_for`], with what `cache` knows about the model.
-    pub(crate) fn limits_in(&self, cache: &ModelCache, model: &str) -> TokenLimits {
+    pub fn limits_in(&self, cache: &ModelCache, model: &str) -> TokenLimits {
         let configured = self.configured_max_output(model);
         let floor = cache.inspect(self, model).output_floor;
         TokenLimits {
@@ -244,6 +244,15 @@ impl Connection {
                 .map(|tokens| Limit {
                     tokens,
                     source: LimitSource::Override,
+                })
+                .or_else(|| {
+                    let tokens = cache
+                        .limits_reported(&self.id, &self.wire, &self.base_url, model)
+                        .context_window?;
+                    Some(Limit {
+                        tokens,
+                        source: LimitSource::Discovered,
+                    })
                 }),
             max_output: Limit {
                 tokens: configured.tokens.max(floor),
@@ -581,6 +590,9 @@ pub struct ConnectionFields {
     /// an empty one clears them. Other models keep theirs (ignored for CLI
     /// agents, which send their own requests).
     pub model_limits: BTreeMap<String, ModelLimits>,
+    /// The output limit of every model without its own. `None` keeps the
+    /// connection's (ignored for CLI agents too).
+    pub max_tokens: Option<u32>,
 }
 
 /// What [`add_configured`] did.
@@ -669,6 +681,9 @@ fn apply_fields(conn: &mut Connection, fields: ConnectionFields) -> anyhow::Resu
     if conn.wire == "cli" {
         conn.cli_command = fields.cli_command;
         return Ok(outcome);
+    }
+    if let Some(max_tokens) = fields.max_tokens.filter(|tokens| *tokens > 0) {
+        conn.max_tokens = max_tokens;
     }
     for (model, limits) in fields.model_limits {
         let model = model.trim();
@@ -822,13 +837,57 @@ fn project(roster: &Roster) -> anyhow::Result<()> {
     }
 }
 
+/// Whether two provider configs, as JSON, are the same model on the same backend. A
+/// blank value is no value: a config written by hand can have `"api_key": ""`.
+fn same_backend(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    let set = |value: &&Value| match value {
+        Value::Null => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => true,
+    };
+    ["kind", "base_url", "model", "api_key", "command"]
+        .iter()
+        .all(|key| a.get(*key).filter(set) == b.get(*key).filter(set))
+}
+
+/// Whether `config` runs `conn`, rather than a provider set up by hand, by a script
+/// or by `UNCAGED_PROVIDER`.
+fn runs(config: &UncagedConfig, conn: &Connection) -> bool {
+    let json = |provider: &ProviderConfig| serde_json::to_value(provider).ok();
+    config.enabled
+        && json(&config.provider)
+            .zip(json(&conn.to_provider()))
+            .is_some_and(|(config, conn)| {
+                config
+                    .as_object()
+                    .zip(conn.as_object())
+                    .is_some_and(|(config, conn)| same_backend(config, conn))
+            })
+}
+
+/// The active connection, if it's the one that answers: not when the engine runs a
+/// provider set up by hand, by a script or by `UNCAGED_PROVIDER`.
+pub fn answering_connection() -> Option<Connection> {
+    let config = config::active()?;
+    let roster = load_or_seed();
+    roster.active().filter(|conn| runs(&config, conn)).cloned()
+}
+
 /// Re-project connection `id` into `engine.json` if it's the active one, after
-/// discovery changed what its model supports. Reads the roster under its lock
-/// but never writes it.
+/// discovery changed what its model supports. Leaves a config that isn't the
+/// connection's alone: discovery also runs unasked, and mustn't undo a switch made
+/// by hand or by a script. Nor does it turn the engine off, which projecting an
+/// unusable connection does: one seeded from a config for a server that takes no key
+/// still answers. Reads the roster under its lock but never writes it.
 pub(crate) fn reproject_if_active(id: &str) -> anyhow::Result<()> {
     let _lock = crate::fsutil::FileLock::acquire(&roster_path())?;
     let roster = read()?;
-    if roster.active_id.as_deref() == Some(id) {
+    let is_projected = roster
+        .active()
+        .filter(|conn| conn.id == id && conn.usable())
+        .zip(config::read_persisted())
+        .is_some_and(|(conn, config)| runs(&config, conn));
+    if is_projected {
         project(&roster)?;
     }
     Ok(())
@@ -877,9 +936,9 @@ pub(crate) fn refresh_projection() -> anyhow::Result<()> {
         Some("anthropic" | "openai_compatible")
     );
     let earlier = EFFORT_KEYS.iter().all(|key| !provider.contains_key(*key));
-    let same = ["kind", "base_url", "model", "api_key"]
-        .iter()
-        .all(|key| provider.get(*key) == projected.get(*key));
+    let same = projected
+        .as_object()
+        .is_some_and(|projected| same_backend(provider, projected));
     if !(http && earlier && same && projected.get("effort_choice").is_some()) {
         return Ok(());
     }
@@ -1005,14 +1064,15 @@ pub(crate) fn is_openrouter_host(base_url: &str) -> bool {
     host.is_some_and(|host| host == "openrouter.ai" || host.ends_with(".openrouter.ai"))
 }
 
-/// Whether `base_url` is OpenAI's own API, whatever the preset. It names the
-/// output limit `max_completion_tokens`; servers that copy it may know only
-/// the older `max_tokens`.
+/// Whether `base_url` is OpenAI's own API, a regional host (`eu.api.openai.com`)
+/// included, whatever the preset. It names the output limit
+/// `max_completion_tokens`; servers that copy it may know only the older
+/// `max_tokens`.
 pub(crate) fn is_openai_host(base_url: &str) -> bool {
     reqwest::Url::parse(base_url.trim())
         .ok()
         .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-        .is_some_and(|host| host == "api.openai.com")
+        .is_some_and(|host| host == "api.openai.com" || host.ends_with(".api.openai.com"))
 }
 
 /// Guess which OpenAI-compatible preset a base URL corresponds to (for icon /

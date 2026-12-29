@@ -5,19 +5,32 @@
 //! The catalog's preset model lists are seeds, and local servers (LM Studio, Ollama) have none
 //! at all -- what they serve is whatever the user has downloaded. So discovery asks:
 //! - **Anthropic:** `GET /v1/models`, page by page, reading each model's
-//!   `capabilities.effort.*` and `capabilities.thinking.types.*`.
+//!   `capabilities.effort.*` and `capabilities.thinking.types.*`, and its
+//!   `max_input_tokens` and `max_tokens`.
 //! - **OpenRouter:** `GET …/models`, reading each model's `reasoning`
-//!   (`supported_efforts`, `default_effort`, `mandatory`).
+//!   (`supported_efforts`, `default_effort`, `mandatory`) and the limits of its
+//!   `top_provider`.
 //! - **Ollama:** `GET /api/tags`, then `POST /api/show` per model, reading its
-//!   `thinking.values` and `thinking.default`.
+//!   `thinking.values` and `thinking.default`, and `GET /api/ps` for the
+//!   windows of the loaded ones.
 //! - **LM Studio:** `GET /api/v1/models`, reading each model's
-//!   `capabilities.reasoning.allowed_options` and `default`.
+//!   `capabilities.reasoning.allowed_options` and `default`, and the window of
+//!   its `loaded_instances`.
 //! - **Custom connections:** `GET …/models` for the ids, then, as a best effort,
-//!   llama.cpp's `GET /props` (`chat_template_caps.reasoning_effort_levels`) and
+//!   llama.cpp's `GET /props` (`chat_template_caps.reasoning_effort_levels`, and
+//!   the window it runs with, `default_generation_settings.n_ctx`) and
 //!   LiteLLM's `GET …/model_group/info` (`supports_reasoning`, with
 //!   `supported_reasoning_efforts` where the proxy has them).
 //! - **Every other OpenAI-compatible server:** `GET …/models` for the ids only;
 //!   their levels come from the built-in table.
+//!
+//! Context windows (#139) are read only where they're the size the server runs a
+//! model with. The most a model could take (LM Studio's `max_context_length`,
+//! llama.cpp's `n_ctx_train`, Ollama's `model_info`) isn't one, nor is LiteLLM's
+//! `max_input_tokens`, the largest of a group's deployments. vLLM adds the window
+//! it serves to its model list (`max_model_len`). Ollama and LM Studio know a
+//! window only while the model is loaded, so [`refresh_windows`] asks again after
+//! a reply.
 //!
 //! Ollama, LM Studio and llama.cpp serve their own API next to the
 //! OpenAI-compatible one, so those probes use the base URL without its `/v1`.
@@ -33,6 +46,9 @@
 //! as the connection's base URL before its API key is attached, and redirects to
 //! another server are not followed.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use reqwest::Url;
@@ -92,6 +108,9 @@ pub(crate) struct Found {
     /// Models whose levels a probe couldn't fetch this time (it failed, or the
     /// model was past the [`Limits`]). They keep what an earlier refresh found.
     pub unresolved: Vec<String>,
+    /// Models whose window this server knows only sometimes, or a probe couldn't
+    /// fetch: they keep the one an earlier refresh found.
+    pub unresolved_windows: Vec<String>,
     /// Whether the server is a router: `Some(true)` when LiteLLM answered
     /// `/model_group/info`, `Some(false)` when the server answered that it
     /// isn't, and `None` when nothing conclusive came back (a timeout, a
@@ -106,9 +125,25 @@ impl Found {
         Self {
             models,
             unresolved: Vec::new(),
+            unresolved_windows: Vec::new(),
             router: Some(false),
         }
     }
+
+    /// The models without a window keep an earlier one.
+    fn keeping_windows(mut self) -> Self {
+        self.unresolved_windows = without_window(&self.models);
+        self
+    }
+}
+
+/// The models with no window.
+fn without_window(models: &[ModelInfo]) -> Vec<String> {
+    models
+        .iter()
+        .filter(|model| model.context_window.is_none())
+        .map(|model| model.id.clone())
+        .collect()
 }
 
 /// Discover the models of connection `id`, record them in the model cache and,
@@ -135,7 +170,7 @@ pub fn refresh_models(id: &str) -> anyhow::Result<()> {
 
 fn discover_with(
     id: &str,
-    run: impl FnOnce(&Connection, &std::path::Path) -> anyhow::Result<()>,
+    run: impl FnOnce(&Connection, &Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let roster = connections::load_or_seed();
     let Some(conn) = roster.get(id) else {
@@ -152,10 +187,7 @@ fn discover_with(
 }
 
 /// [`refresh`], then, if it succeeded, clear `conn`'s endpoint's rejections.
-pub(crate) fn refresh_and_clear(
-    conn: &Connection,
-    cache_path: &std::path::Path,
-) -> anyhow::Result<()> {
+pub(crate) fn refresh_and_clear(conn: &Connection, cache_path: &Path) -> anyhow::Result<()> {
     refresh(conn, cache_path)?;
     rejections::clear_endpoint(
         cache_path,
@@ -163,24 +195,37 @@ pub(crate) fn refresh_and_clear(
     )
 }
 
+/// Held while connection `id`'s server is asked and its answer recorded in the cache
+/// at `cache_path`: a discovery and a window check that overlapped could record the
+/// older answer last.
+fn connection_lock(id: &str, cache_path: &Path) -> Arc<Mutex<()>> {
+    type Locks = HashMap<(PathBuf, String), Arc<Mutex<()>>>;
+    static LOCKS: LazyLock<Mutex<Locks>> = LazyLock::new(Default::default);
+    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = (cache_path.to_path_buf(), id.to_string());
+    locks.entry(key).or_default().clone()
+}
+
 /// Discover `conn`'s models and record the outcome in the cache at `cache_path`.
-pub(crate) fn refresh(conn: &Connection, cache_path: &std::path::Path) -> anyhow::Result<()> {
+pub(crate) fn refresh(conn: &Connection, cache_path: &Path) -> anyhow::Result<()> {
     refresh_with(conn, cache_path, Limits::DEFAULT)
 }
 
 /// [`refresh`], with the probes bounded by `limits`.
 pub(crate) fn refresh_with(
     conn: &Connection,
-    cache_path: &std::path::Path,
+    cache_path: &Path,
     limits: Limits,
 ) -> anyhow::Result<()> {
+    let lock = connection_lock(&conn.id, cache_path);
+    let _turn = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let server = model_cache::server_key(&conn.wire, &conn.base_url);
     let now = model_cache::now();
     match discover_for(conn, limits) {
         Ok(found) => {
             model_cache::modify_at(cache_path, |cache| {
                 let router = found.router.unwrap_or_else(|| cache.is_router(&server));
-                let models = keep_earlier_levels(found, cache.entry(&conn.id, &server));
+                let models = keep_earlier(found, cache.entry(&conn.id, &server));
                 cache.record_success(&conn.id, &server, models, now);
                 cache.set_router(&conn.id, &server, router);
             })?;
@@ -198,29 +243,75 @@ pub(crate) fn refresh_with(
     }
 }
 
+/// Ask connection `id`'s server which windows its loaded models run with, and
+/// record them (#139). Only Ollama and LM Studio, which know a model's window
+/// only once it's loaded, so after its first reply. Returns whether anything
+/// changed.
+///
+/// Blocking: call it off the UI thread, and outside a tokio runtime.
+pub fn refresh_windows(id: &str) -> anyhow::Result<bool> {
+    let roster = connections::load_or_seed();
+    let Some(conn) = roster.get(id) else {
+        anyhow::bail!("no connection {id}");
+    };
+    refresh_windows_at(conn, &model_cache::cache_path())
+}
+
+/// Whether [`refresh_windows`] has something to ask a connection from `preset`.
+pub fn windows_need_loading(preset: &str) -> bool {
+    matches!(preset, "ollama" | "lmstudio")
+}
+
+pub(crate) fn refresh_windows_at(conn: &Connection, cache_path: &Path) -> anyhow::Result<bool> {
+    if !windows_need_loading(&conn.preset) {
+        return Ok(false);
+    }
+    let lock = connection_lock(&conn.id, cache_path);
+    let _turn = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let server = model_cache::server_key(&conn.wire, &conn.base_url);
+    let fetcher = fetcher(conn, &server, Limits::DEFAULT)?;
+    let windows = match conn.preset.as_str() {
+        "ollama" => ollama_windows(&fetcher)?,
+        "lmstudio" => lmstudio_list(&fetcher)?
+            .into_iter()
+            .filter_map(|model| Some((model.id, model.context_window?)))
+            .collect(),
+        _ => return Ok(false),
+    };
+    // Written only when something changed: this runs after every reply.
+    let mut known = model_cache::load_from(cache_path);
+    if !known.record_windows(&conn.id, &server, &windows) {
+        return Ok(false);
+    }
+    model_cache::modify_at(cache_path, |cache| {
+        cache.record_windows(&conn.id, &server, &windows)
+    })
+}
+
 /// `found`'s models, where each unresolved one without levels takes the levels
-/// `earlier` (the last result from the same server) had for it.
-pub(crate) fn keep_earlier_levels(
-    found: Found,
-    earlier: Option<&CachedDiscovery>,
-) -> Vec<ModelInfo> {
+/// `earlier` (the last result from the same server) had for it, and likewise for
+/// its window.
+pub(crate) fn keep_earlier(found: Found, earlier: Option<&CachedDiscovery>) -> Vec<ModelInfo> {
     let Found {
         mut models,
         unresolved,
-        ..
+        unresolved_windows,
+        router: _,
     } = found;
     let Some(earlier) = earlier else {
         return models;
     };
-    for model in models
-        .iter_mut()
-        .filter(|model| model.effort.is_none() && unresolved.contains(&model.id))
-    {
-        model.effort = earlier
-            .models
-            .iter()
-            .find(|known| known.id == model.id)
-            .and_then(|known| known.effort.clone());
+    for model in &mut models {
+        let known = || earlier.models.iter().filter(|known| known.id == model.id);
+        let Some(first) = known().next() else {
+            continue;
+        };
+        if model.effort.is_none() && unresolved.contains(&model.id) {
+            model.effort = first.effort.clone();
+        }
+        if model.context_window.is_none() && unresolved_windows.contains(&model.id) {
+            model.context_window = known().filter_map(|known| known.context_window).min();
+        }
     }
     models
 }
@@ -341,24 +432,32 @@ fn client() -> anyhow::Result<Client> {
         .build()?)
 }
 
-fn discover_for(conn: &Connection, limits: Limits) -> anyhow::Result<Found> {
-    let server = model_cache::server_key(&conn.wire, &conn.base_url);
+/// What asks `conn`'s server, whose address is `server`.
+fn fetcher<'a>(
+    conn: &'a Connection,
+    server: &'a str,
+    limits: Limits,
+) -> anyhow::Result<Fetcher<'a>> {
     if server.is_empty() {
         anyhow::bail!("the connection has no API endpoint");
     }
     let key = conn.api_key.as_deref().filter(|key| !key.trim().is_empty());
-    let anthropic = conn.wire == "anthropic";
-    let fetcher = Fetcher {
+    Ok(Fetcher {
         client: client()?,
-        server: &server,
-        auth: if anthropic {
+        server,
+        auth: if conn.wire == "anthropic" {
             Auth::Anthropic(key)
         } else {
             Auth::Bearer(key)
         },
         limits,
-    };
-    if anthropic {
+    })
+}
+
+fn discover_for(conn: &Connection, limits: Limits) -> anyhow::Result<Found> {
+    let server = model_cache::server_key(&conn.wire, &conn.base_url);
+    let fetcher = fetcher(conn, &server, limits)?;
+    if conn.wire == "anthropic" {
         anthropic_models(&fetcher, endpoint(&server, "/v1/models")?).map(Found::complete)
     } else if conn.is_router() {
         openrouter_models(&fetcher, endpoint(&server, "/models")?).map(Found::complete)
@@ -385,13 +484,11 @@ pub(crate) fn without_v1(server: &str) -> &str {
     server.strip_suffix("/v1").unwrap_or(server)
 }
 
-/// The ids in the OpenAI-compatible `GET …/models`, without levels.
+/// The ids in the OpenAI-compatible `GET …/models`, without levels, and the
+/// windows where it has them.
 fn model_ids(fetcher: &Fetcher) -> anyhow::Result<Vec<ModelInfo>> {
     let body = fetcher.get_json(&endpoint(fetcher.server, "/models")?)?;
-    Ok(parse_model_ids(&body)
-        .into_iter()
-        .map(|id| ModelInfo { id, effort: None })
-        .collect())
+    Ok(parse_model_ids(&body))
 }
 
 /// When a local server's own model list can't be read (an older version, or a
@@ -407,7 +504,9 @@ fn ids_after_failed_native_list(fetcher: &Fetcher, native: anyhow::Error) -> any
         unresolved,
         // Nothing asked whether it's a router.
         router: None,
-    })
+        ..Default::default()
+    }
+    .keeping_windows())
 }
 
 /// Ollama: `GET /api/tags` for the models, then `POST /api/show` for each one
@@ -448,22 +547,42 @@ fn ollama_models(fetcher: &Fetcher) -> anyhow::Result<Found> {
                 }
             }
         };
-        found.models.push(ModelInfo { id: tag.id, effort });
+        found.models.push(ModelInfo {
+            id: tag.id,
+            effort,
+            ..Default::default()
+        });
     }
-    Ok(found)
+    let windows = ollama_windows(fetcher).unwrap_or_else(|err| {
+        tracing::debug!("uncaged: /api/ps failed: {err}");
+        Vec::new()
+    });
+    for model in &mut found.models {
+        model.context_window = model_cache::smallest_window(&windows, &model.id);
+    }
+    Ok(found.keeping_windows())
+}
+
+/// Ollama's `GET /api/ps`: the loaded models, and the window each runs with.
+fn ollama_windows(fetcher: &Fetcher) -> anyhow::Result<Vec<(String, u32)>> {
+    let body = fetcher.probe(&endpoint(without_v1(fetcher.server), "/api/ps")?, None)?;
+    Ok(parse_ollama_windows(&body))
 }
 
 /// LM Studio: `GET /api/v1/models`, which carries each model's reasoning options.
 fn lmstudio_models(fetcher: &Fetcher) -> anyhow::Result<Found> {
-    let url = endpoint(without_v1(fetcher.server), "/api/v1/models")?;
-    let models = fetcher.probe(&url, None).and_then(|body| {
-        parse_lmstudio_models(&body)
-            .ok_or_else(|| anyhow::anyhow!("/api/v1/models didn't answer a model list"))
-    });
-    match models {
-        Ok(models) => Ok(Found::complete(models)),
+    match lmstudio_list(fetcher) {
+        Ok(models) => Ok(Found::complete(models).keeping_windows()),
         Err(err) => ids_after_failed_native_list(fetcher, err),
     }
+}
+
+fn lmstudio_list(fetcher: &Fetcher) -> anyhow::Result<Vec<ModelInfo>> {
+    let url = endpoint(without_v1(fetcher.server), "/api/v1/models")?;
+    fetcher.probe(&url, None).and_then(|body| {
+        parse_lmstudio_models(&body)
+            .ok_or_else(|| anyhow::anyhow!("/api/v1/models didn't answer a model list"))
+    })
 }
 
 /// A custom connection: the OpenAI-compatible ids, then levels from whichever
@@ -472,6 +591,7 @@ fn lmstudio_models(fetcher: &Fetcher) -> anyhow::Result<Found> {
 fn custom_models(fetcher: &Fetcher) -> anyhow::Result<Found> {
     let mut models = model_ids(fetcher)?;
     let mut probe_failed = false;
+    let mut unresolved_windows = Vec::new();
 
     // llama.cpp describes the model it serves.
     match fetcher.probe(&endpoint(without_v1(fetcher.server), "/props")?, None) {
@@ -479,6 +599,10 @@ fn custom_models(fetcher: &Fetcher) -> anyhow::Result<Found> {
         Err(err) => {
             tracing::debug!("uncaged: no llama.cpp /props ({err})");
             probe_failed = true;
+            // Only a server that couldn't answer may still have the window it had.
+            if inconclusive(&err) {
+                unresolved_windows = without_window(&models);
+            }
         }
     }
 
@@ -516,6 +640,7 @@ fn custom_models(fetcher: &Fetcher) -> anyhow::Result<Found> {
     Ok(Found {
         models,
         unresolved,
+        unresolved_windows,
         router,
     })
 }
@@ -567,20 +692,25 @@ fn inconclusive(err: &anyhow::Error) -> bool {
     }
 }
 
-/// Give the model llama.cpp's `/props` describes its levels: the model named by
-/// `model_alias` (the id its `/v1/models` reports), or the only model listed.
+/// Give the model llama.cpp's `/props` describes its levels and window: the model
+/// named by `model_alias` (the id its `/v1/models` reports), or the only model
+/// listed.
 fn apply_llamacpp_props(models: &mut [ModelInfo], body: &Value) {
-    let Some((alias, levels)) = parse_llamacpp_props(body) else {
-        return;
-    };
-    let index = alias
+    let props = parse_llamacpp_props(body);
+    let index = props
+        .alias
         .and_then(|alias| models.iter().position(|model| model.id == alias))
         .or_else(|| (models.len() == 1).then_some(0));
     if let Some(model) = index.and_then(|index| models.get_mut(index)) {
-        model.effort = Some(EffortSpec {
-            levels: Some(levels),
-            ..Default::default()
-        });
+        if let Some(levels) = props.levels {
+            model.effort = Some(EffortSpec {
+                levels: Some(levels),
+                ..Default::default()
+            });
+        }
+        if props.context_window.is_some() {
+            model.context_window = props.context_window;
+        }
     }
 }
 
@@ -625,15 +755,30 @@ fn openrouter_models(fetcher: &Fetcher, url: Url) -> anyhow::Result<Vec<ModelInf
     Ok(models)
 }
 
-/// The `id` of every entry in a `{"data": [...]}` model list.
-pub(crate) fn parse_model_ids(body: &Value) -> Vec<String> {
+/// The `id` of every entry in a `{"data": [...]}` model list, with the window
+/// vLLM adds to it (`max_model_len`).
+pub(crate) fn parse_model_ids(body: &Value) -> Vec<ModelInfo> {
     body["data"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|model| model["id"].as_str())
-        .map(str::to_string)
+        .filter_map(|model| {
+            Some(ModelInfo {
+                id: model["id"].as_str()?.to_string(),
+                context_window: tokens(&model["max_model_len"]),
+                ..Default::default()
+            })
+        })
         .collect()
+}
+
+/// A reported number of tokens. Providers use `null` and 0 for one they don't
+/// know.
+fn tokens(value: &Value) -> Option<u32> {
+    value
+        .as_u64()
+        .and_then(|tokens| u32::try_from(tokens).ok())
+        .filter(|tokens| *tokens > 0)
 }
 
 /// One page of Anthropic's model list, and the `after_id` of the next page when
@@ -647,6 +792,8 @@ pub(crate) fn parse_anthropic_page(body: &Value) -> (Vec<ModelInfo>, Option<Stri
             Some(ModelInfo {
                 id: model["id"].as_str()?.to_string(),
                 effort: anthropic_effort(&model["capabilities"]),
+                context_window: tokens(&model["max_input_tokens"]),
+                max_output: tokens(&model["max_tokens"]),
             })
         })
         .collect();
@@ -739,9 +886,15 @@ pub(crate) fn parse_openrouter_page(body: &Value) -> (Vec<ModelInfo>, Option<Str
         .into_iter()
         .flatten()
         .filter_map(|model| {
+            // The provider requests go to first; its window can be smaller than
+            // the model's.
+            let provider = &model["top_provider"];
             Some(ModelInfo {
                 id: model["id"].as_str()?.to_string(),
                 effort: openrouter_effort(model),
+                context_window: tokens(&provider["context_length"])
+                    .or_else(|| tokens(&model["context_length"])),
+                max_output: tokens(&provider["max_completion_tokens"]),
             })
         })
         .collect();
@@ -827,6 +980,20 @@ pub(crate) fn parse_ollama_tags(body: &Value) -> Option<Vec<OllamaTag>> {
     )
 }
 
+/// The loaded models in Ollama's `GET /api/ps` (`{"models": [{"model", "name",
+/// "context_length"?}]}`), with the window each runs with.
+pub(crate) fn parse_ollama_windows(body: &Value) -> Vec<(String, u32)> {
+    body["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let id = model["model"].as_str().or_else(|| model["name"].as_str())?;
+            Some((id.trim().to_string(), tokens(&model["context_length"])?))
+        })
+        .collect()
+}
+
 fn has_thinking(capabilities: &[Value]) -> bool {
     capabilities
         .iter()
@@ -881,8 +1048,9 @@ pub(crate) fn ollama_effort(show: &Value) -> Option<EffortSpec> {
 /// "key", "capabilities"?: {"reasoning"?: {"allowed_options", "default"}}}]}`).
 /// Embedding and other non-chat models are left out. A model without
 /// `capabilities.reasoning` is unknown: LM Studio added the field in 0.4.8, so
-/// its absence doesn't say the model can't reason. `None` when the body has no
-/// model list.
+/// its absence doesn't say the model can't reason. The window is the smallest its
+/// `loaded_instances` run with: any of them may answer. `None` when the body has
+/// no model list.
 pub(crate) fn parse_lmstudio_models(body: &Value) -> Option<Vec<ModelInfo>> {
     let models = body["models"].as_array()?;
     Some(
@@ -897,6 +1065,13 @@ pub(crate) fn parse_lmstudio_models(body: &Value) -> Option<Vec<ModelInfo>> {
                 Some(ModelInfo {
                     id: id.to_string(),
                     effort: lmstudio_effort(&model["capabilities"]["reasoning"]),
+                    context_window: model["loaded_instances"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|instance| tokens(&instance["config"]["context_length"]))
+                        .min(),
+                    ..Default::default()
                 })
             })
             .collect(),
@@ -921,26 +1096,38 @@ fn lmstudio_effort(reasoning: &Value) -> Option<EffortSpec> {
     })
 }
 
-/// llama.cpp's `GET /props`: the model it serves (`model_alias`, the id in its
-/// `/v1/models`) and the `reasoning_effort` values its chat template renders
-/// distinctly (`chat_template_caps.reasoning_effort_levels`). `None` when the
-/// template renders none, or the body isn't llama.cpp's.
-pub(crate) fn parse_llamacpp_props(body: &Value) -> Option<(Option<String>, Vec<String>)> {
+/// What llama.cpp's `GET /props` says about the model it serves. Empty when the
+/// body isn't llama.cpp's.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct LlamaCppProps {
+    /// `model_alias`, the id in its `/v1/models`.
+    pub alias: Option<String>,
+    /// The `reasoning_effort` values its chat template renders distinctly
+    /// (`chat_template_caps.reasoning_effort_levels`). `None` when it renders
+    /// none.
+    pub levels: Option<Vec<String>>,
+    /// The window one conversation gets (`default_generation_settings.n_ctx`).
+    pub context_window: Option<u32>,
+}
+
+pub(crate) fn parse_llamacpp_props(body: &Value) -> LlamaCppProps {
     let listed: Vec<&str> = body["chat_template_caps"]["reasoning_effort_levels"]
-        .as_array()?
-        .iter()
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let levels = effort::ordered(&listed);
-    if levels.is_empty() {
-        return None;
-    }
+    let levels = Some(effort::ordered(&listed)).filter(|levels| !levels.is_empty());
     let alias = body["model_alias"]
         .as_str()
         .map(str::trim)
         .filter(|alias| !alias.is_empty())
         .map(str::to_string);
-    Some((alias, levels))
+    LlamaCppProps {
+        alias,
+        levels,
+        context_window: tokens(&body["default_generation_settings"]["n_ctx"]),
+    }
 }
 
 /// LiteLLM's `GET /model_group/info` (`{"data": [{"model_group",

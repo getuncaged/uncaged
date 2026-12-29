@@ -495,3 +495,19 @@ fn a_stepped_down_level_that_isnt_sent_either_isnt_called_sent() {
     let note = super::imp::withheld_note(&Withheld::Rejected(xhigh), &refused);
     assert!(note.ends_with("No lower level is sent."), "{note}");
 }
+
+/// #139: one message however many changes there were, none once nobody listens.
+#[test]
+fn watchers_hear_about_changes_once() {
+    let first = watch_connections();
+    let second = watch_connections();
+    connections_changed();
+    connections_changed();
+    for watcher in [&first, &second] {
+        assert!(watcher.try_recv().is_ok());
+        assert!(watcher.try_recv().is_err());
+    }
+    drop(first);
+    connections_changed();
+    assert!(second.try_recv().is_ok());
+}

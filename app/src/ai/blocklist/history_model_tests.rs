@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local, Utc};
 use itertools::Itertools;
+use uncaged_agent_api::response_event::stream_finished;
 use uncaged_cli::agent::Harness;
 use uncaged_ui::{App, EntityId};
 use uuid::Uuid;
@@ -814,6 +815,7 @@ fn create_server_metadata(
         token_usage: vec![],
         tool_usage_metadata: Default::default(),
         context_window_segments: Vec::new(),
+        reported_input_tokens: None,
     };
 
     ServerAIConversationMetadata {
@@ -2096,13 +2098,28 @@ fn test_truncate_from_exchange_to_empty_persist_event_has_empty_updated_tasks() 
                 .expect("a freshly-appended exchange must exist on the root task")
         });
 
+        // The size was of what's removed (#139).
+        let usage = stream_finished::ConversationUsageMetadata {
+            context_window_segments: vec![stream_finished::ContextWindowSegment {
+                token_count: 700,
+                ..Default::default()
+            }],
+            total_input_tokens: 650,
+            ..Default::default()
+        };
         history_model.update(&mut app, |history_model, ctx| {
             let conversation = history_model
                 .conversation_mut(&conversation_id)
                 .expect("conversation should exist");
             conversation
+                .update_cost_and_usage_for_request(None, vec![], Some(usage), true, ctx)
+                .expect("usage should update");
+            assert_eq!(conversation.estimated_tokens(), Some(700));
+            conversation
                 .truncate_from_exchange(exchange_id, ctx)
                 .expect("truncating from an existing exchange must succeed");
+            assert_eq!(conversation.estimated_tokens(), None);
+            assert_eq!(conversation.reported_input_tokens(), None);
         });
 
         let event = receiver
