@@ -1163,8 +1163,9 @@ fn context_in_shell(pwd: &str, is_remote: bool) -> api::InputContext {
     }
 }
 
-const REMOTE_SESSION: &str = "- Remote session: this shell is already on another host";
-const LEFT_REMOTE: &str = "- Shell commands no longer run on that other host";
+const REMOTE_SESSION: &str = "- Remote session: the terminal's shell is already on another host";
+const LEFT_REMOTE: &str = "- The terminal's shell is on the user's own machine";
+const UNKNOWN_HOST: &str = "- It isn't known which host the terminal's shell is on now";
 
 #[tokio::test]
 async fn a_conversation_started_over_ssh_says_so_from_the_first_request() {
@@ -1227,6 +1228,103 @@ async fn entering_and_leaving_ssh_is_said_in_the_turn_where_it_happens() {
         [(false, false), (true, false), (true, false), (false, true)],
         "{turns:#?}"
     );
+}
+
+#[tokio::test]
+async fn an_unknown_host_takes_back_the_remote_session_and_so_does_the_next_local_turn() {
+    let mut history = Vec::new();
+    let mut turns = Vec::new();
+    let unknown = api::InputContext::default();
+    for context in [
+        context_in_shell("/srv/one", true),
+        unknown,
+        context_in_shell("/work/a", false),
+    ] {
+        let mut request = follow_up_request(history.clone(), "go on");
+        request.input.as_mut().unwrap().context = Some(context);
+        let (actions, sent) = run_fake_turn(&request, says_done()).await;
+        apply_actions(&actions, &mut history);
+        assert!(sent.system_prompt.contains(REMOTE_SESSION));
+        let Some(NeutralMsg::User(turn)) = sent.messages.last() else {
+            panic!("{:#?}", sent.messages);
+        };
+        turns.push((turn.contains(UNKNOWN_HOST), turn.contains(LEFT_REMOTE)));
+    }
+    assert_eq!(turns, [(false, false), (true, false), (false, true)]);
+}
+
+#[tokio::test]
+async fn a_result_says_when_the_shell_moved_to_another_host_and_later_requests_repeat_it() {
+    for started_remote in [true, false] {
+        let said = if started_remote {
+            LEFT_REMOTE
+        } else {
+            REMOTE_SESSION
+        };
+        // The user asks, and the agent runs a command.
+        let mut first = follow_up_request(Vec::new(), "run the build");
+        first.input.as_mut().unwrap().context = Some(context_in_shell("/a", started_remote));
+        let call = vec![crate::providers::ProviderEvent::ToolCall {
+            id: "call-1".into(),
+            name: "run_shell_command".into(),
+            input: json!({ "command": "make" }),
+        }];
+        let mut history = Vec::new();
+        let (actions, _) = run_fake_turn(&first, call).await;
+        apply_actions(&actions, &mut history);
+        let call_id = history
+            .iter()
+            .find_map(|message| match &message.message {
+                Some(api::message::Message::ToolCall(call)) => Some(call.tool_call_id.clone()),
+                _ => None,
+            })
+            .expect("the call was recorded");
+
+        // SSH dropped, or connected, before the result came back.
+        let mut second =
+            tool_results_request(history.clone(), vec![shell_result(&call_id, "built")]);
+        second.input.as_mut().unwrap().context = Some(context_in_shell("/a", !started_remote));
+        let (actions, two) = run_fake_turn(&second, says_done()).await;
+        apply_actions(&actions, &mut history);
+        let Some(NeutralMsg::ToolResults(results)) = two.messages.last() else {
+            panic!("{:#?}", two.messages);
+        };
+        assert!(
+            results[0].content.contains("built\n\n[Environment now]"),
+            "{results:#?}"
+        );
+        assert!(results[0].content.contains(said), "{results:#?}");
+
+        // The next turn repeats it word for word, and doesn't say it again.
+        let mut third = follow_up_request(history, "and now?");
+        third.input.as_mut().unwrap().context = Some(context_in_shell("/a", !started_remote));
+        let (_, three) = run_fake_turn(&third, says_done()).await;
+        assert_eq!(three.system_prompt, two.system_prompt);
+        assert_eq!(
+            format!("{:?}", &three.messages[..two.messages.len()]),
+            format!("{:?}", two.messages)
+        );
+        let Some(NeutralMsg::User(turn)) = three.messages.last() else {
+            panic!("{:#?}", three.messages);
+        };
+        assert_eq!(turn, "and now?");
+    }
+}
+
+#[test]
+fn a_result_from_the_same_host_says_nothing_about_it() {
+    let call = [user_query("list files"), shell_call("tc-1", "ls")];
+    for is_remote in [false, true] {
+        let mut history = call.to_vec();
+        if let Some(api::message::Message::UserQuery(query)) = &mut history[0].message {
+            query.context = Some(context_in_shell("/a", is_remote));
+        }
+        let mut request = tool_results_request(history, vec![shell_result("tc-1", "a.txt")]);
+        request.input.as_mut().unwrap().context = Some(context_in_shell("/a", is_remote));
+        let parsed = request_parse::parse(&request);
+        assert_eq!(parsed.moved_to_shell, None);
+        assert!(!format!("{:?}", parsed.messages).contains("[Environment now]"));
+    }
 }
 
 #[test]
@@ -1614,6 +1712,7 @@ fn a_new_tool_result_is_reported_for_recording_once() {
         "m-1",
         &shell_result("tc-1", "a.txt"),
         None,
+        None,
         "req-1",
     ));
     let parsed = request_parse::parse(&tool_results_request(
@@ -1627,7 +1726,7 @@ fn a_new_tool_result_is_reported_for_recording_once() {
 #[test]
 fn a_recorded_tool_result_reads_back_the_same() {
     let input = shell_result("tc-1", "a.txt");
-    let message = wire::tool_call_result_message("m-1", &input, Some("/work"), "req-1");
+    let message = wire::tool_call_result_message("m-1", &input, Some("/work"), None, "req-1");
     let Some(api::message::Message::ToolCallResult(recorded)) = &message.message else {
         panic!("expected a tool call result message: {message:?}");
     };
@@ -1781,6 +1880,7 @@ async fn a_reused_tool_call_id_is_replaced_so_both_results_survive() {
         wire::tool_call_result_message(
             "m-1",
             &shell_result("run_shell_command:1", "a.txt"),
+            None,
             None,
             "req-1",
         ),

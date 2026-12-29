@@ -378,18 +378,21 @@ pub fn tool_call_message(
 /// And the terminal's working directory when the result came back, if known:
 /// with the directories saved with user turns, the client knows every
 /// directory the conversation has been in, and keeps offering their MCP
-/// servers (#122).
+/// servers (#122). `shell` is the one it came back to, when the result says it
+/// moved to another host (`request_parse::ParsedHistory::moved_to_shell`).
 pub fn tool_call_result_message(
     message_id: &str,
     result: &api::request::input::ToolCallResult,
     directory: Option<&str>,
+    shell: Option<api::input_context::Shell>,
     request_id: &str,
 ) -> api::Message {
-    let context = directory.map(|pwd| api::InputContext {
-        directory: Some(api::input_context::Directory {
+    let context = (directory.is_some() || shell.is_some()).then(|| api::InputContext {
+        directory: directory.map(|pwd| api::input_context::Directory {
             pwd: pwd.to_string(),
             ..Default::default()
         }),
+        shell,
         ..Default::default()
     });
     api::Message {

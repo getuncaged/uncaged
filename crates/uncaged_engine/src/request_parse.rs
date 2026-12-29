@@ -40,6 +40,10 @@ pub struct ParsedHistory {
     /// yet. The engine adds them to the task, so later requests replay each
     /// tool call with its result.
     pub new_tool_results: Vec<api::request::input::ToolCallResult>,
+    /// The shell the last of them came back to, when it moved to another host
+    /// or back and the result says so. Saved with the result, so later
+    /// requests say the same.
+    pub moved_to_shell: Option<api::input_context::Shell>,
     /// The user gave a running command back to the agent: the client resumed
     /// the conversation with the command's block attached, still running.
     pub handed_back: bool,
@@ -159,6 +163,7 @@ pub fn parse(request: &api::Request) -> ParsedHistory {
             }
         }
     }
+    let mut moved_to_shell = None;
     if let Some(input) = &request.input {
         // What the model is told about the command the user asks about. Later
         // requests send it before the user's message (at a new subagent's
@@ -175,6 +180,20 @@ pub fn parse(request: &api::Request) -> ParsedHistory {
             &mut new_tool_results,
             &mut environment,
         );
+        // Anything else that is new says it with its own context, which the
+        // engine saves ([`push_environment_note`]).
+        if echoed_inputs(input).is_empty()
+            && let Some(result) = new_tool_results.last()
+            && let Some(shell) = input.context.as_ref().and_then(|ctx| ctx.shell.as_ref())
+            && push_host_note(
+                &mut builder,
+                &result.tool_call_id,
+                environment.as_mut(),
+                shell,
+            )
+        {
+            moved_to_shell = Some(shell.clone());
+        }
     }
 
     let conversation_id = request
@@ -202,6 +221,7 @@ pub fn parse(request: &api::Request) -> ParsedHistory {
         conversation_id,
         working_directory,
         new_tool_results,
+        moved_to_shell,
         handed_back,
         finished_commands,
     }
@@ -789,8 +809,18 @@ fn lower_history_message(
         Some(M::ToolCall(tc)) => builder.push_tool_use(decode_tool_call_named(tc, mcp_names)),
         Some(M::ToolCallResult(tr)) => {
             let result = decode_history_result(tr);
-            seen_result_ids.insert(result.id.clone());
+            let id = result.id.clone();
+            seen_result_ids.insert(id.clone());
             builder.push_tool_result(result);
+            // A subagent's result keeps its first context instead
+            // ([`CliSubtask::saved_context`]).
+            if !matches!(
+                tr.result,
+                Some(api::message::tool_call_result::Result::Subagent(_))
+            ) && let Some(shell) = tr.context.as_ref().and_then(|ctx| ctx.shell.as_ref())
+            {
+                push_host_note(builder, &id, environment.as_mut(), shell);
+            }
         }
         // Summaries, todos, server events, etc. are not replayed to the
         // model — they aren't part of the user-visible turn contract.
@@ -1001,6 +1031,39 @@ fn push_environment_note(
         push_user_deduped(builder, &note);
     }
     *environment = Some(system_prompt::for_history(ctx));
+}
+
+/// Says so in the result of call `call_id` when `shell` is on another host
+/// than the one in effect ([`system_prompt::host_note`]), and makes it the
+/// one in effect. Returns whether it did. It goes in the result, not a user
+/// turn after it, as a CLI agent is only sent the last message.
+fn push_host_note(
+    builder: &mut Conversation,
+    call_id: &str,
+    environment: Option<&mut api::InputContext>,
+    shell: &api::input_context::Shell,
+) -> bool {
+    let Some(environment) = environment else {
+        return false;
+    };
+    let Some(note) = system_prompt::host_note(environment, shell) else {
+        return false;
+    };
+    let result = builder.messages.iter_mut().rev().find_map(|message| {
+        let NeutralMsg::ToolResults(results) = message else {
+            return None;
+        };
+        results.iter_mut().rev().find(|result| result.id == call_id)
+    });
+    let Some(result) = result else {
+        return false;
+    };
+    if !result.content.is_empty() {
+        result.content.push_str("\n\n");
+    }
+    result.content.push_str(&note);
+    environment.shell = Some(shell.clone());
+    true
 }
 
 /// The context `input` is rendered with, and saved with when the engine

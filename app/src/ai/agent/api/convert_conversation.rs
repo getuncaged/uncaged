@@ -102,19 +102,21 @@ pub(crate) fn convert_input_context(context: Option<&api::InputContext>) -> Arc<
     }
 
     // Convert operating system and shell to execution environment
-    if let (Some(os), Some(shell)) = (&context.operating_system, &context.shell) {
+    // The operating system is left out when nothing is known about it.
+    if let Some(shell) = &context.shell {
+        let os = context.operating_system.clone().unwrap_or_default();
         result.push(AIAgentContext::ExecutionEnvironment(
             WarpAiExecutionContext {
                 os: WarpAiOsContext {
                     category: if os.platform.is_empty() {
                         None
                     } else {
-                        Some(os.platform.clone())
+                        Some(os.platform)
                     },
                     distribution: if os.distribution.is_empty() {
                         None
                     } else {
-                        Some(os.distribution.clone())
+                        Some(os.distribution)
                     },
                 },
                 shell_name: shell.name.clone(),

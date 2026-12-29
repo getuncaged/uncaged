@@ -13,11 +13,12 @@ use crate::terminal::model::block::BlockId;
 
 #[test]
 fn execution_environment_keeps_whether_the_shell_is_remote() {
-    for is_remote in [false, true] {
+    // The operating system isn't always known, on a remote host above all.
+    for (is_remote, os) in [(false, Some("Linux")), (true, Some("Linux")), (true, None)] {
         let context = [AIAgentContext::ExecutionEnvironment(
             WarpAiExecutionContext {
                 os: WarpAiOsContext {
-                    category: Some("Linux".to_string()),
+                    category: os.map(str::to_string),
                     distribution: None,
                 },
                 shell_name: "bash".to_string(),
