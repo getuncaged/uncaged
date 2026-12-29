@@ -4322,6 +4322,8 @@ impl TerminalView {
                             QueuedQueryModel::handle(ctx).update(ctx, |model, ctx| {
                                 model.remove_fired_row(conversation_id, query_id, ctx);
                             });
+                        } else {
+                            self.focus_held_message(conversation_id, query_id, ctx);
                         }
                     }
                     Some(AutofireAction::ExecuteCommand { query_id, command }) => {
@@ -4428,6 +4430,19 @@ impl TerminalView {
         }
     }
 
+    /// Call after a queued message was held back: if it went from the queue to the input,
+    /// focuses that, unless the user is somewhere else.
+    fn focus_held_message(
+        &mut self,
+        conversation_id: AIConversationId,
+        query_id: QueuedQueryId,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        if !QueuedQueryModel::as_ref(ctx).has_row(conversation_id, query_id) {
+            self.redetermine_terminal_focus(ctx);
+        }
+    }
+
     /// Sends the leading prompts that were auto-queued during an agent-requested long-running
     /// command ([`QueuedQueryOrigin::LrcAutoQueue`]) to the agent, in queue order. Invoked when the
     /// command finishes — these rows were queued "until the command finishes", unlike other queued
@@ -4469,6 +4484,7 @@ impl TerminalView {
             });
             // The rows after it go after it.
             if !submitted {
+                self.focus_held_message(conversation_id, query_id, ctx);
                 break;
             }
             QueuedQueryModel::handle(ctx).update(ctx, |model, ctx| {

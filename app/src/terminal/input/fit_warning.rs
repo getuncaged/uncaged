@@ -404,9 +404,9 @@ impl Input {
         warning.is_some()
     }
 
-    /// Call before sending `prompt`, which isn't in the input, to `conversation_id`. If it
-    /// won't fit, it's put there with a warning, and this returns true: don't send it. Only
-    /// for the open conversation, as that's where the input sends.
+    /// Call when the user sends `prompt`, which isn't in the input, to `conversation_id`. If
+    /// it won't fit, it's put there with a warning, and this returns true: don't send it.
+    /// Only for the open conversation, as that's where the input sends.
     pub(crate) fn holds_back_prompt(
         &mut self,
         prompt: &str,
@@ -414,7 +414,11 @@ impl Input {
         ctx: &mut ViewContext<Self>,
     ) -> bool {
         let outgoing = self.outgoing_message(prompt, ctx);
-        self.holds_back_outgoing(prompt, outgoing, conversation_id, ctx)
+        let is_held_back = self.holds_back_outgoing(prompt, outgoing, conversation_id, ctx);
+        if is_held_back {
+            self.focus_input_box(ctx);
+        }
+        is_held_back
     }
 
     /// Like [`Self::holds_back_prompt`], for a prompt that's sent as it's written, even if
@@ -426,9 +430,14 @@ impl Input {
         ctx: &mut ViewContext<Self>,
     ) -> bool {
         let outgoing = self.message_sent_by(prompt, SlashCommandEntryState::None, ctx);
-        self.holds_back_outgoing(prompt, outgoing, conversation_id, ctx)
+        let is_held_back = self.holds_back_outgoing(prompt, outgoing, conversation_id, ctx);
+        if is_held_back {
+            self.focus_input_box(ctx);
+        }
+        is_held_back
     }
 
+    /// Doesn't focus the input: the user may be typing somewhere else.
     fn holds_back_outgoing(
         &mut self,
         prompt: &str,
@@ -443,7 +452,6 @@ impl Input {
             return false;
         };
         self.replace_buffer_content(prompt, ctx);
-        self.focus_input_box(ctx);
         let warning = FitWarning {
             message: HeldMessage::Input,
             conversation_id: Some(conversation_id),
@@ -457,6 +465,8 @@ impl Input {
     /// don't send it. It goes to the input with a warning, or stays in the queue while the
     /// input is in use or the agent is still replying. With another conversation open, it
     /// also stays in the queue, and the warning waits for its conversation to be opened.
+    ///
+    /// The queue sends by itself, so this doesn't focus the input.
     pub(super) fn holds_back_queued_prompt(
         &mut self,
         prompt: &str,
@@ -468,24 +478,22 @@ impl Input {
             return false;
         }
         let outgoing = self.outgoing_message(prompt, ctx);
-        let Some(excess) = self.excess(outgoing, Some(conversation_id), ctx) else {
+        let Some(excess) = self.excess(outgoing.clone(), Some(conversation_id), ctx) else {
             return false;
         };
-        if self.selected_conversation_id(ctx) != Some(conversation_id) {
+        // Out of the queue, it wouldn't hold back the rows after it when the reply, or the
+        // queued command that's running, is done.
+        let is_busy = is_busy(conversation_id, ctx);
+        let is_open = self.selected_conversation_id(ctx) == Some(conversation_id);
+        let stays_in_queue = !is_open || is_busy || self.is_input_in_use(ctx);
+        if stays_in_queue && !is_busy && is_first_row(conversation_id, query_id, ctx) {
+            self.missed_rows.insert(conversation_id, query_id);
+        }
+        if !is_open {
             self.held_rows.insert(conversation_id, query_id);
             return true;
         }
-        // Out of the queue, it wouldn't hold back the rows after it when the reply, or the
-        // queued command that's running, is done.
-        let is_replying = BlocklistAIHistoryModel::as_ref(ctx)
-            .conversation(&conversation_id)
-            .is_some_and(|conversation| {
-                let status = conversation.status();
-                !conversation.is_empty() && (status.is_in_progress() || status.is_blocked())
-            });
-        let is_running_command =
-            QueuedQueryModel::as_ref(ctx).has_command_in_flight(conversation_id);
-        if is_replying || is_running_command || self.is_input_in_use(ctx) {
+        if stays_in_queue {
             let warning = FitWarning {
                 message: HeldMessage::Queued(query_id),
                 conversation_id: Some(conversation_id),
@@ -503,7 +511,7 @@ impl Input {
         self.ai_context_model.update(ctx, |context_model, ctx| {
             context_model.append_pending_attachments(attachments, ctx);
         });
-        self.holds_back_prompt(prompt, conversation_id, ctx)
+        self.holds_back_outgoing(prompt, outgoing, conversation_id, ctx)
     }
 
     /// Whether a message put in the input would mix with something the user is doing there.
@@ -548,9 +556,18 @@ impl Input {
     /// numbers, only while the message is still there and still doesn't fit.
     pub(super) fn refresh_fit_warning(&mut self, ctx: &mut ViewContext<Self>) {
         self.keep_moved_message_in_agent_mode(ctx);
-        let Some(shown) = self.fit_warning.as_ref(ctx).warning() else {
-            return;
-        };
+        if let Some(shown) = self.fit_warning.as_ref(ctx).warning() {
+            self.update_shown_warning(shown, ctx);
+        }
+        self.show_held_row(ctx);
+        // The queue gets another turn when a new reply is done.
+        self.missed_rows.retain(|conversation_id, query_id| {
+            queued_text(*conversation_id, *query_id, ctx).is_some()
+                && !is_busy(*conversation_id, ctx)
+        });
+    }
+
+    fn update_shown_warning(&mut self, shown: FitWarning, ctx: &mut ViewContext<Self>) {
         let is_open = self.selected_conversation_id(ctx) == shown.conversation_id;
         let outgoing = match shown.message {
             HeldMessage::Input => {
@@ -574,15 +591,102 @@ impl Input {
             .and_then(|outgoing| self.excess(Some(outgoing), shown.conversation_id, ctx))
             .map(|excess| FitWarning { excess, ..shown });
         self.set_fit_warning(warning, ctx);
-        self.show_held_row(ctx);
+    }
+
+    /// Call when the space may have changed, or a conversation was opened: sends the queued
+    /// message whose turn came and went while it didn't fit, if it does now. Nobody asked
+    /// for it at this moment, so it mustn't get in the way of anything else that's running
+    /// in this terminal, and it must be sure to fit.
+    pub(super) fn send_missed_row(&mut self, ctx: &mut ViewContext<Self>) {
+        let Some(conversation_id) = self.selected_conversation_id(ctx) else {
+            return;
+        };
+        let Some(query_id) = self.missed_rows.get(&conversation_id).copied() else {
+            return;
+        };
+        let queue = QueuedQueryModel::as_ref(ctx);
+        // The user may have put another row first.
+        let is_first = is_first_row(conversation_id, query_id, ctx);
+        let is_being_edited = queue.editing_row(conversation_id) == Some(query_id);
+        if !is_first || is_being_edited || self.is_terminal_busy(ctx) {
+            return;
+        }
+        if self.agent_input_footer.as_ref(ctx).usable_input().is_none() {
+            return;
+        }
+        // What the user attached is for the message they're writing, but would go with this
+        // one.
+        let context_model = self.ai_context_model.as_ref(ctx);
+        let has_attached_text = context_model
+            .attached_texts()
+            .iter()
+            .any(|attached| !attached.is_auto_attached);
+        if has_attached_text {
+            return;
+        }
+        let Some(text) = queued_text(conversation_id, query_id, ctx) else {
+            return;
+        };
+        let outgoing = self.outgoing_message(&text, ctx);
+        if outgoing.is_none() || self.excess(outgoing, Some(conversation_id), ctx).is_some() {
+            return;
+        }
+        self.missed_rows.remove(&conversation_id);
+        if self.submit_queued_prompt(text, conversation_id, query_id, ctx) {
+            QueuedQueryModel::handle(ctx).update(ctx, |model, ctx| {
+                model.remove_fired_row(conversation_id, query_id, ctx);
+            });
+        }
+    }
+
+    /// Call when the user has edited a queued message. One they made fit is theirs to send:
+    /// its warning is gone, so it mustn't go out at some later moment.
+    pub(super) fn forget_missed_row_if_it_fits(
+        &mut self,
+        conversation_id: AIConversationId,
+        query_id: QueuedQueryId,
+        ctx: &AppContext,
+    ) {
+        if self.missed_rows.get(&conversation_id) != Some(&query_id) {
+            return;
+        }
+        let outgoing = queued_text(conversation_id, query_id, ctx)
+            .and_then(|text| self.outgoing_message(&text, ctx));
+        if self.excess(outgoing, Some(conversation_id), ctx).is_none() {
+            self.missed_rows.remove(&conversation_id);
+        }
+    }
+
+    /// Whether anything is running in this terminal: a reply or a subagent in any of its
+    /// conversations (sending a message cancels the active one's), or a command (the
+    /// message would go to an agent for that command).
+    fn is_terminal_busy(&self, ctx: &AppContext) -> bool {
+        BlocklistAIHistoryModel::as_ref(ctx)
+            .all_live_conversations_for_terminal_view(self.terminal_view_id)
+            .any(|conversation| {
+                // Can stay true after its command was stopped. That only makes this wait.
+                conversation.has_active_subagent() || is_busy(conversation.id(), ctx)
+            })
+            || self
+                .model
+                .lock()
+                .block_list()
+                .active_block()
+                .is_active_and_long_running()
     }
 
     /// Hides the warning. Returns whether there was one.
     pub(super) fn dismiss_fit_warning(&mut self, ctx: &mut ViewContext<Self>) -> bool {
-        let was_shown = self.fit_warning.as_ref(ctx).warning().is_some();
+        let shown = self.fit_warning.as_ref(ctx).warning();
+        if let Some((conversation_id, query_id)) = shown.and_then(FitWarning::queued_row) {
+            // The user has seen it and left it in the queue.
+            if self.missed_rows.get(&conversation_id) == Some(&query_id) {
+                self.missed_rows.remove(&conversation_id);
+            }
+        }
         self.set_fit_warning(None, ctx);
         self.show_held_row(ctx);
-        was_shown
+        shown.is_some()
     }
 
     pub(super) fn handle_fit_warning_action(
@@ -694,6 +798,27 @@ impl Input {
             );
         }
     }
+}
+
+/// Whether the conversation is still doing something. The queue gets a turn when it's done.
+fn is_busy(conversation_id: AIConversationId, ctx: &AppContext) -> bool {
+    let is_replying = BlocklistAIHistoryModel::as_ref(ctx)
+        .conversation(&conversation_id)
+        // A new one is in progress before anything is sent.
+        .filter(|conversation| !conversation.is_empty())
+        .is_some_and(|conversation| !conversation.status().is_done());
+    is_replying || QueuedQueryModel::as_ref(ctx).has_command_in_flight(conversation_id)
+}
+
+fn is_first_row(
+    conversation_id: AIConversationId,
+    query_id: QueuedQueryId,
+    ctx: &AppContext,
+) -> bool {
+    QueuedQueryModel::as_ref(ctx)
+        .queue(conversation_id)
+        .first()
+        .is_some_and(|row| row.id() == query_id)
 }
 
 /// The text of a message in the queue, if it's still there.

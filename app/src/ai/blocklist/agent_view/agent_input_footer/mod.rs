@@ -322,7 +322,10 @@ impl AgentInputFooter {
         // Another model, connection or limit changes the space there is.
         let _ = ctx.spawn_stream_local(
             crate::uncaged::watch_connections(),
-            |me, (), ctx| me.refresh_active_context(ctx),
+            |me, (), ctx| {
+                me.refresh_active_context(ctx);
+                ctx.emit(AgentInputFooterEvent::ModelOrLimitsChanged);
+            },
             |_, _| {},
         );
 
@@ -427,9 +430,13 @@ impl AgentInputFooter {
                     }
                     BlocklistAIHistoryEvent::UpdatedTodoList { .. }
                     | BlocklistAIHistoryEvent::UpdatedConversationStatus { .. }
-                    | BlocklistAIHistoryEvent::AppendedExchange { .. }
-                    | BlocklistAIHistoryEvent::UpdatedStreamingExchange { .. } => {
+                    | BlocklistAIHistoryEvent::AppendedExchange { .. } => {
                         me.update_context_window_button(ctx);
+                        me.model_selector.update(ctx, |_, ctx| ctx.notify());
+                        ctx.notify();
+                    }
+                    // The conversation's size is only counted when the reply is done.
+                    BlocklistAIHistoryEvent::UpdatedStreamingExchange { .. } => {
                         me.model_selector.update(ctx, |_, ctx| ctx.notify());
                         ctx.notify();
                     }
@@ -863,6 +870,7 @@ impl AgentInputFooter {
     ) {
         self.active_context = active_context;
         self.update_context_window_button(ctx);
+        ctx.emit(AgentInputFooterEvent::ModelOrLimitsChanged);
     }
 
     fn refresh_active_context(&mut self, ctx: &mut ViewContext<Self>) {
@@ -1332,6 +1340,9 @@ impl TypedActionView for AgentInputFooter {
 pub enum AgentInputFooterEvent {
     /// The conversation's size, or the space there is for it, may have changed.
     ContextUsageChanged,
+    /// Another model, connection or limit may be in use. Comes after
+    /// [`Self::ContextUsageChanged`].
+    ModelOrLimitsChanged,
     SelectFile,
     WriteToPty(String),
     /// Insert text into the CLI agent rich input.

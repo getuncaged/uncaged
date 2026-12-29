@@ -1083,3 +1083,380 @@ fn a_new_conversation_is_offered_when_only_the_commands_run_are_too_much() {
         assert_eq!(fixture.sent.get(), 1);
     });
 }
+
+#[test]
+fn a_queued_message_whose_turn_has_passed_is_sent_once_it_fits() {
+    test(|app, fixture| {
+        fixture.set_space(app, Some(CONVERSATION));
+        let id = fixture.queue(app, MESSAGE);
+        fixture.queue(app, "the next one");
+        fixture.write(app, "a draft");
+        assert!(!fixture.fire(app, MESSAGE, id));
+
+        // Not while it's still too long.
+        fixture.set_space(app, Some(CONVERSATION + 1));
+        assert!(fixture.warning(app).is_some());
+        assert_eq!(fixture.sent.get(), 0);
+
+        fixture.set_space(app, Some(CONVERSATION * 2));
+        assert_eq!(fixture.warning(app), None);
+        assert_eq!(fixture.sent.get(), 1);
+        assert_eq!(fixture.last_sent(app).as_deref(), Some(MESSAGE));
+        assert_eq!(fixture.text(app), "a draft");
+        // The next one waits for the reply.
+        assert_eq!(fixture.queued(app), 1);
+    });
+}
+
+#[test]
+fn a_queued_message_that_fits_before_its_turn_waits_for_it() {
+    test(|app, fixture| {
+        fixture.write(app, "hello");
+        fixture.press_enter(app);
+        fixture.finish_reply(app, CONVERSATION);
+        fixture.set_status(app, ConversationStatus::InProgress);
+        fixture.set_space(app, Some(CONVERSATION));
+        let id = fixture.queue(app, MESSAGE);
+        assert!(!fixture.fire(app, MESSAGE, id));
+
+        fixture.set_space(app, Some(CONVERSATION * 2));
+        assert_eq!(fixture.warning(app), None);
+        fixture.set_status(app, ConversationStatus::Success);
+        fixture.set_space(app, Some(CONVERSATION * 3));
+        assert_eq!(fixture.sent.get(), 1);
+        assert_eq!(fixture.queued(app), 1);
+
+        // Its turn comes once the queue hears that the reply is done.
+        assert!(fixture.fire(app, MESSAGE, id));
+        assert_eq!(fixture.last_sent(app).as_deref(), Some(MESSAGE));
+    });
+}
+
+#[test]
+fn a_new_reply_gives_a_queued_message_its_turn_again() {
+    test(|app, fixture| {
+        fixture.set_space(app, Some(CONVERSATION));
+        let id = fixture.queue(app, MESSAGE);
+        fixture.write(app, "hello");
+        assert!(!fixture.fire(app, MESSAGE, id));
+        fixture.press_enter(app);
+        fixture.click(app, FitWarningAction::SendAnyway);
+        assert_eq!(fixture.sent.get(), 1);
+
+        fixture.set_status(app, ConversationStatus::Success);
+        fixture.set_space(app, Some(CONVERSATION * 2));
+        assert_eq!(fixture.sent.get(), 1);
+        assert_eq!(fixture.queued(app), 1);
+    });
+}
+
+#[test]
+fn a_queued_message_isnt_sent_by_an_edit_and_the_button_sends_it_once() {
+    test(|app, fixture| {
+        fixture.set_space(app, Some(CONVERSATION + message_tokens(["short"])));
+        let id = fixture.queue(app, MESSAGE);
+        fixture.write(app, "a draft");
+        assert!(!fixture.fire(app, MESSAGE, id));
+        let panel = fixture
+            .input
+            .read(app, |input, _| input.queued_prompts_panel().cloned())
+            .expect("a queue");
+        let edit = |app: &mut App, text: &str| {
+            panel.update(app, |panel, ctx| {
+                panel.handle_action(&QueuedPromptsPanelAction::StartEditingRow(id), ctx);
+            });
+            panel.update(app, |panel, ctx| {
+                panel.set_edit_buffer_text_for_test(text, ctx);
+            });
+        };
+        edit(app, "short");
+        panel.update(app, |panel, ctx| panel.commit_edit(ctx));
+        assert_eq!(fixture.warning(app), None);
+        assert_eq!(fixture.sent.get(), 0);
+        // Nor later, by something the user didn't do for it.
+        fixture.set_space(app, Some(CONVERSATION + 500));
+        assert_eq!(fixture.sent.get(), 0);
+
+        edit(app, "tiny");
+        fixture.set_space(app, Some(CONVERSATION * 2));
+        assert_eq!(fixture.sent.get(), 0);
+        panel.update(app, |panel, ctx| {
+            panel.handle_action(&QueuedPromptsPanelAction::SendNow(id), ctx);
+        });
+        assert_eq!(fixture.sent.get(), 1);
+        assert_eq!(fixture.last_sent(app).as_deref(), Some("tiny"));
+        assert_eq!(fixture.queued(app), 0);
+    });
+}
+
+#[test]
+fn only_the_first_message_in_the_queue_is_sent_once_it_fits() {
+    test(|app, fixture| {
+        fixture.set_space(app, Some(CONVERSATION));
+        let first = fixture.queue(app, MESSAGE);
+        let second = fixture.queue(app, "the next one");
+        fixture.write(app, "a draft");
+        assert!(!fixture.fire(app, MESSAGE, first));
+        // Sent early, with its button, it doesn't get the first one's place.
+        assert!(!fixture.fire(app, "the next one", second));
+
+        let move_to = |app: &mut App, index: usize| {
+            QueuedQueryModel::handle(app).update(app, |model, ctx| {
+                model.reorder(fixture.conversation_id, first, index, ctx);
+            });
+        };
+        move_to(app, 1);
+        fixture.set_space(app, Some(CONVERSATION * 2));
+        assert_eq!(fixture.sent.get(), 0);
+
+        move_to(app, 0);
+        assert_eq!(fixture.sent.get(), 0);
+        fixture.set_space(app, Some(CONVERSATION * 3));
+        assert_eq!(fixture.sent.get(), 1);
+        assert_eq!(fixture.last_sent(app).as_deref(), Some(MESSAGE));
+        assert_eq!(fixture.queued(app), 1);
+    });
+}
+
+#[test]
+fn a_queued_message_isnt_sent_while_the_space_is_unknown() {
+    test(|app, fixture| {
+        fixture.set_space(app, Some(CONVERSATION));
+        let id = fixture.queue(app, MESSAGE);
+        fixture.write(app, "a draft");
+        assert!(!fixture.fire(app, MESSAGE, id));
+        // As when no model is connected any more.
+        fixture.set_space(app, None);
+        assert_eq!(fixture.warning(app), None);
+        assert_eq!(fixture.sent.get(), 0);
+        assert_eq!(fixture.queued(app), 1);
+
+        fixture.set_space(app, Some(CONVERSATION * 2));
+        assert_eq!(fixture.sent.get(), 1);
+    });
+}
+
+#[test]
+fn a_queued_message_isnt_sent_during_a_recovery() {
+    test(|app, fixture| {
+        fixture.write(app, "hello");
+        fixture.press_enter(app);
+        fixture.finish_reply(app, CONVERSATION);
+        fixture.set_status(app, ConversationStatus::TransientError);
+        fixture.set_space(app, Some(CONVERSATION));
+        let id = fixture.queue(app, MESSAGE);
+        fixture.write(app, "a draft");
+        assert!(!fixture.fire(app, MESSAGE, id));
+        fixture.set_space(app, Some(CONVERSATION * 2));
+        assert_eq!(fixture.sent.get(), 1);
+        assert_eq!(fixture.queued(app), 1);
+    });
+}
+
+#[test]
+fn a_queued_message_isnt_sent_while_another_conversation_is_busy() {
+    test(|app, fixture| {
+        fixture.write(app, "hello");
+        fixture.press_enter(app);
+        fixture.finish_reply(app, CONVERSATION);
+        fixture.set_status(app, ConversationStatus::Success);
+
+        fixture.open_conversation(app, None);
+        let other = fixture.input.read(app, |input, ctx| {
+            input.selected_conversation_id(ctx).expect("a conversation")
+        });
+        fixture.write(app, "hello from the other one");
+        fixture.press_enter(app);
+        assert_eq!(fixture.sent.get(), 2);
+        let set_status = |app: &mut App, status: ConversationStatus| {
+            let terminal_view_id = fixture.terminal.id();
+            BlocklistAIHistoryModel::handle(app).update(app, |history, ctx| {
+                history.update_conversation_status(terminal_view_id, other, status, ctx);
+            });
+        };
+        let set_command_in_flight = |app: &mut App, in_flight: bool| {
+            QueuedQueryModel::handle(app).update(app, |model, _| {
+                if in_flight {
+                    model.arm_command_in_flight(other);
+                } else {
+                    model.clear_command_in_flight(other);
+                }
+            });
+        };
+
+        fixture.open_conversation(app, Some(fixture.conversation_id));
+        fixture.set_space(app, Some(CONVERSATION));
+        let id = fixture.queue(app, MESSAGE);
+        fixture.write(app, "a draft");
+        assert!(!fixture.fire(app, MESSAGE, id));
+
+        set_status(app, ConversationStatus::InProgress);
+        fixture.set_space(app, Some(CONVERSATION * 2));
+        assert_eq!(fixture.sent.get(), 2);
+
+        set_status(app, ConversationStatus::Success);
+        set_command_in_flight(app, true);
+        fixture.set_space(app, Some(CONVERSATION * 3));
+        assert_eq!(fixture.sent.get(), 2);
+
+        set_command_in_flight(app, false);
+        fixture.set_space(app, Some(CONVERSATION * 4));
+        assert_eq!(fixture.sent.get(), 3);
+        assert_eq!(fixture.last_sent(app).as_deref(), Some(MESSAGE));
+    });
+}
+
+#[test]
+fn a_queued_message_isnt_sent_to_the_agent_for_a_running_command() {
+    test(|app, fixture| {
+        fixture.set_space(app, Some(CONVERSATION));
+        let id = fixture.queue(app, MESSAGE);
+        fixture.write(app, "a draft");
+        assert!(!fixture.fire(app, MESSAGE, id));
+        fixture.terminal.update(app, |view, _| {
+            let mut model = view.model.lock();
+            model.simulate_long_running_block("npm run dev", "listening");
+        });
+        fixture.set_space(app, Some(CONVERSATION * 2));
+        assert_eq!(fixture.sent.get(), 0);
+        assert_eq!(fixture.queued(app), 1);
+    });
+}
+
+#[test]
+fn a_queued_message_isnt_sent_after_its_warning_is_dismissed() {
+    test(|app, fixture| {
+        fixture.set_space(app, Some(CONVERSATION));
+        let id = fixture.queue(app, MESSAGE);
+        fixture.write(app, "a draft");
+        assert!(!fixture.fire(app, MESSAGE, id));
+        fixture
+            .input
+            .update(app, |input, ctx| input.editor_escape(ctx));
+        fixture.set_space(app, Some(CONVERSATION * 2));
+        assert_eq!(fixture.sent.get(), 0);
+        assert_eq!(fixture.queued(app), 1);
+    });
+}
+
+#[test]
+fn a_queued_message_held_back_in_the_background_is_sent_if_it_fits_once_opened() {
+    test(|app, fixture| {
+        fixture.write(app, "hello");
+        fixture.press_enter(app);
+        fixture.finish_reply(app, CONVERSATION);
+        fixture.set_status(app, ConversationStatus::Success);
+        fixture.set_space(app, Some(CONVERSATION));
+        let id = fixture.queue(app, MESSAGE);
+        fixture.open_conversation(app, None);
+        assert!(!fixture.fire(app, MESSAGE, id));
+        fixture.set_space(app, Some(CONVERSATION * 2));
+        assert_eq!(fixture.sent.get(), 1);
+
+        fixture.open_conversation(app, Some(fixture.conversation_id));
+        assert_eq!(fixture.sent.get(), 2);
+        assert_eq!(fixture.last_sent(app).as_deref(), Some(MESSAGE));
+        assert_eq!(fixture.queued(app), 0);
+        assert_eq!(fixture.warning(app), None);
+    });
+}
+
+#[test]
+fn a_queued_message_edited_and_still_too_long_is_sent_once_it_fits() {
+    test(|app, fixture| {
+        fixture.set_space(app, Some(CONVERSATION));
+        let id = fixture.queue(app, MESSAGE);
+        fixture.write(app, "a draft");
+        assert!(!fixture.fire(app, MESSAGE, id));
+        QueuedQueryModel::handle(app).update(app, |model, ctx| {
+            model.enter_edit_mode(fixture.conversation_id, id, ctx);
+        });
+        QueuedQueryModel::handle(app).update(app, |model, ctx| {
+            model.commit_edit(fixture.conversation_id, "still too long".into(), ctx);
+        });
+        assert!(fixture.warning(app).is_some());
+        fixture.set_space(app, Some(CONVERSATION * 2));
+        assert_eq!(fixture.last_sent(app).as_deref(), Some("still too long"));
+        assert_eq!(fixture.sent.get(), 1);
+    });
+}
+
+#[test]
+fn a_queued_message_doesnt_take_the_text_attached_to_a_draft() {
+    test(|app, fixture| {
+        fixture.set_space(app, Some(CONVERSATION));
+        let id = fixture.queue(app, MESSAGE);
+        fixture.write(app, "a draft");
+        assert!(!fixture.fire(app, MESSAGE, id));
+        fixture.select_text(app, "error: something went wrong");
+        fixture.set_space(app, Some(CONVERSATION * 2));
+        assert_eq!(fixture.sent.get(), 0);
+        assert_eq!(fixture.queued(app), 1);
+
+        let context_model = fixture.context_model(app);
+        context_model.update(app, |model, ctx| model.reset_context_to_default(ctx));
+        fixture.set_space(app, Some(CONVERSATION * 3));
+        assert_eq!(fixture.sent.get(), 1);
+    });
+}
+
+#[test]
+fn dismissing_the_warning_about_a_later_message_leaves_the_first_ones_turn() {
+    test(|app, fixture| {
+        fixture.set_space(app, Some(CONVERSATION));
+        let first = fixture.queue(app, MESSAGE);
+        let second = fixture.queue(app, "the next one");
+        fixture.write(app, "a draft");
+        assert!(!fixture.fire(app, MESSAGE, first));
+        assert!(!fixture.fire(app, "the next one", second));
+        assert_eq!(
+            fixture.warning(app).unwrap().message,
+            HeldMessage::Queued(second)
+        );
+        fixture
+            .input
+            .update(app, |input, ctx| input.editor_escape(ctx));
+        fixture.set_space(app, Some(CONVERSATION * 2));
+        assert_eq!(fixture.sent.get(), 1);
+        assert_eq!(fixture.last_sent(app).as_deref(), Some(MESSAGE));
+        assert_eq!(fixture.queued(app), 1);
+    });
+}
+
+#[test]
+fn a_subagent_that_was_stopped_doesnt_keep_a_queued_message_in_the_queue() {
+    test(|app, fixture| {
+        fixture.write(app, "hello");
+        fixture.press_enter(app);
+        fixture.finish_reply(app, CONVERSATION);
+        // Its command was stopped, so it never reports back.
+        let terminal_view_id = fixture.terminal.id();
+        BlocklistAIHistoryModel::handle(app).update(app, |history, ctx| {
+            history
+                .create_cli_subagent_task_for_conversation(
+                    BlockId::new(),
+                    fixture.conversation_id,
+                    terminal_view_id,
+                    ctx,
+                )
+                .expect("a subagent");
+            let conversation = history.conversation(&fixture.conversation_id).unwrap();
+            assert!(conversation.has_active_subagent());
+        });
+        fixture.set_status(app, ConversationStatus::Success);
+        fixture.set_space(app, Some(CONVERSATION));
+        let id = fixture.queue(app, MESSAGE);
+        fixture.write(app, "a draft");
+        assert!(!fixture.fire(app, MESSAGE, id));
+        // It may still be running, so nothing is sent unasked.
+        fixture.set_space(app, Some(CONVERSATION * 2));
+        assert_eq!(fixture.sent.get(), 1);
+
+        fixture.set_space(app, Some(CONVERSATION));
+        fixture.write(app, "");
+        assert!(!fixture.fire(app, MESSAGE, id));
+        assert_eq!(fixture.text(app), MESSAGE);
+        assert_eq!(fixture.queued(app), 0);
+        assert_eq!(fixture.warning(app).unwrap().message, HeldMessage::Input);
+    });
+}

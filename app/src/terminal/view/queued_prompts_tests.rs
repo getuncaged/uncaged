@@ -24,7 +24,9 @@ use crate::ai::blocklist::{
 use crate::features::FeatureFlag;
 use crate::terminal::input::{Event as InputEvent, Input};
 use crate::test_util::settings::initialize_settings_for_tests;
-use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
+use crate::test_util::terminal::{
+    add_window_with_id_and_terminal, add_window_with_terminal, initialize_app_for_terminal_view,
+};
 use crate::uncaged::ActiveContext;
 
 fn user_query(text: &str) -> QueuedQuery {
@@ -1240,5 +1242,112 @@ fn a_prompt_that_wont_fit_comes_back_from_a_cancelled_reply_as_a_message() {
             let context_model = view.ai_context_model.as_ref(ctx);
             assert_eq!(context_model.pending_attachments().len(), 1);
         });
+    });
+}
+
+#[test]
+fn a_prompt_that_wont_fit_takes_focus_only_from_its_own_pane() {
+    App::test((), |mut app| async move {
+        initialize_app_for_terminal_view(&mut app);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        let _usage = FeatureFlag::ContextWindowUsageV2.override_enabled(true);
+
+        let (window_id, terminal) = add_window_with_id_and_terminal(&mut app, None);
+        let tips_model = app.add_model(|_| Default::default());
+        let other_pane = app.add_typed_action_view(window_id, |ctx| {
+            TerminalView::new_for_test(tips_model, None, ctx)
+        });
+        let conversation_id = terminal.update(&mut app, |view, ctx| {
+            let conversation_id = enter_agent_view_with_conversation(view, ctx);
+            let footer = view.input.as_ref(ctx).agent_input_footer().clone();
+            footer.update(ctx, |footer, ctx| {
+                let context = ActiveContext {
+                    usable_input: Some(1),
+                    ..Default::default()
+                };
+                footer.set_active_context_for_test(Some(context), ctx);
+            });
+            conversation_id
+        });
+        let hold_back = |app: &mut App, origin: QueuedQueryOrigin| {
+            terminal.update(app, |view, ctx| {
+                view.input.update(ctx, |input, ctx| {
+                    input.replace_buffer_content("", ctx);
+                });
+                QueuedQueryModel::handle(ctx).update(ctx, |model, ctx| {
+                    let query = QueuedQuery::new("too long".to_owned(), origin);
+                    model.append(conversation_id, query, ctx);
+                });
+                if origin == QueuedQueryOrigin::LrcAutoQueue {
+                    view.send_lrc_queued_prompts(conversation_id, ctx);
+                } else {
+                    view.drain_queued_prompts(conversation_id, FinishReason::Complete, ctx);
+                }
+                assert_eq!(view.input.as_ref(ctx).buffer_text(ctx), "too long");
+            });
+        };
+
+        for origin in [
+            QueuedQueryOrigin::QueueSlashCommand,
+            QueuedQueryOrigin::LrcAutoQueue,
+        ] {
+            // The user is typing in the other pane.
+            let other_input = other_pane.read(&app, |view, _| view.input.clone());
+            other_input.update(&mut app, |input, ctx| input.focus_input_box(ctx));
+            let focused = app.focused_view_id(window_id);
+            assert!(other_pane.update(&mut app, |_, ctx| ctx.is_self_or_child_focused()));
+            hold_back(&mut app, origin);
+            assert_eq!(app.focused_view_id(window_id), focused);
+
+            // The user is in this one, but not in its input.
+            terminal.update(&mut app, |_, ctx| ctx.focus_self());
+            hold_back(&mut app, origin);
+            let input = terminal.read(&app, |view, _| view.input.clone());
+            assert!(input.update(&mut app, |_, ctx| ctx.is_self_or_child_focused()));
+        }
+    });
+}
+
+#[test]
+fn a_prompt_held_back_in_the_background_doesnt_move_focus() {
+    App::test((), |mut app| async move {
+        initialize_app_for_terminal_view(&mut app);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        let _usage = FeatureFlag::ContextWindowUsageV2.override_enabled(true);
+
+        let (window_id, terminal) = add_window_with_id_and_terminal(&mut app, None);
+        let background = terminal.update(&mut app, |view, ctx| {
+            enter_agent_view_with_conversation(view, ctx)
+        });
+        terminal.update(&mut app, |view, ctx| {
+            let open = enter_agent_view_with_conversation(view, ctx);
+            assert_ne!(open, background);
+            let footer = view.input.as_ref(ctx).agent_input_footer().clone();
+            footer.update(ctx, |footer, ctx| {
+                let context = ActiveContext {
+                    usable_input: Some(1),
+                    ..Default::default()
+                };
+                footer.set_active_context_for_test(Some(context), ctx);
+            });
+            // The open conversation has a held message of its own in the input.
+            view.input.update(ctx, |input, ctx| {
+                input.replace_buffer_content("too long as well", ctx);
+                input.ensure_agent_mode_for_ai_features(true, None, ctx);
+                assert!(input.holds_back_input(ctx));
+            });
+        });
+        terminal.update(&mut app, |_, ctx| {
+            ctx.focus_self();
+            QueuedQueryModel::handle(ctx).update(ctx, |model, ctx| {
+                model.append(background, user_query("too long"), ctx);
+            });
+        });
+        let focused = app.focused_view_id(window_id);
+        terminal.update(&mut app, |view, ctx| {
+            view.drain_queued_prompts(background, FinishReason::Complete, ctx);
+            assert_eq!(QueuedQueryModel::as_ref(ctx).queue(background).len(), 1);
+        });
+        assert_eq!(app.focused_view_id(window_id), focused);
     });
 }

@@ -1285,6 +1285,9 @@ pub struct Input {
     /// Queued messages to warn about once their conversation is open and has no other
     /// warning.
     held_rows: HashMap<AIConversationId, QueuedQueryId>,
+    /// Messages at the head of the queue that didn't fit when their turn came, with no
+    /// other turn coming ([`Self::send_missed_row`]).
+    missed_rows: HashMap<AIConversationId, QueuedQueryId>,
     prompt_suggestions_view: ViewHandle<PromptSuggestionsView>,
 
     inline_slash_commands_view: ViewHandle<InlineSlashCommandView>,
@@ -1756,6 +1759,7 @@ impl Input {
             }
             me.refresh_fit_warning(ctx);
             me.show_held_row(ctx);
+            me.send_missed_row(ctx);
             ctx.notify();
         });
 
@@ -1801,6 +1805,7 @@ impl Input {
         ctx.subscribe_to_view(&agent_input_footer, |me, _, event, ctx| {
             match event {
                 AgentInputFooterEvent::ContextUsageChanged => me.refresh_fit_warning(ctx),
+                AgentInputFooterEvent::ModelOrLimitsChanged => me.send_missed_row(ctx),
                 AgentInputFooterEvent::SelectFile => {
                     me.select_image(ctx);
                 }
@@ -2393,6 +2398,13 @@ impl Input {
             },
         );
         ctx.subscribe_to_model(&QueuedQueryModel::handle(ctx), |me, _, event, ctx| {
+            if let QueuedQueryEvent::EditCommitted {
+                conversation_id,
+                query_id,
+            } = event
+            {
+                me.forget_missed_row_if_it_fits(*conversation_id, *query_id, ctx);
+            }
             me.refresh_fit_warning(ctx);
             let affects_hint = match event {
                 QueuedQueryEvent::QueueNextPromptToggled { conversation_id } => me
@@ -2830,6 +2842,7 @@ impl Input {
             is_sending_anyway: false,
             is_moved_message_in_input: false,
             held_rows: HashMap::new(),
+            missed_rows: HashMap::new(),
             agent_shortcut_view_model,
             slash_command_data_source,
             ephemeral_message_model,
@@ -2909,6 +2922,10 @@ impl Input {
             self.submit_queued_prompt(text, conversation_id, query_id, ctx)
         };
         if !dispatched {
+            // Held back, it's in the input now, unless it stayed in the queue.
+            if !QueuedQueryModel::as_ref(ctx).has_row(conversation_id, query_id) {
+                self.focus_input_box(ctx);
+            }
             return;
         }
         QueuedQueryModel::handle(ctx).update(ctx, |model, ctx| {
