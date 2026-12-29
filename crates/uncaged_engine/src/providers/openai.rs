@@ -2,14 +2,16 @@
 //!
 //! One implementation covers a lot of ground: hosted OpenAI, OpenRouter, and —
 //! because they all speak the same Chat Completions dialect — local servers
-//! like Ollama (`/v1`), LM Studio, llama.cpp's server, and vLLM. The only
-//! difference is the base URL and whether an API key is needed.
+//! like Ollama (`/v1`), LM Studio, llama.cpp's server, and vLLM. Connection
+//! headers are resolved before the first attempt and reused for retries.
 
 use std::collections::BTreeMap;
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use futures::stream::BoxStream;
+use reqwest::header::HeaderMap;
+use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 
 use super::retry::{self, Next, Omissions, Retrier, SentEffort, SentRequest, Wire};
@@ -30,6 +32,7 @@ use crate::{connections, model_cache};
 
 #[derive(Clone)]
 pub struct OpenAiProvider {
+    pub headers: Result<HeaderMap, String>,
     pub base_url: String,
     pub api_key: Option<String>,
     pub model: String,
@@ -52,7 +55,9 @@ impl Provider for OpenAiProvider {
         let provider = self.clone();
         tokio::spawn(async move {
             if let Err(err) = provider.run(conversation, &tx).await {
-                let _ = tx.unbounded_send(ProviderEvent::Error(err.to_string()));
+                let _ = tx.unbounded_send(ProviderEvent::Error(
+                    provider.safe_message(&err.to_string()),
+                ));
             }
         });
         rx.boxed()
@@ -158,10 +163,30 @@ impl OpenAiProvider {
         Omissions::from_withheld(&withheld, Default::default())
     }
 
-    async fn send(&self, body: &Value) -> anyhow::Result<reqwest::Response> {
+    fn safe_message(&self, text: &str) -> String {
+        let values = self
+            .headers
+            .iter()
+            .flat_map(HeaderMap::values)
+            .filter(|v| v.is_sensitive())
+            .filter_map(|v| v.to_str().ok());
+        let key = crate::headers::credential(&self.base_url, self.api_key.as_deref());
+        crate::headers::scrub(text, key.into_iter().chain(values))
+    }
+
+    fn request(&self, body: &Value) -> anyhow::Result<reqwest::RequestBuilder> {
+        let headers = self.headers.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let client = if headers.is_empty() {
+            reqwest::Client::new()
+        } else {
+            reqwest::Client::builder()
+                .redirect(Policy::none())
+                .build()?
+        };
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let mut builder = reqwest::Client::new()
+        let mut builder = client
             .post(url)
+            .headers(headers.clone())
             .header("content-type", "application/json")
             .json(body);
         if let Some(key) = &self.api_key
@@ -169,7 +194,7 @@ impl OpenAiProvider {
         {
             builder = builder.bearer_auth(key);
         }
-        Ok(builder.send().await?)
+        Ok(builder)
     }
 
     async fn run(
@@ -177,6 +202,9 @@ impl OpenAiProvider {
         conversation: Conversation,
         tx: &mpsc::UnboundedSender<ProviderEvent>,
     ) -> anyhow::Result<()> {
+        if let Err(reason) = &self.headers {
+            anyhow::bail!("{reason}");
+        }
         let wire = Wire::ChatCompletions;
         let endpoint = self.endpoint();
         let style = self.effort_style.key();
@@ -270,13 +298,15 @@ impl OpenAiProvider {
         body: &Value,
         tx: &mpsc::UnboundedSender<ProviderEvent>,
     ) -> anyhow::Result<StreamEnd> {
-        let response = self.send(body).await?;
+        let response = self.request(body)?.send().await?;
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
             return Ok(StreamEnd::Rejected {
                 status: Some(status.as_u16()),
                 kind: error_kind(&text),
+                // The event boundary scrubs the final diagnostic once, including
+                // errors returned after streaming has already started.
                 message: format!("OpenAI-compatible API error {status}: {text}"),
                 body: text,
             });

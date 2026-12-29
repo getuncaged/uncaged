@@ -25,11 +25,23 @@ use crate::limits::{Limit, LimitSource, ModelLimits, TokenLimits};
 use crate::model_cache::{DiscoveredEffort, ModelCache};
 use crate::{acp_config, catalog, config, effort, effort_style, limits, model_cache};
 
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Connection(..)")
+    }
+}
+
+impl std::fmt::Debug for ConnectionFields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConnectionFields(..)")
+    }
+}
+
 const DEFAULT_MAX_TOKENS: u32 = 8192;
 
 /// One saved, fully-editable connection. Seeded from a [`Preset`] but the user
 /// can change every field afterwards.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Connection {
     /// Stable per-connection id (also used as the roster key).
     pub id: String,
@@ -45,6 +57,8 @@ pub struct Connection {
     /// API key, if this provider needs one. Stored locally only.
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "crate::StoredHeaders::is_empty")]
+    pub headers: crate::StoredHeaders,
     /// The model id / name.
     #[serde(default)]
     pub model: String,
@@ -126,6 +140,7 @@ impl Connection {
             wire: wire_str(preset.wire).to_string(),
             base_url: preset.base_url.to_string(),
             api_key: None,
+            headers: Default::default(),
             model: preset.model.to_string(),
             cli_command: preset.cli_command.iter().map(|s| s.to_string()).collect(),
             max_tokens: DEFAULT_MAX_TOKENS,
@@ -326,6 +341,7 @@ impl Connection {
             },
             // openai_compatible and anything else.
             _ => ProviderConfig::OpenAiCompatible {
+                headers: self.headers.clone(),
                 base_url: self.base_url.clone(),
                 api_key: self.api_key.clone().filter(|k| !k.trim().is_empty()),
                 model: self.model.clone(),
@@ -442,7 +458,7 @@ pub fn roster_path() -> PathBuf {
 
 /// Read the roster from disk. A missing file is an empty roster; a file that
 /// can't be read or parsed is an error, so that nothing ever writes over it.
-fn read() -> anyhow::Result<Roster> {
+pub(crate) fn read() -> anyhow::Result<Roster> {
     let path = roster_path();
     let contents = match std::fs::read_to_string(&path) {
         Ok(contents) => contents,
@@ -451,8 +467,10 @@ fn read() -> anyhow::Result<Roster> {
     };
     let mut roster = serde_json::from_str::<Roster>(&contents).map_err(|err| {
         anyhow::anyhow!(
-            "{} couldn't be read ({err}). Fix or remove the file; Uncaged won't overwrite it.",
-            path.display()
+            "{} couldn't be read at {}:{}. Fix or remove the file; Uncaged won't overwrite it.",
+            path.display(),
+            err.line(),
+            err.column()
         )
     })?;
     // A hand-edited style the connection's wire can't send falls back to the
@@ -569,7 +587,7 @@ pub fn add(preset_id: &str) -> anyhow::Result<String> {
 }
 
 /// The fields the connection editor saves.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ConnectionFields {
     pub label: String,
     pub base_url: String,
@@ -850,11 +868,26 @@ fn same_backend(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
         .all(|key| a.get(*key).filter(set) == b.get(*key).filter(set))
 }
 
+// Compare the typed rules before any conversion to Value can discard duplicate keys.
+fn matching_headers(provider: &ProviderConfig, conn: &Connection) -> bool {
+    match provider {
+        ProviderConfig::OpenAiCompatible {
+            headers, base_url, ..
+        } => {
+            let active = headers.validate(base_url);
+            let saved = conn.headers.validate(&conn.base_url);
+            matches!((active, saved), (Ok(a), Ok(b)) if a == b)
+        }
+        ProviderConfig::Anthropic { .. } | ProviderConfig::Acp { .. } => true,
+    }
+}
+
 /// Whether `config` runs `conn`, rather than a provider set up by hand, by a script
 /// or by `UNCAGED_PROVIDER`.
 fn runs(config: &UncagedConfig, conn: &Connection) -> bool {
     let json = |provider: &ProviderConfig| serde_json::to_value(provider).ok();
     config.enabled
+        && matching_headers(&config.provider, conn)
         && json(&config.provider)
             .zip(json(&conn.to_provider()))
             .is_some_and(|(config, conn)| {
@@ -916,16 +949,30 @@ pub(crate) fn refresh_projection() -> anyhow::Result<()> {
     let Ok(contents) = std::fs::read_to_string(&path) else {
         return Ok(());
     };
+    let Ok(config) = serde_json::from_str::<UncagedConfig>(&contents) else {
+        return Ok(());
+    };
+    let roster = read()?;
+    let Some(conn) = roster.active().filter(|conn| conn.usable()) else {
+        return Ok(());
+    };
+    if !matching_headers(&config.provider, conn) {
+        if config.enabled
+            && let ProviderConfig::OpenAiCompatible { base_url, .. } = &config.provider
+            && base_url == &conn.base_url
+        {
+            tracing::warn!(
+                "Uncaged: connection headers differ or are invalid. Keeping engine.json unchanged. Save or activate the connection to apply its headers."
+            );
+        }
+        return Ok(());
+    }
     let Ok(mut file) = serde_json::from_str::<Value>(&contents) else {
         return Ok(());
     };
     if file.get("enabled").and_then(Value::as_bool) != Some(true) {
         return Ok(());
     }
-    let roster = read()?;
-    let Some(conn) = roster.active().filter(|conn| conn.usable()) else {
-        return Ok(());
-    };
     let projected = serde_json::to_value(conn.to_provider())?;
     let Some(provider) = file.get_mut("provider").and_then(Value::as_object_mut) else {
         return Ok(());
@@ -971,6 +1018,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             label: "Anthropic (Claude)".to_string(),
             wire: "anthropic".to_string(),
             base_url: base_url.clone(),
+            headers: Default::default(),
             api_key: Some(api_key.clone()).filter(|k| !k.trim().is_empty()),
             model: model.clone(),
             cli_command: Vec::new(),
@@ -985,6 +1033,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             local: false,
         },
         ProviderConfig::OpenAiCompatible {
+            headers,
             base_url,
             api_key,
             model,
@@ -998,6 +1047,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             let preset = match_openai_preset(base_url);
             Connection {
                 id: roster.unique_id(preset.id),
+                headers: headers.clone(),
                 preset: preset.id.to_string(),
                 label: label.clone().unwrap_or_else(|| preset.label.to_string()),
                 wire: "openai_compatible".to_string(),
@@ -1031,6 +1081,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             wire: "cli".to_string(),
             base_url: String::new(),
             api_key: None,
+            headers: Default::default(),
             model: model.clone().unwrap_or_default(),
             cli_command: command.clone(),
             max_tokens: DEFAULT_MAX_TOKENS,
@@ -1080,10 +1131,17 @@ pub(crate) fn is_openai_host(base_url: &str) -> bool {
 /// treated as the same host so a hand-written local config still matches.
 pub(crate) fn match_openai_preset(base_url: &str) -> &'static Preset {
     let normalize = |u: &str| u.replace("127.0.0.1", "localhost");
+    if crate::headers::profile(base_url).is_some() {
+        return catalog::preset_by_id("opencode-go");
+    }
     let target = normalize(base_url);
     catalog::PRESETS
         .iter()
-        .filter(|p| matches!(p.wire, Wire::OpenAiCompatible) && !p.base_url.is_empty())
+        .filter(|p| {
+            p.id != "opencode-go"
+                && matches!(p.wire, Wire::OpenAiCompatible)
+                && !p.base_url.is_empty()
+        })
         .find(|p| {
             let preset_url = normalize(p.base_url);
             target.starts_with(preset_url.as_str()) || preset_url.starts_with(target.as_str())

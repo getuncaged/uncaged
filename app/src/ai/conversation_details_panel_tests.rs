@@ -26,6 +26,7 @@ fn test_from_conversation_prefers_server_creator_profile() {
             "root-task",
             "/tmp/server-creator-profile",
             AgentConversationData {
+                provider_sessions: Default::default(),
                 server_conversation_token: None,
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
@@ -219,6 +220,7 @@ fn test_from_conversation_populates_local_conversation_fields() {
             "root-task",
             directory,
             AgentConversationData {
+                provider_sessions: Default::default(),
                 server_conversation_token: None,
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,

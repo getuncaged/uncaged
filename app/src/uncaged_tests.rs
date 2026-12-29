@@ -511,3 +511,25 @@ fn watchers_hear_about_changes_once() {
     connections_changed();
     assert!(second.try_recv().is_ok());
 }
+
+#[test]
+fn discovery_coalesces_saves_into_one_rerun_and_releases_the_worker() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let id = "go-discovery-queue-test";
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    imp::schedule_discovery(id, move |id| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            for _ in 0..3 {
+                assert!(imp::schedule_discovery(id, |_| {}).is_none());
+            }
+        }
+    })
+    .unwrap()
+    .join()
+    .unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    imp::schedule_discovery(id, |_| {}).unwrap().join().unwrap();
+}

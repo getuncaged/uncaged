@@ -375,6 +375,8 @@ pub fn run() -> Result<()> {
 
     // Pick rustls's crypto provider before anything builds an HTTP client.
     http_client::install_tls_crypto_provider();
+    #[cfg(not(target_family = "wasm"))]
+    uncaged_engine::set_client_user_agent(crate::brand::HTTP_USER_AGENT)?;
 
     // Ensure feature flags are initialized before parsing command-line arguments.
     features::init_feature_flags();

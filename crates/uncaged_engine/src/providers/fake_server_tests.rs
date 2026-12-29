@@ -7,13 +7,14 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use serde_json::Value;
 
 #[derive(Default)]
 struct Shared {
     responses: Mutex<VecDeque<(u16, String)>>,
     requests: Mutex<Vec<Value>>,
+    headers: Mutex<Vec<HeaderMap>>,
 }
 
 pub struct FakeServer {
@@ -36,6 +37,7 @@ impl FakeServer {
                     .collect(),
             ),
             requests: Mutex::default(),
+            headers: Mutex::default(),
         });
         let app = Router::new().fallback(answer).with_state(shared.clone());
         let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -49,13 +51,22 @@ impl FakeServer {
         }
     }
 
+    pub fn headers(&self) -> Vec<HeaderMap> {
+        self.shared.headers.lock().unwrap().clone()
+    }
+
     /// The JSON bodies of the requests so far, in order.
     pub fn requests(&self) -> Vec<Value> {
         self.shared.requests.lock().unwrap().clone()
     }
 }
 
-async fn answer(State(shared): State<Arc<Shared>>, body: String) -> (StatusCode, String) {
+async fn answer(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    body: String,
+) -> (StatusCode, HeaderMap, String) {
+    shared.headers.lock().unwrap().push(headers);
     shared
         .requests
         .lock()
@@ -67,5 +78,10 @@ async fn answer(State(shared): State<Arc<Shared>>, body: String) -> (StatusCode,
         .unwrap()
         .pop_front()
         .unwrap_or((500, "no more responses".to_string()));
-    (StatusCode::from_u16(status).unwrap(), body)
+    let status = StatusCode::from_u16(status).unwrap();
+    let mut response_headers = HeaderMap::new();
+    if status.is_redirection() {
+        response_headers.insert(header::LOCATION, body.parse().unwrap());
+    }
+    (status, response_headers, body)
 }

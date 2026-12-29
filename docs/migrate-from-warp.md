@@ -61,7 +61,7 @@ cp ~/.warp/.mcp.json ~/.uncaged/ 2>/dev/null || true
 Warp's agent ran on Warp's servers behind your subscription. Uncaged runs on a
 model **you** provide. Pick any one:
 
-- **A hosted API key** — OpenAI, Anthropic, OpenRouter, Google, Groq, DeepSeek,
+- **A hosted API key** — OpenAI, Anthropic, OpenRouter, OpenCode Go, Google, Groq, DeepSeek,
   Mistral, xAI, Together, or any OpenAI-compatible endpoint.
 - **A local model** — Ollama, LM Studio, llama.cpp, vLLM.
 - **A CLI agent you already run** — Claude Code, Gemini CLI, Codex (over ACP).

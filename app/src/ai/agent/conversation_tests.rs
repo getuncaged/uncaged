@@ -870,3 +870,59 @@ fn an_ended_subtasks_directories_still_count() {
         ["/work/a", "/work/b"]
     );
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn restored_conversation_keeps_private_provider_sessions_separate_from_the_server_token() {
+    let data: AgentConversationData = serde_json::from_str(
+        r#"{
+        "server_conversation_token":"debug-id",
+        "provider_sessions":{"https://example.org/v1":"b27a1568-60ed-4386-b27f-b1b8307f2dac"}
+    }"#,
+    )
+    .unwrap();
+    assert!(!format!("{data:?}").contains("b27a1568"));
+    let restored = restored_conversation(Some(data));
+    assert_eq!(
+        restored.provider_sessions.snapshot()["https://example.org/v1"],
+        "b27a1568-60ed-4386-b27f-b1b8307f2dac"
+    );
+    assert!(restored_conversation(None)
+        .provider_sessions
+        .snapshot()
+        .is_empty());
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn partial_rewind_keeps_provider_sessions_and_fork_at_exchange_starts_fresh() {
+    use crate::{BlocklistAIHistoryModel, GlobalResourceHandles, GlobalResourceHandlesProvider};
+
+    App::test((), |mut app| async move {
+        initialize_settings_for_tests(&mut app);
+        let (sender, _receiver) = std::sync::mpsc::sync_channel(8);
+        let mut handles = GlobalResourceHandles::mock(&mut app);
+        handles.model_event_sender = Some(sender);
+        app.add_singleton_model(|_| GlobalResourceHandlesProvider::new(handles));
+        let history = app.add_singleton_model(|_| BlocklistAIHistoryModel::new_for_test());
+        let mut source = restored_conversation_with_queries(&["keep", "remove"]);
+        let saved = [(
+            "https://example.org/v1".into(),
+            uuid::Uuid::new_v4().to_string(),
+        )]
+        .into();
+        source.provider_sessions = uncaged_engine::SessionIds::restore(&saved);
+        let first = source.root_task_exchanges().next().unwrap().id;
+        let last = source.root_task_exchanges().last().unwrap().id;
+        assert_ne!(first, last);
+        history.update(&mut app, |model, ctx| {
+            source.truncate_from_exchange(last, ctx).unwrap();
+            assert_eq!(source.provider_sessions.snapshot(), saved);
+            let fork = model
+                .fork_conversation_at_exchange(&source, first, true, "[Fork] ", None, ctx)
+                .unwrap();
+            assert!(fork.provider_sessions.snapshot().is_empty());
+            assert_eq!(source.provider_sessions.snapshot(), saved);
+        });
+    });
+}

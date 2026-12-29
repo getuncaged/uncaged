@@ -34,6 +34,7 @@ fn lmstudio_config() -> UncagedConfig {
             effort_style: None,
             model_controls: Default::default(),
             label: Some("lmstudio".to_string()),
+            headers: Default::default(),
             router: false,
         },
     }
@@ -101,7 +102,7 @@ struct Collected {
 }
 
 async fn run(config: &UncagedConfig, request: &api::Request) -> Collected {
-    let mut stream = crate::engine::run_turn(config, request);
+    let mut stream = crate::engine::run_turn(config, request, &Default::default());
     let mut c = Collected {
         saw_init: false,
         saw_finished_done: false,

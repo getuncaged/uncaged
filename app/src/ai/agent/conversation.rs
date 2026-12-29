@@ -225,6 +225,10 @@ pub struct AIConversation {
     /// This must be roundtripped to the server when sending follow-ups within a given conversation.
     server_conversation_token: Option<ServerConversationToken>,
 
+    // Local to this conversation and shared with active requests, never sent as metadata.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) provider_sessions: uncaged_engine::SessionIds,
+
     /// The server-assigned task/run identifier (`ai_tasks.id`) for this
     /// conversation, used for v2 orchestration.
     ///
@@ -351,6 +355,8 @@ impl AIConversation {
             status_error_message: None,
             has_opened_code_review: false,
             conversation_usage_metadata: ConversationUsageMetadata::default(),
+            #[cfg(not(target_family = "wasm"))]
+            provider_sessions: Default::default(),
             server_conversation_token: None,
             task_id: None,
             forked_from_server_conversation_token: None,
@@ -498,6 +504,11 @@ impl AIConversation {
             (task_store, todo_lists, status)
         };
 
+        #[cfg(not(target_family = "wasm"))]
+        let provider_sessions = conversation_data
+            .as_ref()
+            .map(|data| uncaged_engine::SessionIds::restore(&data.provider_sessions.0))
+            .unwrap_or_default();
         let (
             server_conversation_token,
             forked_from_server_conversation_token,
@@ -592,6 +603,8 @@ impl AIConversation {
             code_review: None,
             has_opened_code_review: false,
             conversation_usage_metadata,
+            #[cfg(not(target_family = "wasm"))]
+            provider_sessions,
             server_conversation_token,
             task_id: run_id.as_deref().and_then(|id| id.parse().ok()),
             forked_from_server_conversation_token,
@@ -3206,6 +3219,12 @@ impl AIConversation {
                 .filter_map(|task| task.source_for_persistence())
                 .collect(),
             conversation_data: AgentConversationData {
+                #[cfg(not(target_family = "wasm"))]
+                provider_sessions: crate::persistence::model::ProviderSessions(
+                    self.provider_sessions.snapshot(),
+                ),
+                #[cfg(target_family = "wasm")]
+                provider_sessions: Default::default(),
                 server_conversation_token: self
                     .server_conversation_token
                     .clone()
@@ -3837,6 +3856,10 @@ impl AIConversation {
             let new_root_task = Task::new_optimistic_root();
             self.task_store.set_root_task(new_root_task);
             self.server_conversation_token = None;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                self.provider_sessions = Default::default();
+            }
         }
 
         self.write_updated_conversation_state(ctx);

@@ -31,9 +31,18 @@ use crate::{providers, request_parse, system_prompt, wire};
 pub type EngineStream = BoxStream<'static, Result<api::ResponseEvent, anyhow::Error>>;
 
 /// Run a single Agent Mode turn against the configured local backend.
-pub fn run_turn(config: &UncagedConfig, request: &api::Request) -> EngineStream {
+pub fn run_turn(
+    config: &UncagedConfig,
+    request: &api::Request,
+    options: &crate::RunOptions,
+) -> EngineStream {
     run_turn_with(request, |conversation_id, working_directory| {
-        providers::build(config, conversation_id, working_directory)
+        providers::build(
+            config,
+            conversation_id,
+            working_directory,
+            &options.sessions,
+        )
     })
 }
 
