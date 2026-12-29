@@ -128,6 +128,7 @@ pub fn build(
     config: &UncagedConfig,
     conversation_id: &str,
     working_directory: Option<&str>,
+    sessions: &crate::SessionIds,
 ) -> Box<dyn Provider> {
     match &config.provider {
         ProviderConfig::Anthropic {
@@ -160,6 +161,7 @@ pub fn build(
             controls: *model_controls,
         }),
         ProviderConfig::OpenAiCompatible {
+            headers,
             base_url,
             api_key,
             model,
@@ -172,6 +174,7 @@ pub fn build(
             model_controls,
             ..
         } => Box::new(openai::OpenAiProvider {
+            headers: headers.resolve(base_url, crate::headers::profile(base_url), sessions),
             base_url: base_url.clone(),
             api_key: api_key.clone(),
             model: model.clone(),

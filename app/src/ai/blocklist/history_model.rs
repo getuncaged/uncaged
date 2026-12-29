@@ -1408,6 +1408,7 @@ impl BlocklistAIHistoryModel {
         };
 
         let conversation_data = AgentConversationData {
+            provider_sessions: Default::default(),
             server_conversation_token: None,
             conversation_usage_metadata: Some(source_conversation.usage_metadata()),
             reverted_action_ids,
@@ -1567,6 +1568,7 @@ impl BlocklistAIHistoryModel {
         // Start forked conversations without usage metadata for now; this can
         // be recomputed based on the retained exchanges in a follow-up.
         let conversation_data = AgentConversationData {
+            provider_sessions: Default::default(),
             server_conversation_token: None,
             conversation_usage_metadata: None,
             reverted_action_ids,
@@ -2475,6 +2477,7 @@ fn merged_remote_child_placeholder_conversation_data(
     cloud_conversation: &AIConversation,
 ) -> AgentConversationData {
     AgentConversationData {
+        provider_sessions: Default::default(),
         // Cloud authoritative.
         server_conversation_token: cloud_conversation
             .server_conversation_token()

@@ -39,6 +39,7 @@ mod effort_style;
 mod engine;
 mod estimate;
 mod fsutil;
+mod headers;
 mod limits;
 mod model;
 mod model_cache;
@@ -98,6 +99,14 @@ pub use models::{
 };
 pub use rejections::{Omission, RejectedItem, Rejection, forget_rejection};
 
+/// Local state shared across this conversation's requests, outside agent metadata.
+#[derive(Clone, Debug, Default)]
+pub struct RunOptions {
+    pub sessions: SessionIds,
+}
+
+pub use headers::{SessionIds, StoredHeaders, set_client_user_agent};
+
 /// Whether the local engine is currently active (enabled with a valid backend).
 /// When `false`, callers should fall back to Warp's normal server path.
 pub fn is_active() -> bool {
@@ -107,7 +116,10 @@ pub fn is_active() -> bool {
 /// Convenience used at the seam: if the local engine is active, run the turn
 /// locally and return its event stream; otherwise return `None` so the caller
 /// uses Warp's server.
-pub fn run_if_active(request: &uncaged_agent_api::Request) -> Option<EngineStream> {
+pub fn run_if_active(
+    request: &uncaged_agent_api::Request,
+    options: &RunOptions,
+) -> Option<EngineStream> {
     static REFRESHED: Once = Once::new();
     REFRESHED.call_once(|| {
         if let Err(err) = connections::refresh_projection() {
@@ -115,5 +127,5 @@ pub fn run_if_active(request: &uncaged_agent_api::Request) -> Option<EngineStrea
         }
     });
     let config = config::active()?;
-    Some(engine::run_turn(&config, request))
+    Some(engine::run_turn(&config, request, options))
 }

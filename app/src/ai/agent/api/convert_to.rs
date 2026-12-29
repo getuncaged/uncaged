@@ -726,6 +726,7 @@ fn convert_context(context: &[AIAgentContext]) -> api::InputContext {
                 api_context.shell = Some(api::input_context::Shell {
                     name: execution_ctx.shell_name,
                     version: execution_ctx.shell_version.unwrap_or_default(),
+                    is_remote: execution_ctx.is_remote,
                 });
 
                 if execution_ctx.os.category.is_none() && execution_ctx.os.distribution.is_none() {

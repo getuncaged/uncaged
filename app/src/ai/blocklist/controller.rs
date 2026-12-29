@@ -1603,6 +1603,8 @@ impl BlocklistAIController {
             };
             let task_id = conversation.get_root_task_id().clone();
             let conversation_data = api::ConversationData {
+                #[cfg(not(target_family = "wasm"))]
+                provider_sessions: Default::default(),
                 id: conversation_id,
                 tasks: conversation.compute_active_tasks(),
                 directories: conversation.saved_directories(),
@@ -1624,6 +1626,8 @@ impl BlocklistAIController {
             let conversation_id = AIConversationId::new();
             let task_id = TaskId::new(uuid::Uuid::new_v4().to_string());
             let conversation_data = api::ConversationData {
+                #[cfg(not(target_family = "wasm"))]
+                provider_sessions: Default::default(),
                 id: conversation_id,
                 tasks: vec![],
                 directories: Default::default(),
@@ -1798,38 +1802,11 @@ impl BlocklistAIController {
         ctx: &mut ModelContext<Self>,
     ) -> anyhow::Result<(AIConversationId, ResponseStreamId)> {
         let history_model = BlocklistAIHistoryModel::handle(ctx);
-        let (
-            conversation_id,
-            conversation_server_token,
-            conversation_forked_from_token,
-            active_tasks,
-            directories,
-            parent_agent_id,
-            agent_name,
-        ) = {
-            let Some(conversation) = history_model
-                .as_ref(ctx)
-                .conversation(&request_input.conversation_id)
-            else {
-                return Err(anyhow!(
-                    "Tried to send request for non-existent conversation with ID {:?}",
-                    request_input.conversation_id
-                ));
-            };
-
-            let active_tasks = conversation.compute_active_tasks();
-
-            (
-                conversation.id(),
-                conversation.server_conversation_token().cloned(),
-                conversation
-                    .forked_from_server_conversation_token()
-                    .cloned(),
-                active_tasks,
-                conversation.saved_directories(),
-                conversation.parent_agent_id().map(str::to_string),
-                conversation.agent_name().map(str::to_string),
-            )
+        let conversation_id = request_input.conversation_id;
+        let Some(conversation) = history_model.as_ref(ctx).conversation(&conversation_id) else {
+            return Err(anyhow!(
+                "Tried to send request for non-existent conversation with ID {conversation_id:?}"
+            ));
         };
 
         // Cancel any pending auto-resume for this conversation, since the user is sending a new
@@ -1860,12 +1837,20 @@ impl BlocklistAIController {
             return Err(anyhow::anyhow!(AI_INPUT_NOT_SENT_ERROR_STR));
         }
 
+        let parent_agent_id = conversation.parent_agent_id().map(str::to_string);
+        let agent_name = conversation.agent_name().map(str::to_string);
+        // Requests recorded in history share the conversation's sessions. Only
+        // read-only suggestions built separately above use temporary sessions.
         let conversation_data = api::ConversationData {
+            #[cfg(not(target_family = "wasm"))]
+            provider_sessions: conversation.provider_sessions.clone(),
             id: conversation_id,
-            tasks: active_tasks,
-            directories,
-            server_conversation_token: conversation_server_token,
-            forked_from_conversation_token: conversation_forked_from_token,
+            tasks: conversation.compute_active_tasks(),
+            directories: conversation.saved_directories(),
+            server_conversation_token: conversation.server_conversation_token().cloned(),
+            forked_from_conversation_token: conversation
+                .forked_from_server_conversation_token()
+                .cloned(),
             ambient_agent_task_id: self.ambient_agent_task_id,
             existing_suggestions: history_model
                 .as_ref(ctx)

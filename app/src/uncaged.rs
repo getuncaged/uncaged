@@ -333,7 +333,7 @@ pub fn unix_now() -> u64 {
 }
 
 /// The fields the connection editor saves.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ConnectionEdit {
     pub label: String,
     pub base_url: String,
@@ -352,6 +352,12 @@ pub struct ConnectionEdit {
     /// The models whose token limits change, with both limits as they should be.
     /// Every other model keeps its own.
     pub model_limits: BTreeMap<String, ModelLimits>,
+}
+
+impl std::fmt::Debug for ConnectionEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConnectionEdit(..)")
+    }
 }
 
 /// A way a connection can send effort, as the editor lists it (#75).
@@ -473,7 +479,7 @@ pub fn set_engine_active_for_test(active: Option<bool>) {
 // ── native implementation ───────────────────────────────────────────────────
 #[cfg(not(target_family = "wasm"))]
 mod imp {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::sync::{LazyLock, Mutex};
 
     use uncaged_engine::{
@@ -487,9 +493,9 @@ mod imp {
         DONT_SEND_REASONING_LABEL,
     };
 
-    /// Connections whose models are being discovered in the background, so a burst of
-    /// saves and switches asks each provider once.
-    static DISCOVERING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+    /// One worker per connection. The flag queues one more pass with the newest
+    /// saved settings when a key or endpoint changes during a slow request.
+    static DISCOVERING: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
 
     /// Connections whose loaded models' windows are being checked, likewise.
     static CHECKING_WINDOWS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
@@ -1188,11 +1194,36 @@ mod imp {
     /// Discover connection `id`'s models in the background (product invariant 12): after
     /// it's saved or activated. Nothing waits for it; requests use whatever is known.
     fn discover_in_background(id: &str) {
-        in_background(id, &DISCOVERING, |id| {
+        schedule_discovery(id, |id| {
             if let Err(err) = discover_models(id) {
                 log::info!("Uncaged: couldn't refresh the models of {id}: {err}");
             }
         });
+    }
+
+    /// A save while a worker is running requests one more pass, even if the
+    /// first pass fails. Each pass reads the latest settings from disk.
+    pub(super) fn schedule_discovery(
+        id: &str,
+        mut discover: impl FnMut(&str) + Send + 'static,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        {
+            let mut jobs = DISCOVERING.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pending) = jobs.get_mut(id) {
+                *pending = true;
+                return None;
+            }
+            jobs.insert(id.to_owned(), false);
+        }
+        let id = id.to_owned();
+        Some(std::thread::spawn(move || loop {
+            discover(&id);
+            let mut jobs = DISCOVERING.lock().unwrap_or_else(|e| e.into_inner());
+            if jobs.remove(&id) != Some(true) {
+                break;
+            }
+            jobs.insert(id.clone(), false);
+        }))
     }
 
     /// Create a connection from a catalog preset — or, if one already exists for

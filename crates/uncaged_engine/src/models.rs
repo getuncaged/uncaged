@@ -21,6 +21,7 @@
 //!   the window it runs with, `default_generation_settings.n_ctx`) and
 //!   LiteLLM's `GET …/model_group/info` (`supports_reasoning`, with
 //!   `supported_reasoning_efforts` where the proxy has them).
+//! - **OpenCode Go:** the workspace chat catalog, including limits and reasoning levels.
 //! - **Every other OpenAI-compatible server:** `GET …/models` for the ids only;
 //!   their levels come from the built-in table.
 //!
@@ -59,8 +60,9 @@ use tokio::time::Instant;
 
 use crate::claude_thinking::ThinkingCaps;
 use crate::connections::{self, Connection};
+use crate::fsutil::FileLock;
 use crate::model_cache::{self, CachedDiscovery, EffortSpec, ModelInfo};
-use crate::{effort, rejections};
+use crate::{effort, headers, rejections};
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -168,9 +170,15 @@ pub fn refresh_models(id: &str) -> anyhow::Result<()> {
     discover_with(id, refresh_and_clear)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RefreshOutcome {
+    Refreshed,
+    Superseded,
+}
+
 fn discover_with(
     id: &str,
-    run: impl FnOnce(&Connection, &Path) -> anyhow::Result<()>,
+    run: impl FnOnce(&Connection, &Path) -> anyhow::Result<RefreshOutcome>,
 ) -> anyhow::Result<()> {
     let roster = connections::load_or_seed();
     let Some(conn) = roster.get(id) else {
@@ -179,7 +187,9 @@ fn discover_with(
     if conn.wire == "cli" {
         return Ok(());
     }
-    run(conn, &model_cache::cache_path())?;
+    if run(conn, &model_cache::cache_path())? == RefreshOutcome::Superseded {
+        return Ok(());
+    }
     if let Err(err) = connections::reproject_if_active(id) {
         tracing::warn!("uncaged: couldn't apply the discovered models: {err}");
     }
@@ -187,12 +197,18 @@ fn discover_with(
 }
 
 /// [`refresh`], then, if it succeeded, clear `conn`'s endpoint's rejections.
-pub(crate) fn refresh_and_clear(conn: &Connection, cache_path: &Path) -> anyhow::Result<()> {
-    refresh(conn, cache_path)?;
+pub(crate) fn refresh_and_clear(
+    conn: &Connection,
+    cache_path: &Path,
+) -> anyhow::Result<RefreshOutcome> {
+    if refresh(conn, cache_path)? == RefreshOutcome::Superseded {
+        return Ok(RefreshOutcome::Superseded);
+    }
     rejections::clear_endpoint(
         cache_path,
         &rejections::endpoint_key(&conn.wire, &conn.base_url),
-    )
+    )?;
+    Ok(RefreshOutcome::Refreshed)
 }
 
 /// Held while connection `id`'s server is asked and its answer recorded in the cache
@@ -207,7 +223,7 @@ fn connection_lock(id: &str, cache_path: &Path) -> Arc<Mutex<()>> {
 }
 
 /// Discover `conn`'s models and record the outcome in the cache at `cache_path`.
-pub(crate) fn refresh(conn: &Connection, cache_path: &Path) -> anyhow::Result<()> {
+pub(crate) fn refresh(conn: &Connection, cache_path: &Path) -> anyhow::Result<RefreshOutcome> {
     refresh_with(conn, cache_path, Limits::DEFAULT)
 }
 
@@ -216,12 +232,46 @@ pub(crate) fn refresh_with(
     conn: &Connection,
     cache_path: &Path,
     limits: Limits,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<RefreshOutcome> {
+    refresh_using(conn, cache_path, || discover_for(conn, limits))
+}
+
+pub(crate) fn refresh_using(
+    conn: &Connection,
+    cache_path: &Path,
+    discover: impl FnOnce() -> anyhow::Result<Found>,
+) -> anyhow::Result<RefreshOutcome> {
     let lock = connection_lock(&conn.id, cache_path);
     let _turn = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let server = model_cache::server_key(&conn.wire, &conn.base_url);
     let now = model_cache::now();
-    match discover_for(conn, limits) {
+    // A save can replace a workspace key while discovery waits for the lock
+    // or the network. Never publish the superseded response (even an error).
+    let is_go = conn.wire == "openai_compatible" && headers::profile(&conn.base_url).is_some();
+    let superseded = || -> anyhow::Result<bool> {
+        if !is_go {
+            return Ok(false);
+        }
+        let roster = connections::read()?;
+        Ok(roster.get(&conn.id).is_none_or(|saved| {
+            saved.base_url != conn.base_url
+                || saved.api_key != conn.api_key
+                || saved.wire != conn.wire
+        }))
+    };
+    if superseded()? {
+        return Ok(RefreshOutcome::Superseded);
+    }
+    let result = discover();
+    // A save must not land between the final credential check and the cache write.
+    // Take the roster lock only after the network call, before the cache lock.
+    let _roster = is_go
+        .then(|| FileLock::acquire(&connections::roster_path()))
+        .transpose()?;
+    if superseded()? {
+        return Ok(RefreshOutcome::Superseded);
+    }
+    match result {
         Ok(found) => {
             model_cache::modify_at(cache_path, |cache| {
                 let router = found.router.unwrap_or_else(|| cache.is_router(&server));
@@ -229,7 +279,7 @@ pub(crate) fn refresh_with(
                 cache.record_success(&conn.id, &server, models, now);
                 cache.set_router(&conn.id, &server, router);
             })?;
-            Ok(())
+            Ok(RefreshOutcome::Refreshed)
         }
         Err(err) => {
             let message = err.to_string();
@@ -263,9 +313,12 @@ pub fn windows_need_loading(preset: &str) -> bool {
 }
 
 pub(crate) fn refresh_windows_at(conn: &Connection, cache_path: &Path) -> anyhow::Result<bool> {
-    if !windows_need_loading(&conn.preset) {
+    if !windows_need_loading(&conn.preset) || headers::profile(&conn.base_url).is_some() {
         return Ok(false);
     }
+    conn.headers
+        .validate(&conn.base_url)
+        .map_err(anyhow::Error::msg)?;
     let lock = connection_lock(&conn.id, cache_path);
     let _turn = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let server = model_cache::server_key(&conn.wire, &conn.base_url);
@@ -317,7 +370,7 @@ pub(crate) fn keep_earlier(found: Found, earlier: Option<&CachedDiscovery>) -> V
 }
 
 /// How discovery authenticates to the connection's server.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 enum Auth<'a> {
     /// Anthropic's `x-api-key`, with its `anthropic-version`.
     Anthropic(Option<&'a str>),
@@ -331,6 +384,7 @@ struct Fetcher<'a> {
     /// The connection's own server; nothing else is asked.
     server: &'a str,
     auth: Auth<'a>,
+    user_agent: Option<&'a str>,
     limits: Limits,
 }
 
@@ -370,6 +424,11 @@ impl Fetcher<'_> {
             Some(timeout) => request.timeout(timeout),
             None => request,
         };
+        let request = if let Some(name) = self.user_agent {
+            request.header(reqwest::header::USER_AGENT, name)
+        } else {
+            request
+        };
         let request = match self.auth {
             Auth::Anthropic(key) => {
                 let request = request.header("anthropic-version", ANTHROPIC_VERSION);
@@ -394,7 +453,13 @@ impl Fetcher<'_> {
         if !status.is_success() {
             return Err(HttpError {
                 status,
-                snippet: snippet(&body),
+                snippet: snippet(&headers::scrub(
+                    &body,
+                    match self.auth {
+                        Auth::Anthropic(key) => key,
+                        Auth::Bearer(key) => headers::credential(self.server, key),
+                    },
+                )),
             }
             .into());
         }
@@ -444,6 +509,7 @@ fn fetcher<'a>(
     let key = conn.api_key.as_deref().filter(|key| !key.trim().is_empty());
     Ok(Fetcher {
         client: client()?,
+        user_agent: None,
         server,
         auth: if conn.wire == "anthropic" {
             Auth::Anthropic(key)
@@ -456,6 +522,14 @@ fn fetcher<'a>(
 
 fn discover_for(conn: &Connection, limits: Limits) -> anyhow::Result<Found> {
     let server = model_cache::server_key(&conn.wire, &conn.base_url);
+    if conn.wire == "openai_compatible" {
+        conn.headers
+            .validate(&conn.base_url)
+            .map_err(anyhow::Error::msg)?;
+        if let Some(profile) = headers::profile(&conn.base_url) {
+            return go_models(fetcher(conn, &server, limits)?, profile).map(Found::complete);
+        }
+    }
     let fetcher = fetcher(conn, &server, limits)?;
     if conn.wire == "anthropic" {
         anthropic_models(&fetcher, endpoint(&server, "/v1/models")?).map(Found::complete)
@@ -469,6 +543,68 @@ fn discover_for(conn: &Connection, limits: Limits) -> anyhow::Result<Found> {
             _ => model_ids(&fetcher).map(Found::complete),
         }
     }
+}
+
+fn go_models<'a>(
+    mut fetcher: Fetcher<'a>,
+    profile: headers::Profile<'a>,
+) -> anyhow::Result<Vec<ModelInfo>> {
+    fetcher.user_agent = Some(profile.user_agent);
+    let body = fetcher.get_json(&Url::parse(profile.models)?)?;
+    let models: Vec<_> = body["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["type"] == "chat")
+        .filter_map(|row| {
+            let id = row["id"].as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let limit = &row["limit"];
+            // Keep fit estimates conservative if the provider also caps input.
+            let context_window = tokens(&limit["context"])
+                .into_iter()
+                .chain(tokens(&limit["input"]))
+                .min();
+            Some(ModelInfo {
+                id: id.to_owned(),
+                context_window,
+                max_output: tokens(&limit["output"]),
+                effort: go_effort(&row["capabilities"]["reasoning"]),
+            })
+        })
+        .collect();
+    anyhow::ensure!(!models.is_empty(), "OpenCode Go returned no chat models");
+    // An ID-only response would wipe every cached limit and effort choice.
+    anyhow::ensure!(
+        models.iter().any(|model| model.context_window.is_some()
+            || model.max_output.is_some()
+            || model.effort.is_some()),
+        "OpenCode Go returned chat models without metadata"
+    );
+    Ok(models)
+}
+
+fn go_effort(reasoning: &Value) -> Option<EffortSpec> {
+    if reasoning["supported"] == false {
+        return Some(EffortSpec::no_levels());
+    }
+    let Some(list) = reasoning["effort"].as_array() else {
+        return (reasoning["toggle"] == true || reasoning["budget"].is_object())
+            .then(EffortSpec::no_levels);
+    };
+    let levels = effort::ordered(&list.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+    let default = &reasoning["default"];
+    let default = default["value"]
+        .as_str()
+        .and_then(effort::normalize)
+        .filter(|level| default["type"] == "effort" && levels.contains(level));
+    Some(EffortSpec {
+        levels: Some(levels),
+        default,
+        ..Default::default()
+    })
 }
 
 /// `path` on `root` (a base URL without a trailing slash).

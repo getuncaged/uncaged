@@ -69,7 +69,7 @@ You type ──▶ Uncaged client ──▶ generate_multi_agent_output
 | Type | `kind` | Covers | Native tools |
 |---|---|---|---|
 | Hosted API | `anthropic` | Claude (your key) | ✅ |
-| OpenAI-compatible | `openai_compatible` | OpenAI, OpenRouter, **Ollama**, **LM Studio**, llama.cpp, vLLM | ✅ |
+| OpenAI-compatible | `openai_compatible` | OpenAI, OpenRouter, OpenCode Go, **Ollama**, **LM Studio**, llama.cpp, vLLM | ✅ |
 | CLI agent (ACP) | `acp` | Claude/Gemini/etc. ACP binaries | ⚠️ experimental, text-only* |
 
 \* An ACP agent runs its own tool loop, so that path surfaces its text but
@@ -81,7 +81,7 @@ models included), use `anthropic` or `openai_compatible`.
 **In the app:** open **Settings → Agents → AI Models → Connect a model**. Pick a
 platform from the grouped gallery — *Use a local agent* (Claude Code / Gemini /
 Codex CLI, driven by your own login), *Run a model locally* (Ollama / LM Studio),
-or *Connect with an API key* (Anthropic, OpenAI, OpenRouter, Google, Groq,
+or *Connect with an API key* (Anthropic, OpenAI, OpenRouter, OpenCode Go, Google, Groq,
 DeepSeek, Mistral, xAI, Together, or any OpenAI-compatible endpoint). Local and
 CLI options connect in one click; API providers just need a key. Keep several
 connected and switch the active one with **Use**; the active model powers Agent
@@ -109,6 +109,33 @@ or edit the file directly:
 **Recommended local model** (agentic coding + reliable tool calls, great on a
 32GB+ Apple Silicon Mac): **Qwen3-Coder-30B-A3B** (MLX 4-bit). Devstral-Small-24B
 and gpt-oss-20b are strong alternatives.
+
+### OpenCode Go and session headers
+
+Select **OpenCode Go** in Settings or option **9** in `uncaged-setup`.
+Enter your Go API key and choose a chat model available to your workspace.
+Uncaged sends `x-opencode-session` automatically at
+`https://opencode.ai/inference/go/openai/v1`, including for Custom connections.
+Model discovery uses the separate Go catalog and your saved key.
+
+For another OpenAI-compatible gateway that requires a session ID, add this
+field to its entry in `~/.uncaged/connections.json` while the app is closed.
+Then reopen Settings and activate or save that connection. For a standalone
+`engine.json`, put the field inside `provider` before launching the app.
+
+```json
+{
+  "headers": {
+    "X-Conversation-ID": "${SESSION_UUID}"
+  }
+}
+```
+
+Replace the header name with your gateway's name. The only supported value is
+the exact placeholder above. Uncaged generates a random UUID for each
+conversation and API base URL. Saved conversations reuse it when reopened.
+Forks and new conversations get fresh IDs. These headers are sent only on
+inference requests. Authorization and other client-managed headers are reserved.
 
 ## Build & run (macOS)
 

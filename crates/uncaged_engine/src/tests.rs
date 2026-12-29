@@ -84,6 +84,7 @@ fn config_serializes_with_expected_tag() {
             effort_style: None,
             model_controls: Default::default(),
             label: Some("lmstudio".into()),
+            headers: Default::default(),
             router: false,
         },
     };
@@ -965,6 +966,7 @@ fn effort_serializes_as_lowercase_and_is_omitted_when_unset() {
         model: "qwen".into(),
         max_tokens: 8192,
         label: None,
+        headers: Default::default(),
         router: false,
         effort_choice: None,
         effort_levels: None,
@@ -1152,6 +1154,182 @@ fn a_note_names_only_what_changed_and_none_when_nothing_did() {
         crate::system_prompt::environment_note(&a, &no_rules).as_deref(),
         Some("[No project rules apply now; earlier ones no longer apply]")
     );
+}
+
+/// [`context_in`], in a shell that is or isn't on a remote host.
+fn context_in_shell(pwd: &str, is_remote: bool) -> api::InputContext {
+    api::InputContext {
+        shell: Some(api::input_context::Shell {
+            name: "bash".into(),
+            is_remote,
+            ..Default::default()
+        }),
+        ..context_in(pwd, "main", "", "")
+    }
+}
+
+const REMOTE_SESSION: &str = "- Remote session: the terminal's shell is already on another host";
+const LEFT_REMOTE: &str = "- The terminal's shell is on the user's own machine";
+const UNKNOWN_HOST: &str = "- It isn't known which host the terminal's shell is on now";
+
+#[tokio::test]
+async fn a_conversation_started_over_ssh_says_so_from_the_first_request() {
+    // #147: the model has to know its commands already run on the host.
+    let mut request = follow_up_request(Vec::new(), "list the tracked files");
+    request.input.as_mut().unwrap().context = Some(context_in_shell("/srv/app", true));
+    let (_, remote) = run_fake_turn(&request, says_done()).await;
+    assert!(
+        remote.system_prompt.contains(REMOTE_SESSION),
+        "{}",
+        remote.system_prompt
+    );
+
+    // Neither a local shell nor an unknown one is described as remote.
+    for context in [
+        context_in_shell("/work/a", false),
+        context_in("/work/a", "main", "", ""),
+    ] {
+        request.input.as_mut().unwrap().context = Some(context);
+        let (_, local) = run_fake_turn(&request, says_done()).await;
+        assert!(
+            !local.system_prompt.contains("- Remote session"),
+            "{}",
+            local.system_prompt
+        );
+    }
+}
+
+#[tokio::test]
+async fn entering_and_leaving_ssh_is_said_in_the_turn_where_it_happens() {
+    let mut history = Vec::new();
+    let mut prompts = Vec::new();
+    let mut turns = Vec::new();
+    // Local, into a host, on to a second one from there, then back.
+    for (pwd, is_remote) in [
+        ("/work/a", false),
+        ("/srv/one", true),
+        ("/srv/two", true),
+        ("/work/a", false),
+    ] {
+        let mut request = follow_up_request(history.clone(), pwd);
+        request.input.as_mut().unwrap().context = Some(context_in_shell(pwd, is_remote));
+        let (actions, sent) = run_fake_turn(&request, says_done()).await;
+        apply_actions(&actions, &mut history);
+        let Some(NeutralMsg::User(turn)) = sent.messages.last() else {
+            panic!("{:#?}", sent.messages);
+        };
+        turns.push(turn.clone());
+        prompts.push(sent.system_prompt);
+    }
+
+    assert!(prompts.iter().all(|prompt| *prompt == prompts[0]));
+    assert!(!prompts[0].contains(REMOTE_SESSION), "{}", prompts[0]);
+    let said = turns
+        .iter()
+        .map(|turn| (turn.contains(REMOTE_SESSION), turn.contains(LEFT_REMOTE)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        said,
+        [(false, false), (true, false), (true, false), (false, true)],
+        "{turns:#?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_host_takes_back_the_remote_session_and_so_does_the_next_local_turn() {
+    let mut history = Vec::new();
+    let mut turns = Vec::new();
+    let unknown = api::InputContext::default();
+    for context in [
+        context_in_shell("/srv/one", true),
+        unknown,
+        context_in_shell("/work/a", false),
+    ] {
+        let mut request = follow_up_request(history.clone(), "go on");
+        request.input.as_mut().unwrap().context = Some(context);
+        let (actions, sent) = run_fake_turn(&request, says_done()).await;
+        apply_actions(&actions, &mut history);
+        assert!(sent.system_prompt.contains(REMOTE_SESSION));
+        let Some(NeutralMsg::User(turn)) = sent.messages.last() else {
+            panic!("{:#?}", sent.messages);
+        };
+        turns.push((turn.contains(UNKNOWN_HOST), turn.contains(LEFT_REMOTE)));
+    }
+    assert_eq!(turns, [(false, false), (true, false), (false, true)]);
+}
+
+#[tokio::test]
+async fn a_result_says_when_the_shell_moved_to_another_host_and_later_requests_repeat_it() {
+    for started_remote in [true, false] {
+        let said = if started_remote {
+            LEFT_REMOTE
+        } else {
+            REMOTE_SESSION
+        };
+        // The user asks, and the agent runs a command.
+        let mut first = follow_up_request(Vec::new(), "run the build");
+        first.input.as_mut().unwrap().context = Some(context_in_shell("/a", started_remote));
+        let call = vec![crate::providers::ProviderEvent::ToolCall {
+            id: "call-1".into(),
+            name: "run_shell_command".into(),
+            input: json!({ "command": "make" }),
+        }];
+        let mut history = Vec::new();
+        let (actions, _) = run_fake_turn(&first, call).await;
+        apply_actions(&actions, &mut history);
+        let call_id = history
+            .iter()
+            .find_map(|message| match &message.message {
+                Some(api::message::Message::ToolCall(call)) => Some(call.tool_call_id.clone()),
+                _ => None,
+            })
+            .expect("the call was recorded");
+
+        // SSH dropped, or connected, before the result came back.
+        let mut second =
+            tool_results_request(history.clone(), vec![shell_result(&call_id, "built")]);
+        second.input.as_mut().unwrap().context = Some(context_in_shell("/a", !started_remote));
+        let (actions, two) = run_fake_turn(&second, says_done()).await;
+        apply_actions(&actions, &mut history);
+        let Some(NeutralMsg::ToolResults(results)) = two.messages.last() else {
+            panic!("{:#?}", two.messages);
+        };
+        assert!(
+            results[0].content.contains("built\n\n[Environment now]"),
+            "{results:#?}"
+        );
+        assert!(results[0].content.contains(said), "{results:#?}");
+
+        // The next turn repeats it word for word, and doesn't say it again.
+        let mut third = follow_up_request(history, "and now?");
+        third.input.as_mut().unwrap().context = Some(context_in_shell("/a", !started_remote));
+        let (_, three) = run_fake_turn(&third, says_done()).await;
+        assert_eq!(three.system_prompt, two.system_prompt);
+        assert_eq!(
+            format!("{:?}", &three.messages[..two.messages.len()]),
+            format!("{:?}", two.messages)
+        );
+        let Some(NeutralMsg::User(turn)) = three.messages.last() else {
+            panic!("{:#?}", three.messages);
+        };
+        assert_eq!(turn, "and now?");
+    }
+}
+
+#[test]
+fn a_result_from_the_same_host_says_nothing_about_it() {
+    let call = [user_query("list files"), shell_call("tc-1", "ls")];
+    for is_remote in [false, true] {
+        let mut history = call.to_vec();
+        if let Some(api::message::Message::UserQuery(query)) = &mut history[0].message {
+            query.context = Some(context_in_shell("/a", is_remote));
+        }
+        let mut request = tool_results_request(history, vec![shell_result("tc-1", "a.txt")]);
+        request.input.as_mut().unwrap().context = Some(context_in_shell("/a", is_remote));
+        let parsed = request_parse::parse(&request);
+        assert_eq!(parsed.moved_to_shell, None);
+        assert!(!format!("{:?}", parsed.messages).contains("[Environment now]"));
+    }
 }
 
 #[test]
@@ -1539,6 +1717,7 @@ fn a_new_tool_result_is_reported_for_recording_once() {
         "m-1",
         &shell_result("tc-1", "a.txt"),
         None,
+        None,
         "req-1",
     ));
     let parsed = request_parse::parse(&tool_results_request(
@@ -1552,7 +1731,7 @@ fn a_new_tool_result_is_reported_for_recording_once() {
 #[test]
 fn a_recorded_tool_result_reads_back_the_same() {
     let input = shell_result("tc-1", "a.txt");
-    let message = wire::tool_call_result_message("m-1", &input, Some("/work"), "req-1");
+    let message = wire::tool_call_result_message("m-1", &input, Some("/work"), None, "req-1");
     let Some(api::message::Message::ToolCallResult(recorded)) = &message.message else {
         panic!("expected a tool call result message: {message:?}");
     };
@@ -1706,6 +1885,7 @@ async fn a_reused_tool_call_id_is_replaced_so_both_results_survive() {
         wire::tool_call_result_message(
             "m-1",
             &shell_result("run_shell_command:1", "a.txt"),
+            None,
             None,
             "req-1",
         ),
