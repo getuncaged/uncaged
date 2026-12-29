@@ -1,6 +1,8 @@
 # Compact long conversations, manually and automatically
 
 > Spec for #149. The implementation plan is in `tech.md` next to this file. Statements about current behavior were checked against `main` @ `233a5494`.
+>
+> Updated for #168 (a model and effort for each conversation) and for the "won't fit" warning from #139 (token limits per model). "The conversation's model" below means the connection and model from #168. Until that lands, it's the one active connection. Automatic compaction needs #168 (31).
 
 ## Summary
 
@@ -118,7 +120,7 @@ Each was considered and deferred. None is needed to meet #149.
 
 ### `/compact`
 
-13. `/compact` compacts the selected conversation using its current connection and model.
+13. `/compact` compacts the selected conversation using the conversation's model, as shown in its footer when the command is sent. A model chosen while it runs applies from the next message.
 14. `/compact <instructions>` does the same with the user's instructions. They add emphasis or detail, and never remove what invariant 9 requires.
 15. It's available where it is today: in an agent conversation, when no running command is under the agent's or user's control. It isn't offered with no conversation.
 16. **While the agent is responding**, `/compact` behaves like any other message sent at that moment: it's queued if the user has queueing on, otherwise it stops the current response first. A response that was stopped is kept in the transcript as it is today.
@@ -134,6 +136,7 @@ Each was considered and deferred. None is needed to meet #149.
 ### `/compact-and`
 
 23. `/compact-and <prompt>` compacts, then sends the prompt using the reduced context. The prompt is sent **exactly once**, and only after compaction succeeds. The one exception is 26.
+23a. **Both halves use the same model.** `/compact-and` is one message, so its prompt goes to the model that did the compacting, even if another is chosen in between: the space was calculated for that one. If that model can't be used any more, or another turn has started meanwhile, the prompt is held (27). A held prompt that the user sends later uses the model shown at that time.
 24. The prompt is visible as queued while compaction runs, with its attachments, and can be edited or removed there.
 25. It's sent before any prompt that was already in the queue, because it belongs to this compaction.
 26. If there was too little history to compact (18), the prompt is sent anyway: the context is already small.
@@ -144,7 +147,7 @@ Each was considered and deferred. None is needed to meet #149.
 
 ### Automatic compaction
 
-31. Automatic compaction is **on by default** and acts only when the effective context window of the current connection and model is known (#139).
+31. Automatic compaction is **on by default** and acts only when the effective context window of the conversation's model is known (#139). It needs #168: with one model for the whole app, choosing a small one in one pane would compact long conversations in the others.
 32. Two global settings control it, next to the other agent settings:
     - **Compact automatically**: on or off. Also in the Command Palette.
     - **Compact at**: 50% to 95% in steps of 5, default **80%**.
@@ -158,7 +161,7 @@ Each was considered and deferred. None is needed to meet #149.
 
     It isn't a share of the full context window. With a 128K window and 32K reserved for output, 80% is reached at about 75K tokens, not 102K.
 34. The reservation is the maximum output actually requested from the provider. Reasoning is part of that output, so it's not reserved a second time.
-35. The check runs before every request to the model: a new user message, and each follow-up after tool results. A single prompt that leads to 100 tool calls can compact between them.
+35. The check runs before every request to the model: a new user message, and each follow-up after tool results. A single prompt that leads to 100 tool calls can compact between them. The check and the summary use the model the turn started with, also when another has been chosen since.
 36. The message or tool results being sent when the check triggers are held, never summarized away, and sent once after compaction.
 37. Uncaged doesn't compact automatically:
     - when the window is unknown,
@@ -169,7 +172,8 @@ Each was considered and deferred. None is needed to meet #149.
 38. **No loops.** At most one attempt is made per request. After an attempt that failed or wasn't worthwhile, there's no new attempt until the conversation has grown noticeably, the model or its limits changed, or the user compacts manually. After a successful one, there's no new attempt until the conversation has grown noticeably from its compacted size, even if it's still over the threshold. Two failures in a row pause automatic compaction for that conversation until one of the last two happens, or Uncaged restarts.
 39. If automatic compaction fails, the held request is sent uncompacted, as it would be today, and a short notice says compaction failed. Automatic compaction never blocks a message. If the user cancels it, the turn is cancelled as well.
 40. When the system prompt and tool definitions alone leave no useful room, compaction can't help. Uncaged doesn't try, and says that the model's window is too small.
-41. **After switching model or connection**, the next request is checked against the new limits. If the history is larger than the new model can read at once, it's summarized in several passes.
+41. **After switching the conversation's model**, its next message is checked against the new limits. If the history is larger than the new model can read at once, it's summarized in several passes. Switching another conversation's model, or the default, never compacts this one.
+41a. **The "won't fit" warning** (#139) holds back a message that would go over the model's space. When automatic compaction can act, a message that is expected to fit after compacting isn't held back: it's sent, and compaction makes room. The warning still appears when the message wouldn't fit even then, and whenever automatic compaction is off or can't act (37, 38). `/compact` and `/compact-and` themselves are never held back for the size of the history.
 42. **With an unknown limit**, a request the provider refuses for its length shows an error that suggests `/compact` and setting the context window. It isn't retried automatically.
 
 ### Showing context usage
@@ -243,7 +247,7 @@ Failure, with a waiting prompt:
 
 ### Privacy
 
-63. The summary request goes only to the connection the conversation is using, which receives this history on every request anyway.
+63. The summary request goes only to the conversation's model, which receives this history on every request anyway. It never goes to the default or to another conversation's model.
 64. Logs and diagnostics contain counts, durations and outcomes only: never prompts, reasoning, summaries, command output, paths or credentials.
 65. The summary is stored with the conversation, on the user's machine, and is deleted with it.
 
@@ -266,7 +270,7 @@ IDs are stable. `tech.md` maps each to its design and tests.
 | AC-9 ◆ | Retained recent turns are identical to what was sent before, apart from reasoning that the provider can no longer accept. |
 | AC-10 ◆ | The system prompt is byte-identical before and after, and a changed environment or project rule is still stated. |
 | AC-11 ◆ | In every request, each tool call has exactly one result and each result has its call, including with 100+ calls over several compactions. |
-| AC-12 ◆ | Retained turns keep the `reasoning_content` they were received with. No reasoning is sent to another connection or model, and none is invented. |
+| AC-12 ◆ | Retained turns keep the `reasoning_content` they were received with. No reasoning is sent to another address or model, and none is invented. |
 | AC-13 ◆ | After a second compaction, the request contains one summary and nothing covered by the first. |
 | AC-14 ◆ | After saving and restoring the conversation, the next request has the same effective history. |
 | AC-15 ◆ | A fork including the compaction sends the compacted history. A fork or rewind to before it sends the full history. |
@@ -280,6 +284,8 @@ IDs are stable. `tech.md` maps each to its design and tests.
 | AC-23 | Usage before and after is shown and marked as estimated. An unknown window shows no percentage. |
 | AC-24 | Logs at every level, for a compaction that succeeds and one that fails, contain none of the conversation's text. |
 | AC-25 | On a CLI agent connection, `/compact` explains why it can't act and changes nothing. |
+| AC-26 ◆ | Changing the model of another conversation, or the default, neither compacts this conversation nor changes where its summary goes. |
+| AC-27 | With automatic compaction able to act, a message that fits after compacting is sent without the "won't fit" warning. |
 
 ## Open questions
 
@@ -299,6 +305,7 @@ Each has a recommended answer, used in the rest of the spec.
 - Limit the size of a single tool result when it's produced.
 - Use provider features where they help: signed compaction for Claude, prompt caching, exact token counts.
 - Choose another model for summaries.
+- Offer "Compact and send" in the "won't fit" warning when automatic compaction is off.
 - Persist queued prompts.
 - Pass `/compact` through to CLI agents that advertise it.
 - Compact and retry after a length error with an unknown limit.
