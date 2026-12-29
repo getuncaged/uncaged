@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use serde_json::{Value, json};
+
 use crate::catalog::{self, CUSTOM_PRESET_ID};
 use crate::config::{AcpEffort, ProviderConfig, UncagedConfig};
 use crate::connections::Connection;
@@ -1695,4 +1697,278 @@ fn go_setup_seeds_the_preset_and_key_changes_supersede_in_flight_discovery() {
     crate::models::refresh_using(roster.active().unwrap(), &cache, || Ok(Default::default()))
         .unwrap();
     assert!(cache.exists());
+}
+
+/// #159 review: discovery runs after a reply, unasked. In a config that's otherwise the
+/// connection's, it only brings the levels up to date.
+#[test]
+fn discovery_keeps_what_was_set_by_hand_in_the_engine_config() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let mut edit = fields(
+        "Claude".into(),
+        String::new(),
+        "claude-new".into(),
+        Some("sk-test".into()),
+        vec![],
+    );
+    edit.effort = Some("max".into());
+    let added = connections::add_configured("anthropic", edit).unwrap();
+    let engine = dir.join("engine.json");
+    let own: Value = serde_json::from_slice(&std::fs::read(&engine).unwrap()).unwrap();
+    let own_tokens = own["provider"]["max_tokens"].as_u64().unwrap();
+
+    let server = crate::model_cache::server_key("anthropic", "");
+    crate::model_cache::modify_at(&crate::model_cache::cache_path(), |cache| {
+        cache.record_success(
+            &added.id,
+            &server,
+            vec![crate::model_cache::ModelInfo {
+                id: "claude-new".into(),
+                effort: Some(crate::model_cache::EffortSpec {
+                    levels: Some(vec!["low".into(), "high".into()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            1,
+        )
+    })
+    .unwrap();
+    let discover = |change: &dyn Fn(&mut Value)| -> (Value, Value) {
+        let mut before = own.clone();
+        change(&mut before["provider"]);
+        std::fs::write(&engine, before.to_string()).unwrap();
+        config::reload();
+        connections::reproject_if_active(&added.id).unwrap();
+        let after = serde_json::from_slice(&std::fs::read(&engine).unwrap()).unwrap();
+        (before, after)
+    };
+
+    // A limit of the user's own, and a key this version doesn't know.
+    let (_, after) = discover(&|provider| {
+        provider["max_tokens"] = json!(20_000);
+        provider["note"] = json!("mine");
+    });
+    assert_eq!(after["provider"]["max_tokens"], 20_000);
+    assert_eq!(after["provider"]["note"], "mine");
+    assert_eq!(after["provider"]["effort_levels"], json!(["low", "high"]));
+    assert_eq!(after["provider"]["effort_choice"], "max");
+    assert_eq!(after["provider"]["effort"], "high");
+    // It's the limit that requests use, so it's the one to count with.
+    let conn = connections::answering_connection().unwrap();
+    assert_eq!(conn.limits_for("claude-new").max_output.tokens, 20_000);
+
+    // An effort of the user's own, in each way it can be written.
+    for change in [
+        (|provider| provider["effort_choice"] = json!("low")) as fn(&mut Value),
+        |provider| {
+            let provider = provider.as_object_mut().unwrap();
+            provider.remove("effort_choice");
+            provider.insert("effort".into(), json!("medium"));
+        },
+        // No effort at all.
+        |provider| {
+            let provider = provider.as_object_mut().unwrap();
+            provider.insert("effort_choice".into(), json!(""));
+            provider.remove("effort");
+        },
+    ] {
+        let (before, after) = discover(&change);
+        assert_eq!(after, before);
+    }
+
+    // A config without any effort takes the connection's.
+    let (_, after) = discover(&|provider| {
+        let provider = provider.as_object_mut().unwrap();
+        for key in ["effort_choice", "effort_levels", "effort"] {
+            provider.remove(key);
+        }
+    });
+    assert_eq!(after["provider"]["effort_choice"], "max");
+    assert_eq!(after["provider"]["effort"], "high");
+    let conn = connections::answering_connection().unwrap();
+    let limit = conn.limits_for("claude-new").max_output;
+    assert_eq!(u64::from(limit.tokens), own_tokens);
+    assert!(conn.model_limits.is_empty());
+}
+
+/// A connection to Claude, whose model was reported to decide how much it thinks, at
+/// `effort`. Returns its id with its `engine.json`, as written and parsed.
+fn adaptive_claude(dir: &std::path::Path, effort: Option<&str>) -> (String, PathBuf, Value) {
+    let mut edit = fields(
+        "Claude".into(),
+        String::new(),
+        "claude-new".into(),
+        Some("sk-test".into()),
+        vec![],
+    );
+    edit.effort = effort.map(str::to_string);
+    let added = connections::add_configured("anthropic", edit).unwrap();
+    let server = crate::model_cache::server_key("anthropic", "");
+    crate::model_cache::modify_at(&crate::model_cache::cache_path(), |cache| {
+        cache.record_success(
+            &added.id,
+            &server,
+            vec![crate::model_cache::ModelInfo {
+                id: "claude-new".into(),
+                effort: Some(crate::model_cache::EffortSpec {
+                    levels: Some(vec!["low".into(), "high".into()]),
+                    thinking: Some(crate::claude_thinking::ThinkingCaps {
+                        types: vec!["adaptive".into()],
+                        takes_effort: true,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            1,
+        )
+    })
+    .unwrap();
+    connections::reproject_if_active(&added.id).unwrap();
+    let engine = dir.join("engine.json");
+    let config = serde_json::from_slice(&std::fs::read(&engine).unwrap()).unwrap();
+    (added.id, engine, config)
+}
+
+/// #165 review: thinking raises the output limit, so the space the ring reserves has to
+/// follow the effort requests use, not the saved one.
+#[test]
+fn the_answering_connection_reserves_output_for_the_effort_in_the_engine_config() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    for (saved, change, reserved) in [
+        (Some("high"), (|_| {}) as fn(&mut Value), 32_000),
+        (None, |_| {}, 8192),
+        (
+            None,
+            |provider| provider["effort_choice"] = json!("high"),
+            32_000,
+        ),
+        (
+            Some("high"),
+            |provider| {
+                provider["effort_choice"] = json!("");
+                provider.as_object_mut().unwrap().remove("effort");
+            },
+            8192,
+        ),
+        (
+            Some("high"),
+            |provider| provider["effort_levels"] = json!([]),
+            8192,
+        ),
+        (
+            Some("high"),
+            |provider| provider["effort_style"] = json!("never"),
+            8192,
+        ),
+        (
+            Some("high"),
+            |provider| provider["model_controls"] = json!({"effort": "dont_send"}),
+            8192,
+        ),
+    ] {
+        let dir = isolate();
+        let (_, engine, mut config) = adaptive_claude(&dir, saved);
+        change(&mut config["provider"]);
+        std::fs::write(&engine, config.to_string()).unwrap();
+        config::reload();
+        let conn = connections::answering_connection().unwrap();
+        let limits = conn.limits_for("claude-new");
+        assert_eq!(limits.max_output.tokens, reserved, "{config}");
+    }
+}
+
+/// #165 review: `""` is no choice, so the level next to it is the one that's sent.
+#[test]
+fn discovery_keeps_a_level_next_to_an_empty_choice() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let (id, engine, mut config) = adaptive_claude(&dir, None);
+    config["provider"]["effort_choice"] = json!(" ");
+    config["provider"]["effort"] = json!("high");
+    config["provider"]["effort_levels"] = json!(["low", "medium", "high"]);
+    let edited = config.to_string();
+    std::fs::write(&engine, &edited).unwrap();
+    connections::reproject_if_active(&id).unwrap();
+    assert_eq!(std::fs::read_to_string(&engine).unwrap(), edited);
+}
+
+/// #165 review: an edit made while the app runs applies after discovery, also when
+/// discovery has nothing to write.
+#[test]
+fn discovery_loads_an_edited_engine_config() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let (id, engine, mut config) = adaptive_claude(&dir, None);
+    config["provider"]["max_tokens"] = json!(20_000);
+    let edited = config.to_string();
+    std::fs::write(&engine, &edited).unwrap();
+    connections::reproject_if_active(&id).unwrap();
+    assert_eq!(std::fs::read_to_string(&engine).unwrap(), edited);
+    let Some(ProviderConfig::Anthropic { max_tokens, .. }) =
+        config::active().map(|config| config.provider)
+    else {
+        panic!("not an Anthropic config");
+    };
+    assert_eq!(max_tokens, 20_000);
+}
+
+/// #165 review: the setup script writes no effort. Taking the connection's level without
+/// its **Don't send** or **Never send** would send what the user turned off.
+#[test]
+fn a_config_that_takes_the_connections_effort_also_takes_how_its_sent() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let script = |more: &str| {
+        format!(
+            r#"{{"enabled":true,"provider":{{"kind":"openai_compatible","base_url":"https://api.openai.com/v1","api_key":"sk-test","model":"gpt-4o"{more}}}}}"#
+        )
+    };
+    let refreshes: [fn(&str); 2] = [
+        |id| connections::reproject_if_active(id).unwrap(),
+        |_| connections::refresh_projection().unwrap(),
+    ];
+    for refresh in refreshes {
+        let dir = isolate();
+        let engine = dir.join("engine.json");
+        let mut edit = fields(
+            "OpenAI".into(),
+            "https://api.openai.com/v1".into(),
+            "gpt-4o".into(),
+            Some("sk-test".into()),
+            vec![],
+        );
+        edit.effort = Some("high".into());
+        edit.effort_style = Some(EffortStyle::Never);
+        let added = connections::add_configured("openai", edit).unwrap();
+        connections::set_model_control(
+            &added.id,
+            "gpt-4o",
+            crate::effort::Subject::Effort,
+            crate::effort::Control::DontSend,
+        )
+        .unwrap();
+        let after = |config: String| -> Value {
+            std::fs::write(&engine, config).unwrap();
+            refresh(&added.id);
+            serde_json::from_slice(&std::fs::read(&engine).unwrap()).unwrap()
+        };
+
+        let filled = after(script(""));
+        assert_eq!(filled["provider"]["effort_choice"], "high");
+        assert_eq!(filled["provider"]["effort_style"], "never");
+        assert_eq!(filled["provider"]["model_controls"]["effort"], "dont_send");
+        // What the file says itself is kept, each control on its own.
+        let own = after(script(
+            r#","effort_style":"reasoning","model_controls":{"replay":"dont_send"}"#,
+        ));
+        assert_eq!(own["provider"]["effort_style"], "reasoning");
+        assert_eq!(
+            own["provider"]["model_controls"],
+            json!({"effort": "dont_send", "replay": "dont_send"})
+        );
+        let own = after(script(r#","model_controls":{"effort":"auto"}"#));
+        assert_eq!(own["provider"]["model_controls"], json!({"effort": "auto"}));
+    }
 }

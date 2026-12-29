@@ -94,6 +94,19 @@ impl ContextUsage {
         rows
     }
 
+    /// What to do when the numbers don't say how much space is left, or why there is none.
+    fn advice(&self) -> Option<&'static str> {
+        match self.usable_input {
+            None => Some("Set this model's context window to see how much space is left."),
+            Some(0) => Some(
+                "The space reserved for output, with a safety margin, takes the whole context \
+                 window. Set a larger window if the model has one. Lowering the maximum output \
+                 or the effort may also help.",
+            ),
+            Some(_) => None,
+        }
+    }
+
     /// The widths of the bar's parts in `width`: the conversation, what's left for it
     /// (`None` when it's full) and the reply.
     fn bar_parts(&self, width: f32) -> Option<(f32, Option<f32>, f32)> {
@@ -111,7 +124,7 @@ impl ContextUsage {
         Some((conversation, Some(input - conversation), reply))
     }
 
-    /// What the ring opens. `set_window_button` is offered while the window isn't known.
+    /// What the ring opens. `set_window_button` is offered with [`Self::advice`].
     pub fn render_details(
         &self,
         set_window_button: &ViewHandle<ActionButton>,
@@ -183,15 +196,8 @@ impl ContextUsage {
                 text(value, main_color).finish(),
             ));
         }
-        if self.usable_input.is_none() {
-            column.add_child(
-                text(
-                    "Set this model's context window to see how much space is left.".to_string(),
-                    sub_color,
-                )
-                .soft_wrap(true)
-                .finish(),
-            );
+        if let Some(advice) = self.advice() {
+            column.add_child(text(advice.to_string(), sub_color).soft_wrap(true).finish());
             column.add_child(
                 Flex::row()
                     .with_child(ChildView::new(set_window_button).finish())

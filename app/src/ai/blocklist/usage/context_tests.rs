@@ -62,6 +62,16 @@ fn the_details_show_only_whats_known() {
     assert_eq!(rows(unknown), ["Conversation (estimated): ~58,000"]);
 }
 
+#[test]
+fn the_details_say_why_there_is_no_space() {
+    let advice = |usable| usage(1, usable).advice().unwrap_or_default();
+    assert!(advice(Some(0)).starts_with("The space reserved for output"));
+    assert!(advice(None).starts_with("Set this model's context window"));
+    // A conversation that has filled the space isn't that.
+    assert_eq!(usage(97_000, Some(93_440)).advice(), None);
+    assert_eq!(advice(Some(1)), "");
+}
+
 struct Details {
     usage: ContextUsage,
     button: ViewHandle<ActionButton>,
