@@ -1010,6 +1010,13 @@ impl AppContext {
         invalidations
     }
 
+    /// The views of a window that are due to be drawn again. For a test's own
+    /// [`Self::on_window_invalidated`], in place of drawing them.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn take_updated_views(&mut self, window_id: WindowId) -> HashSet<EntityId> {
+        self.take_all_invalidations_for_window(window_id).updated
+    }
+
     fn invalidate_all_views_for_window(&mut self, window_id: WindowId) {
         let Some(window) = self.windows.get(&window_id) else {
             return;
