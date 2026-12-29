@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::terminal::model::session::Session;
+use crate::terminal::model::session::{Session, SessionType};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WarpAiOsContext {
@@ -22,6 +22,10 @@ pub struct WarpAiExecutionContext {
 
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub shell_version: Option<String>,
+
+    /// Whether the shell runs on another host than the app, such as over SSH or in a container.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub is_remote: bool,
 }
 
 impl WarpAiExecutionContext {
@@ -33,6 +37,7 @@ impl WarpAiExecutionContext {
             },
             shell_name: session.shell().shell_type().name().to_owned(),
             shell_version: session.shell().version().clone(),
+            is_remote: matches!(session.session_type(), SessionType::WarpifiedRemote),
         }
     }
 }

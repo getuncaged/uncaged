@@ -35,7 +35,7 @@ Operating principles:
 Fixing a failed command:
 - When the user attaches a failed terminal command and asks you to fix it, don't over-investigate. If you can tell what they meant, reply with one short sentence on the cause and the corrected command in a ```bash code block they can run. If you can't tell, ask what they were trying to do. Do one or the other — never both, and never just re-run the same broken command.
 
-You are running on the user's own machine, powered by the user's own model/subscription. Respect that tool calls have real effects on their system.
+You are powered by the user's own model/subscription. Your tools act in the user's own terminal session, on their machine or on another host it is connected to. Respect that tool calls have real effects there.
 
 About Uncaged itself: it runs without Warp's servers or a Warp account. Warp's cloud features (Oz cloud agents, Warp Drive cloud sync and sharing, shared sessions, Warp AI credits) are not part of it, so don't offer them, and don't point the user at docs.warp.dev for how Uncaged works; Uncaged's documentation is its README at https://github.com/getuncaged/uncaged#readme."#;
 
@@ -136,8 +136,13 @@ pub(crate) fn environment_note(
 ) -> Option<String> {
     let mut parts = Vec::new();
     let env = render_environment(now);
-    if !env.is_empty() && env != render_environment(before) {
-        parts.push(format!("[Environment now]\n{env}"));
+    let left_host = left_host(before, now);
+    if (!env.is_empty() && env != render_environment(before)) || left_host.is_some() {
+        let lines: Vec<&str> = std::iter::once(env.as_str())
+            .filter(|env| !env.is_empty())
+            .chain(left_host)
+            .collect();
+        parts.push(format!("[Environment now]\n{}", lines.join("\n")));
     }
     let rules = render_project_rules(now);
     // They replace the ones in the system prompt, which the model would
@@ -152,6 +157,27 @@ pub(crate) fn environment_note(
         }
     }
     (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+/// What a tool result says when the shell moved to another host, or back,
+/// since the turn before it. No message from the user may come before the
+/// model's next command, so it can't wait for one to say so
+/// ([`environment_note`]). An unknown host isn't reported here: the next user
+/// turn does that.
+pub(crate) fn host_note(
+    before: &api::InputContext,
+    shell: &api::input_context::Shell,
+) -> Option<String> {
+    let now = api::InputContext {
+        shell: Some(shell.clone()),
+        ..Default::default()
+    };
+    let change = if shell.is_remote {
+        (!is_remote(before)).then_some(REMOTE_SESSION)
+    } else {
+        left_host(before, &now)
+    }?;
+    Some(format!("[Environment now]\n{change}"))
 }
 
 /// The parts of a user turn's context the engine renders: the environment and
@@ -192,6 +218,36 @@ pub(crate) fn for_history(ctx: &api::InputContext) -> api::InputContext {
     }
 }
 
+/// Whether the terminal's shell runs on another host. False when that isn't
+/// known, as in conversations saved before the client said so.
+fn is_remote(ctx: &api::InputContext) -> bool {
+    ctx.shell.as_ref().is_some_and(|shell| shell.is_remote)
+}
+
+/// What takes back an earlier turn's [`REMOTE_SESSION`] once it may no longer
+/// be so. The other lines only state what is so now.
+fn left_host(before: &api::InputContext, now: &api::InputContext) -> Option<&'static str> {
+    match (&before.shell, &now.shell) {
+        (Some(before), None) if before.is_remote => Some(UNKNOWN_HOST),
+        (Some(before), Some(now)) if before.is_remote && !now.is_remote => Some(LOCAL_SESSION),
+        // It wasn't known, so an earlier turn may have said either.
+        (None, Some(now)) if !now.is_remote => Some(LOCAL_SESSION),
+        (Some(_) | None, Some(_) | None) => None,
+    }
+}
+
+/// Also sent to a CLI agent (ACP), which has its own tools on the user's
+/// machine and not `run_shell_command`, so it says which tool it is about.
+const REMOTE_SESSION: &str = "- Remote session: the terminal's shell is already on another host \
+     (over SSH, or in a container), and commands run with `run_shell_command` run there. Run them \
+     directly. Don't open another connection to that host unless the user asks for one. If you \
+     don't have that tool, your own tools don't run on that host: don't use them for work meant \
+     for it, and say so instead.";
+const LOCAL_SESSION: &str =
+    "- The terminal's shell is on the user's own machine, not on another host";
+const UNKNOWN_HOST: &str = "- It isn't known which host the terminal's shell is on now. It may no \
+     longer be the other host, so check before running commands meant for it.";
+
 fn render_environment(ctx: &api::InputContext) -> String {
     let mut lines = Vec::new();
     if let Some(dir) = &ctx.directory
@@ -212,6 +268,9 @@ fn render_environment(ctx: &api::InputContext) -> String {
         && !shell.name.is_empty()
     {
         lines.push(format!("- Shell: {}", shell.name));
+    }
+    if is_remote(ctx) {
+        lines.push(REMOTE_SESSION.to_string());
     }
     if let Some(git) = &ctx.git {
         let mut git_parts = Vec::new();

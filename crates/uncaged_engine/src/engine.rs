@@ -124,6 +124,7 @@ pub(crate) fn run_turn_with(
     let conversation_id = parsed.conversation_id.clone();
     let call_tasks = parsed.call_tasks;
     let new_tool_results = parsed.new_tool_results;
+    let moved_to_shell = parsed.moved_to_shell;
     let directory = parsed.working_directory.clone();
 
     tokio::spawn(async move {
@@ -135,6 +136,7 @@ pub(crate) fn run_turn_with(
             target_task_id,
             TurnTasks {
                 new_tool_results,
+                moved_to_shell,
                 directory,
                 call_tasks,
                 echo_queries,
@@ -152,6 +154,9 @@ pub(crate) fn run_turn_with(
 /// Which tasks a turn's messages go to.
 struct TurnTasks {
     new_tool_results: Vec<api::request::input::ToolCallResult>,
+    /// The shell saved with the last of them, if that result says it moved to
+    /// another host or back.
+    moved_to_shell: Option<api::input_context::Shell>,
     /// The terminal's working directory, saved with the results.
     directory: Option<String>,
     /// The task each tool call is in, by tool-call id.
@@ -386,6 +391,7 @@ async fn drive(
     let run_id = request_parse::new_id();
     let TurnTasks {
         new_tool_results,
+        moved_to_shell,
         directory,
         call_tasks,
         echo_queries,
@@ -412,8 +418,12 @@ async fn drive(
     //     can't be left open by a stream cut off in between.
     let mut actions: Vec<_> = new_tool_results
         .iter()
-        .map(|result| {
+        .enumerate()
+        .map(|(at, result)| {
             let message_id = request_parse::new_id();
+            let shell = moved_to_shell
+                .clone()
+                .filter(|_| at + 1 == new_tool_results.len());
             let task_id = call_tasks
                 .get(&result.tool_call_id)
                 .unwrap_or(&root_task_id);
@@ -423,6 +433,7 @@ async fn drive(
                     &message_id,
                     result,
                     directory.as_deref(),
+                    shell,
                     &request_id,
                 ),
             )

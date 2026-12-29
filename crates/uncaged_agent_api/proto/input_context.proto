@@ -48,6 +48,11 @@ message InputContext {
   message Shell {
     string name = 1;
     string version = 2;
+
+    // Uncaged: whether the shell runs on another host than the app, such as over
+    // SSH or in a container. The number is far from the upstream ones, so a
+    // field added there can't clash with it.
+    bool is_remote = 1000;
   }
 
   // Information about the user's operating system.

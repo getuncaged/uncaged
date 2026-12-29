@@ -512,6 +512,11 @@ pub mod input_context {
         pub name: ::prost::alloc::string::String,
         #[prost(string, tag = "2")]
         pub version: ::prost::alloc::string::String,
+        /// Uncaged: whether the shell runs on another host than the app, such as over
+        /// SSH or in a container. The number is far from the upstream ones, so a
+        /// field added there can't clash with it.
+        #[prost(bool, tag = "1000")]
+        pub is_remote: bool,
     }
     /// Information about the user's operating system.
     #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
