@@ -547,6 +547,7 @@ where
     }
 
     /// Whether the menu is open.
+    #[cfg(test)]
     pub fn is_expanded(&self) -> bool {
         self.is_expanded
     }

@@ -2434,13 +2434,6 @@ impl View for CustomEndpointModal {
             }
         }
 
-        let dropdowns = [
-            self.effort_dropdown.clone(),
-            self.effort_style_dropdown.clone(),
-            self.inspect_dropdown.clone(),
-            self.effort_control_dropdown.clone(),
-            self.reasoning_control_dropdown.clone(),
-        ];
         let fields = ClippedScrollable::vertical(
             self.scroll_state.clone(),
             Container::new(column.finish())
@@ -2454,11 +2447,6 @@ impl View for CustomEndpointModal {
         .with_overlayed_scrollbar()
         .with_padding_start(0.)
         .with_padding_end(4.)
-        .with_wheel_blocked_while(move |app| {
-            dropdowns
-                .iter()
-                .any(|dropdown| dropdown.as_ref(app).is_expanded())
-        })
         .finish();
 
         // What stays in view under the fields: why the limits keep Save off, and the

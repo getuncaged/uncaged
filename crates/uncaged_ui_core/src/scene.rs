@@ -19,8 +19,9 @@ pub struct Scene {
     scale_factor: f32,
     rendering_config: rendering::Config,
     active_layer_index_stack: Vec1<ZIndex>,
-    layers: Vec1<Layer>,
-    overlay_layers: Vec<Layer>,
+    // Group zero is the window. Each overlay starts a new group above all
+    // earlier groups, including layers its parent paints later in the frame.
+    layer_groups: Vec1<Vec1<Layer>>,
     #[cfg(debug_assertions)]
     /// Custom panic location, set with [`Scene::set_location_for_panic_logging`]
     panic_location: Option<&'static std::panic::Location<'static>>,
@@ -369,17 +370,16 @@ impl CornerRadius {
     }
 }
 
+/// Ordered by overlay creation, then by paint order within that group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-/// Newtype to encapsulate a Z index, which actually represents a layer index in the list of layers
-pub enum ZIndex {
-    Normal(usize),
-    Overlay(usize),
+pub struct ZIndex {
+    group: usize,
+    layer: usize,
 }
 
 impl ZIndex {
-    #[cfg(test)]
-    pub fn new(layer: usize) -> Self {
-        ZIndex::Normal(layer)
+    pub(crate) fn new(layer: usize) -> Self {
+        Self { group: 0, layer }
     }
 }
 
@@ -388,9 +388,8 @@ impl Scene {
         Self {
             scale_factor,
             rendering_config,
-            active_layer_index_stack: vec1![ZIndex::Normal(0)],
-            layers: vec1![Layer::default()],
-            overlay_layers: Vec::new(),
+            active_layer_index_stack: vec1![ZIndex::new(0)],
+            layer_groups: vec1![vec1![Layer::default()]],
             #[cfg(debug_assertions)]
             panic_location: None,
         }
@@ -407,10 +406,8 @@ impl Scene {
     }
 
     fn active_layer(&mut self) -> &mut Layer {
-        match *self.active_layer_index_stack.last() {
-            ZIndex::Normal(index) => &mut self.layers[index],
-            ZIndex::Overlay(index) => &mut self.overlay_layers[index],
-        }
+        let ZIndex { group, layer } = self.z_index();
+        &mut self.layer_groups[group][layer]
     }
 
     pub fn is_covered(&self, position: Point) -> bool {
@@ -418,21 +415,15 @@ impl Scene {
         let point = [position.x().into(), position.y().into()];
         let predicate = |l: &Layer| !l.click_through && l.hit_map.locate_at_point(&point).is_some();
 
-        match position.z_index() {
-            ZIndex::Normal(index) => self
-                .layers
-                .get((index + 1)..)
-                .into_iter()
-                .flatten()
-                .chain(self.overlay_layers.iter())
-                .any(predicate),
-            ZIndex::Overlay(index) => self
-                .overlay_layers
-                .get((index + 1)..)
-                .into_iter()
-                .flatten()
-                .any(predicate),
-        }
+        let ZIndex { group, layer } = position.z_index();
+        let Some(current) = self.layer_groups.get(group) else {
+            return false;
+        };
+        current
+            .iter()
+            .skip(layer + 1)
+            .chain(self.layer_groups[group + 1..].iter().flatten())
+            .any(predicate)
     }
 
     // Compute the intersection between the bound of the element and the clip bound
@@ -443,10 +434,11 @@ impl Scene {
         // This appears to be fairly common, based on adding sentry reporting to it, however it
         // doesn't seem to dramatically impact app usage. Perhaps it's something that happens on
         // a view teardown frame?
-        let maybe_layer = match origin.z_index() {
-            ZIndex::Normal(index) => self.layers.get(index),
-            ZIndex::Overlay(index) => self.overlay_layers.get(index),
-        };
+        let ZIndex { group, layer } = origin.z_index();
+        let maybe_layer = self
+            .layer_groups
+            .get(group)
+            .and_then(|layers| layers.get(layer));
         let maybe_bounds = maybe_layer.and_then(|layer| layer.clip_bounds);
 
         let input_rect = RectF::new(origin.xy(), size);
@@ -461,28 +453,32 @@ impl Scene {
         *self.active_layer_index_stack.last()
     }
 
-    /// Get the maximum Z-Index in the active layer stack (whether Normal or Overlay).
+    /// Include the active group's child layers, but let nested overlays
+    /// cover their parent's event handlers and scrollables.
     pub fn max_active_z_index(&self) -> ZIndex {
-        match self.active_layer_index_stack.last() {
-            ZIndex::Normal(_) => ZIndex::Normal(self.layers.len() - 1),
-            // Safety: If the active layer is an overlay layer, then there must be at least one
-            // overlay layer, so subtracting one from the length is valid.
-            ZIndex::Overlay(_) => ZIndex::Overlay(self.overlay_layers.len() - 1),
+        let group = self.z_index().group;
+        ZIndex {
+            group,
+            layer: self.layer_groups[group].len() - 1,
         }
     }
 
     pub fn start_layer(&mut self, bounds: ClipBounds) {
         let layer = self.create_layer(bounds);
 
-        match *self.active_layer_index_stack.last() {
-            ZIndex::Normal(_) => self.push_normal_layer(layer),
-            ZIndex::Overlay(_) => self.push_overlay_layer(layer),
-        }
+        let group = self.z_index().group;
+        self.layer_groups[group].push(layer);
+        self.active_layer_index_stack
+            .push(self.max_active_z_index());
     }
 
     pub(crate) fn start_overlay_layer(&mut self, bounds: ClipBounds) {
         let layer = self.create_layer(bounds);
-        self.push_overlay_layer(layer);
+        self.active_layer_index_stack.push(ZIndex {
+            group: self.layer_groups.len(),
+            layer: 0,
+        });
+        self.layer_groups.push(vec1![layer]);
     }
 
     fn create_layer(&mut self, bounds: ClipBounds) -> Layer {
@@ -509,18 +505,6 @@ impl Scene {
             clip_bounds,
             ..Default::default()
         }
-    }
-
-    fn push_normal_layer(&mut self, layer: Layer) {
-        self.active_layer_index_stack
-            .push(ZIndex::Normal(self.layers.len()));
-        self.layers.push(layer);
-    }
-
-    fn push_overlay_layer(&mut self, layer: Layer) {
-        self.active_layer_index_stack
-            .push(ZIndex::Overlay(self.overlay_layers.len()));
-        self.overlay_layers.push(layer);
     }
 
     pub fn set_active_layer_click_through(&mut self) {
@@ -671,13 +655,13 @@ impl Scene {
 
     /// Get an iterator over all layers in order, from bottom to top
     pub fn layers(&self) -> impl Iterator<Item = &Layer> {
-        self.layers.iter().chain(self.overlay_layers.iter())
+        self.layer_groups.iter().flatten()
     }
 
     /// Get the total number of layers
     #[cfg(test)]
     pub fn layer_count(&self) -> usize {
-        self.layers.len() + self.overlay_layers.len()
+        self.layers().count()
     }
 
     pub fn scale_factor(&self) -> f32 {
