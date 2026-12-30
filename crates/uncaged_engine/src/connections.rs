@@ -12,14 +12,14 @@
 //! before. Nothing here talks to the network; keys stay on the user's machine.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::catalog::{Preset, Wire};
 use crate::config::{AcpEffort, ProviderConfig, UncagedConfig};
-use crate::effort::{Control, EffortInputs, EffortState, ModelControls, Subject};
+use crate::effort::{Control, EffortInputs, EffortState, ModelControls, RequestEffort, Subject};
 use crate::effort_style::EffortStyle;
 use crate::limits::{Limit, LimitSource, ModelLimits, TokenLimits};
 use crate::model_cache::{DiscoveredEffort, ModelCache};
@@ -899,30 +899,172 @@ fn runs(config: &UncagedConfig, conn: &Connection) -> bool {
 }
 
 /// The active connection, if it's the one that answers: not when the engine runs a
-/// provider set up by hand, by a script or by `UNCAGED_PROVIDER`.
+/// provider set up by hand, by a script or by `UNCAGED_PROVIDER`. Its output limit and
+/// effort are the ones requests use, which can be set by hand in `engine.json`.
 pub fn answering_connection() -> Option<Connection> {
     let config = config::active()?;
     let roster = load_or_seed();
-    roster.active().filter(|conn| runs(&config, conn)).cloned()
+    let mut conn = roster
+        .active()
+        .filter(|conn| runs(&config, conn))
+        .cloned()?;
+    let model = conn.model.trim().to_string();
+    if let Some(RequestEffort { choice, levels }) = request_effort(&config.provider) {
+        // Without levels nothing is sent; a connection would look for them elsewhere.
+        conn.effort = choice.filter(|_| !levels.is_empty());
+        conn.effort_levels = levels;
+    }
+    match config.provider {
+        ProviderConfig::Anthropic {
+            max_tokens,
+            effort_style,
+            model_controls,
+            ..
+        }
+        | ProviderConfig::OpenAiCompatible {
+            max_tokens,
+            effort_style,
+            model_controls,
+            ..
+        } => {
+            if conn.configured_max_output(&model).tokens != max_tokens {
+                let limits = conn.model_limits.entry(model.clone()).or_default();
+                limits.max_output = Some(max_tokens);
+            }
+            conn.effort_style = effort_style;
+            conn.model_controls.insert(model, model_controls);
+        }
+        ProviderConfig::Acp { .. } => {}
+    }
+    Some(conn)
 }
 
-/// Re-project connection `id` into `engine.json` if it's the active one, after
-/// discovery changed what its model supports. Leaves a config that isn't the
-/// connection's alone: discovery also runs unasked, and mustn't undo a switch made
-/// by hand or by a script. Nor does it turn the engine off, which projecting an
-/// unusable connection does: one seeded from a config for a server that takes no key
-/// still answers. Reads the roster under its lock but never writes it.
+/// The effort an HTTP provider's requests ask for; `None` for a CLI agent.
+fn request_effort(provider: &ProviderConfig) -> Option<RequestEffort> {
+    match provider {
+        ProviderConfig::Anthropic {
+            effort_choice,
+            effort_levels,
+            effort,
+            ..
+        }
+        | ProviderConfig::OpenAiCompatible {
+            effort_choice,
+            effort_levels,
+            effort,
+            ..
+        } => Some(RequestEffort::from_config(
+            effort_choice.as_deref(),
+            effort.as_deref(),
+            effort_levels.as_deref(),
+        )),
+        ProviderConfig::Acp { .. } => None,
+    }
+}
+
+/// Update the effort levels in `engine.json` after discovery changed what connection
+/// `id`'s model supports, if it's the active one. Nothing else in the file comes from
+/// discovery, which also runs unasked, so nothing else is touched: not a switch made by
+/// hand or by a script, nor an output limit or effort choice set by hand. Nor does it
+/// turn the engine off, which projecting an unusable connection does: one seeded from a
+/// config for a server that takes no key still answers. Reads the roster under its lock
+/// but never writes it.
 pub(crate) fn reproject_if_active(id: &str) -> anyhow::Result<()> {
     let _lock = crate::fsutil::FileLock::acquire(&roster_path())?;
     let roster = read()?;
-    let is_projected = roster
+    let path = config::config_path();
+    // Read once: a script can replace the file at any moment, and doesn't take the lock.
+    let Ok(contents) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let Ok(config) = serde_json::from_str::<UncagedConfig>(&contents) else {
+        return Ok(());
+    };
+    let Some(conn) = roster
         .active()
-        .filter(|conn| conn.id == id && conn.usable())
-        .zip(config::read_persisted())
-        .is_some_and(|(conn, config)| runs(&config, conn));
-    if is_projected {
-        project(&roster)?;
+        .filter(|conn| conn.id == id && conn.usable() && runs(&config, conn))
+    else {
+        return Ok(());
+    };
+    let mut file: Value = serde_json::from_str(&contents)?;
+    let saved = conn.to_provider();
+    let projected = serde_json::to_value(&saved)?;
+    let (Some(current), Some(wanted), Some(provider), Some(projected)) = (
+        request_effort(&config.provider),
+        request_effort(&saved),
+        file.get_mut("provider").and_then(Value::as_object_mut),
+        projected.as_object(),
+    ) else {
+        return Ok(());
+    };
+    let is_untouched = !has_effort(provider) || current.choice == wanted.choice;
+    if is_untouched && set_effort_fields(provider, projected) {
+        return write_config_file(&path, &file);
     }
+    // The file can have been edited since it was loaded.
+    config::reload();
+    Ok(())
+}
+
+/// The fields of a provider config that say how much effort to ask for. Discovery can
+/// change them, as the levels are the model's.
+const EFFORT_KEYS: [&str; 3] = ["effort_choice", "effort_levels", "effort"];
+
+fn is_http(provider: &Map<String, Value>) -> bool {
+    matches!(
+        provider.get("kind").and_then(Value::as_str),
+        Some("anthropic" | "openai_compatible")
+    )
+}
+
+fn has_effort(provider: &Map<String, Value>) -> bool {
+    EFFORT_KEYS.iter().any(|key| provider.contains_key(*key))
+}
+
+/// Give `provider` the effort fields of `projected`. One without any also gets how the
+/// connection sends effort, or whether it does, unless it says so itself: a level alone
+/// would be sent to a model that's set not to get one. Returns whether that changed it.
+fn set_effort_fields(provider: &mut Map<String, Value>, projected: &Map<String, Value>) -> bool {
+    let mut changed = false;
+    if !has_effort(provider) {
+        for key in ["effort_style", "model_controls"] {
+            let Some(value) = projected.get(key) else {
+                continue;
+            };
+            let Some(own) = provider.get_mut(key) else {
+                provider.insert(key.to_string(), value.clone());
+                changed = true;
+                continue;
+            };
+            // Each control stands alone: setting one says nothing about the other.
+            if let Some((own, controls)) = own.as_object_mut().zip(value.as_object()) {
+                for (control, value) in controls {
+                    if !own.contains_key(control) {
+                        own.insert(control.clone(), value.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    for key in EFFORT_KEYS {
+        if provider.get(key) == projected.get(key) {
+            continue;
+        }
+        changed = true;
+        match projected.get(key) {
+            Some(value) => provider.insert(key.to_string(), value.clone()),
+            None => provider.remove(key),
+        };
+    }
+    changed
+}
+
+/// Write `engine.json` with the keys this version doesn't model, which
+/// [`config::save`] would drop.
+fn write_config_file(path: &Path, file: &Value) -> anyhow::Result<()> {
+    crate::fsutil::write_private_atomic(path, serde_json::to_string_pretty(file)?.as_bytes())?;
+    config::reload();
     Ok(())
 }
 
@@ -936,8 +1078,8 @@ pub(crate) fn reproject_if_active(id: &str) -> anyhow::Result<()> {
 /// Only that case is touched: an enabled HTTP config with the same wire, base
 /// URL, model and key as the roster's active connection, with no `effort`,
 /// `effort_choice` or `effort_levels`, while the roster has a choice. Then only
-/// those three fields are added, to the file as it is, so every other key and
-/// value stays, including keys this version doesn't model (the keys come out
+/// those three fields are added, with `effort_style` and `model_controls` where
+/// they're missing, to the file as it is, so every other key and value stays, including keys this version doesn't model (the keys come out
 /// sorted, as `serde_json` keeps no order). A config with any of them set keeps it, as invariant 23 says: a
 /// level an earlier version wrote, or one written by hand. So does any other
 /// config, such as a provider set up by hand or by a script.
@@ -977,26 +1119,16 @@ pub(crate) fn refresh_projection() -> anyhow::Result<()> {
     let Some(provider) = file.get_mut("provider").and_then(Value::as_object_mut) else {
         return Ok(());
     };
-    const EFFORT_KEYS: [&str; 3] = ["effort_choice", "effort_levels", "effort"];
-    let http = matches!(
-        provider.get("kind").and_then(Value::as_str),
-        Some("anthropic" | "openai_compatible")
-    );
-    let earlier = EFFORT_KEYS.iter().all(|key| !provider.contains_key(*key));
-    let same = projected
-        .as_object()
-        .is_some_and(|projected| same_backend(provider, projected));
-    if !(http && earlier && same && projected.get("effort_choice").is_some()) {
+    let Some(projected) = projected.as_object() else {
+        return Ok(());
+    };
+    let earlier = !has_effort(provider);
+    let same = same_backend(provider, projected);
+    if !(is_http(provider) && earlier && same && projected.contains_key("effort_choice")) {
         return Ok(());
     }
-    for key in EFFORT_KEYS {
-        if let Some(value) = projected.get(key) {
-            provider.insert(key.to_string(), value.clone());
-        }
-    }
-    crate::fsutil::write_private_atomic(&path, serde_json::to_string_pretty(&file)?.as_bytes())?;
-    config::reload();
-    Ok(())
+    set_effort_fields(provider, projected);
+    write_config_file(&path, &file)
 }
 
 /// Best-effort reconstruction of a roster [`Connection`] from an existing

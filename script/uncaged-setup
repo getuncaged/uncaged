@@ -10,7 +10,7 @@
 # Part of the Uncaged fork of the open-source Warp client. AGPL-3.0-only.
 
 set -euo pipefail
-# New configuration files can contain an API key.
+# New configuration files can contain an API key. write_config covers existing ones.
 umask 077
 
 CONFIG_PATH="${UNCAGED_CONFIG:-$HOME/.uncaged/engine.json}"
@@ -40,6 +40,10 @@ prompt_secret() {
 
 write_config() {
   mkdir -p "$CONFIG_DIR"
+  # An existing file keeps its permissions, so close it to others before the key goes in.
+  if [[ -f "$CONFIG_PATH" ]]; then
+    chmod 600 "$CONFIG_PATH"
+  fi
   printf '%s\n' "$1" > "$CONFIG_PATH"
   echo
   bold "Saved → $CONFIG_PATH"

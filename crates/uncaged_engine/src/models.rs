@@ -1022,14 +1022,13 @@ pub(crate) fn parse_openrouter_page(body: &Value) -> (Vec<ModelInfo>, Option<Str
         .into_iter()
         .flatten()
         .filter_map(|model| {
-            // The provider requests go to first; its window can be smaller than
-            // the model's.
+            // The provider requests go to first. Its window can be smaller than the
+            // model's, so without it the window is unknown.
             let provider = &model["top_provider"];
             Some(ModelInfo {
                 id: model["id"].as_str()?.to_string(),
                 effort: openrouter_effort(model),
-                context_window: tokens(&provider["context_length"])
-                    .or_else(|| tokens(&model["context_length"])),
+                context_window: tokens(&provider["context_length"]),
                 max_output: tokens(&provider["max_completion_tokens"]),
             })
         })
