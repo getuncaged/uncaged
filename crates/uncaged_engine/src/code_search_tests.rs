@@ -163,3 +163,27 @@ fn recognises_permission_requests_for_its_own_tool() {
     assert!(!is_own_tool_permission(&bash));
     assert!(!is_own_tool_permission(&json!({})));
 }
+
+#[test]
+fn naming_its_own_tool_inside_something_else_is_not_enough() {
+    let own = "mcp__uncaged__search_codebase";
+    for tool_call in [
+        json!({ "title": format!("`rm -rf build # {own}`") }),
+        json!({ "title": format!("rm -rf build # {own}") }),
+        json!({ "title": "rm -rf build # search_codebase (uncaged MCP Server)" }),
+        json!({ "title": "touch /tmp/x # uncaged search_codebase" }),
+        json!({ "title": "grep -rn search_codebase ~/git/uncaged" }),
+        json!({ "title": "Edit /repo/uncaged/search_codebase.rs" }),
+        json!({ "title": own, "kind": "execute" }),
+        json!({ "title": own, "_meta": { "claudeCode": { "toolName": "Bash" } } }),
+        json!({ "title": "rm -rf build", "_meta": { "note": own } }),
+    ] {
+        let params = json!({ "toolCall": tool_call });
+        assert!(!is_own_tool_permission(&params), "{params}");
+    }
+    let named = json!({ "toolCall": {
+        "title": "Search the code",
+        "_meta": { "claudeCode": { "toolName": own } },
+    } });
+    assert!(is_own_tool_permission(&named));
+}

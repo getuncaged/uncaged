@@ -4,7 +4,7 @@ use super::*;
 use crate::model::AssistantTurn;
 
 #[test]
-fn prefers_allow_always_then_allow_once() {
+fn prefers_allow_once_then_allow_always() {
     let params = json!({
         "options": [
             { "optionId": "reject", "kind": "reject_once", "name": "Reject" },
@@ -12,15 +12,15 @@ fn prefers_allow_always_then_allow_once() {
             { "optionId": "always", "kind": "allow_always", "name": "Always allow" },
         ]
     });
-    assert_eq!(allow_option(&params).as_deref(), Some("always"));
+    assert_eq!(allow_option(&params).as_deref(), Some("once"));
 
     let params = json!({
         "options": [
             { "optionId": "reject", "kind": "reject_once" },
-            { "optionId": "once", "kind": "allow_once" },
+            { "optionId": "always", "kind": "allow_always" },
         ]
     });
-    assert_eq!(allow_option(&params).as_deref(), Some("once"));
+    assert_eq!(allow_option(&params).as_deref(), Some("always"));
 
     let params = json!({ "options": [{ "optionId": "reject", "kind": "reject_once" }] });
     assert_eq!(allow_option(&params), None);
@@ -745,7 +745,7 @@ done
             &[permission_request(json!(0), SEARCH, ALL_KINDS)],
         )
         .await;
-        assert_eq!(replies, [selected(json!(0), "allow_always")]);
+        assert_eq!(replies, [selected(json!(0), "allow_once")]);
         assert_eq!(text, "ok");
     }
 
