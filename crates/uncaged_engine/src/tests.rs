@@ -128,6 +128,48 @@ fn encode_run_shell_command() {
     }
 }
 
+/// The client asks before running anything not labelled read-only, so the label
+/// has to reach it, and one that's missing or made up must not look safe.
+#[test]
+fn shell_command_risk_reaches_the_client_and_replays() {
+    use api::RiskCategory as Risk;
+
+    let registry = ToolRegistry::build(&api::Request::default(), false);
+    let spec = registry
+        .specs
+        .iter()
+        .find(|spec| spec.name == "run_shell_command")
+        .expect("offered");
+    assert_eq!(spec.schema["required"], json!(["command", "risk"]));
+
+    for (label, expected) in [
+        (Some("read_only"), Risk::ReadOnly),
+        (Some("local_change"), Risk::NontrivialLocalChange),
+        (Some("external_change"), Risk::ExternalChange),
+        (Some("destructive"), Risk::Risky),
+        (Some("harmless"), Risk::Unspecified),
+        (None, Risk::Unspecified),
+    ] {
+        let mut input = json!({ "command": "git push --force" });
+        if let Some(label) = label {
+            input["risk"] = json!(label);
+        }
+        let tool = registry.encode("run_shell_command", &input);
+        let Some(api::message::tool_call::Tool::RunShellCommand(command)) = &tool else {
+            panic!("wrong tool: {tool:?}");
+        };
+        assert_eq!(command.risk_category(), expected, "{label:?}");
+
+        let replayed = crate::tools::decode_tool_call(&api::message::ToolCall {
+            tool_call_id: "call".into(),
+            tool,
+        });
+        let replayed_label = replayed.input.get("risk").and_then(|risk| risk.as_str());
+        let expected_label = label.filter(|_| expected != Risk::Unspecified);
+        assert_eq!(replayed_label, expected_label);
+    }
+}
+
 // ---- attached context (regression: pinned blocks must reach the model) ----
 
 #[test]
