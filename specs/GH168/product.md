@@ -12,6 +12,8 @@ This spec separates three things that **Use** mixes today.
 - **The default model** is one model on one provider. New conversations start with it.
 - **A conversation's model** is what that conversation uses. Changing it affects nothing else.
 
+**A provider's settings are the defaults for its models, and each model can override them (28a).**
+
 **"Connections" become "providers" throughout the app (22b).** That's what people call them: OpenRouter is a provider with many models behind it. This document says "provider" everywhere, also for what today's app calls a connection.
 
 ## Problem
@@ -27,7 +29,7 @@ This spec separates three things that **Use** mixes today.
 
 - Each conversation has its own model and effort, and keeps them after a restart.
 - One clear default for new conversations.
-- Settings shows each provider's models, with their own settings.
+- Settings shows each provider's models. They use the provider's settings, and each can have its own.
 - **A conversation's history only goes where the user sent it.** Every request has a known destination before it's made. If that destination is missing, unreadable or has changed, nothing is sent and the user is asked.
 - Existing setups keep working without any action, including `engine.json`, `UNCAGED_*` variables and `script/uncaged-setup`. Conversations from before the upgrade ask once which model to continue with (47).
 
@@ -91,8 +93,8 @@ This spec separates three things that **Use** mixes today.
 22b. The app says "provider" wherever it says "connection" for this today. Files, variables and script options keep their names, such as `connections.json`.
 23. Adding a provider loads its models at once. While loading, and if it fails, the card says so and offers **Try again**. The suggested models, and a model ID typed by hand, can be used either way.
 24. Each model shows its context window, maximum output and effort. The default has a "Default" badge. The others have **Make default**.
-25. Per model, the user can change effort, context window, maximum output, **Send effort**, **Send reasoning back** and, on long lists, **Show in menu**. A CLI agent's models have only effort and **Show in menu**, because the others don't reach the agent.
-26. The card's own settings are name, address, key, headers, **Default maximum output**, **Send effort as** and **Effort levels**, the levels typed by hand. Models and access are no longer edited in one form. Changing the address says that conversations using this provider will continue at the new one.
+25. Per model, the user can override the provider's settings (28a), set the context window and, on long lists, turn on **Show in menu**. A CLI agent's models have only effort, **Effort levels** and **Show in menu**, because the others don't reach the agent.
+26. The provider's editor has its name, access (address and key, or command) and the settings its models inherit (28a). Models and access are no longer edited in one form. Changing the address says that conversations using this provider will continue at the new one.
 27. Long model lists have a search field.
 28. Every control can be reached and used with the keyboard, and the state of a card or badge is also given as text.
 
@@ -115,9 +117,28 @@ Agents
 
 The names and numbers are examples. The layout is a sketch, and the implementation uses the app's existing cards, badges and button themes.
 
+### Provider settings, and overriding them per model
+
+28a. **The first of these that has a value applies: the conversation, the model, the provider, the built-in default.** This holds for every setting below. Only effort can be set in a conversation.
+
+    | Setting | Provider | Model |
+    |---|---|---|
+    | Effort | Yes | Yes |
+    | Maximum output | Yes | Yes |
+    | **Send effort**, **Send reasoning back** | Yes, new | Yes |
+    | **Effort levels**, **Send effort as** | Yes | Yes, new |
+    | Headers | Yes | Yes, new (28d) |
+    | Context window | Yes, new, only for unknown sizes (28c) | Yes |
+    | Address, key, command | Yes | No (28e) |
+
+28b. **Inherited values are visible.** A model's editor shows what applies and where it comes from, such as "High (from provider)". Changing it makes it the model's own, and "Use provider's setting" removes it again. Changing a setting on the provider reaches every model without its own.
+28c. **A provider's context window is only a fallback**, for models whose size isn't known, as with some local servers. It never replaces a size that the provider or Uncaged's list reports, because sizes differ a lot between models.
+28d. **Headers add up.** A model's requests carry the provider's headers and its own. If both have the same name, the model's is used. A model can't leave out a provider's header, and neither can replace the headers Uncaged controls, such as the key or the OpenCode Go session (#136). The editor for headers is #173. Until then they're only set in the file, and secret values don't work yet.
+28e. A model can't have its own address, key or command. That would be another provider, and a conversation's history could go somewhere its provider doesn't show.
+
 ### Effort and limits
 
-29. Effort is saved per model on a provider. A model without its own uses the provider's saved effort, so nothing changes on upgrade.
+29. Effort follows 28a. A model without its own uses the provider's saved effort, so nothing changes on upgrade.
 30. A conversation uses the effort saved for its model until the user picks another in the footer. That choice belongs to the conversation. The menu offers:
     - the model's levels,
     - "Provider's default", which sends no effort,
@@ -128,9 +149,9 @@ The names and numbers are examples. The layout is a sketch, and the implementati
 
     | Setting | Applies to | From |
     |---|---|---|
-    | A model's saved effort | Conversations without their own choice (30) | The next message |
-    | Limits, **Send effort**, **Send reasoning back** | Every conversation using the model | The next request |
-    | Key, headers, address | Every conversation using the provider | The next request |
+    | Saved effort | Conversations without their own choice (30) | The next message |
+    | Every other setting in 28a | Every conversation using a model it applies to | The next request |
+    | Key, address, command | Every conversation using the provider | The next request |
 
 33. The context ring, its details and the "won't fit" warning use the conversation's own model. When the size isn't known, such as after moving from a CLI agent, they say so.
 
@@ -165,8 +186,8 @@ The names and numbers are examples. The layout is a sketch, and the implementati
 49. If `engine.json` describes a provider that isn't the saved default, or `UNCAGED_PROVIDER` is set, that setup is the default for new conversations, shown as "From engine.json" or "From UNCAGED_PROVIDER". The variable wins over the file, as today. `UNCAGED_MODEL`, `UNCAGED_BASE_URL`, `UNCAGED_API_KEY` and `UNCAGED_ACP_COMMAND` only matter together with it.
 49a. A conversation started with such a setup stays with its full address or command, and its model. If the setup later points somewhere else or is gone, the conversation asks for a model (40). A changed key doesn't matter. Today it would silently follow.
 50. `UNCAGED_ENABLED=0`, or `"enabled": false` in `engine.json`, turns the engine off for every conversation, as today. `UNCAGED_PROVIDER` or `UNCAGED_ENABLED=1` still overrides a disabled file. Choosing a default in Uncaged turns a disabled file on again, as **Use** does now. A file that can't be read turns the engine off too, as today, and the error says so.
-50a. Values changed by hand in `engine.json` for the default, such as its output limit, keep applying to that model after another default is chosen. They're saved with the provider before the file is replaced.
-51. An older version of Uncaged can open the same files. It sees the default as the active provider, and ignores the models saved in conversations. Without a default, it shows no active model until one is chosen there. Anything it saves again loses what it doesn't know: the per-model effort and **Show in menu** in `connections.json`, and the model of a conversation it continues. If it saves any change to the providers, all conversations ask once after coming back (47), because an older version can give a new provider the identity of a removed one.
+50a. Values changed by hand in `engine.json` for the default, such as its output limit, keep applying to that model after another default is chosen. They're saved as that model's own settings before the file is replaced.
+51. An older version of Uncaged can open the same files. It sees the default as the active provider, and ignores the models saved in conversations. Without a default, it shows no active model until one is chosen there. Anything it saves again loses what it doesn't know: the new settings from 28a and **Show in menu** in `connections.json`, and the model of a conversation it continues. If it saves any change to the providers, all conversations ask once after coming back (47), because an older version can give a new provider the identity of a removed one.
 
 ### Privacy
 
@@ -184,6 +205,7 @@ The names and numbers are examples. The layout is a sketch, and the implementati
 - [ ] Saving a provider's key, or adding a provider, doesn't change the default (5).
 - [ ] Removing a provider never sends a conversation somewhere else (6, 40, 41).
 - [ ] A provider with hundreds of models can be used from the menu and Settings without scrolling through them all (18, 21, 27).
+- [ ] Changing a provider's setting reaches all its models except those with their own value (28a, 28b).
 - [ ] **Use** is gone, and the default is always visible in Settings (22, 24).
 - [ ] Switching between two CLI agents reaches the second one (38).
 - [ ] An existing setup, a hand-written `engine.json` and `UNCAGED_*` variables work without changes, and Uncaged doesn't overwrite a setup it didn't write (46–51).
