@@ -1,0 +1,82 @@
+# Restarts CI jobs that never got a machine.
+#
+# GitHub cancels a job if no machine is free for 15 minutes ("The job was not
+# acquired by Runner of type hosted even after multiple attempts"). None of its
+# steps ran, so it says nothing about the code, but the run still ends as failed.
+# This happens to macOS jobs when GitHub is short of machines:
+# https://github.com/orgs/community/discussions/211885
+#
+# This runs from the default branch and never checks out or runs code from a pull
+# request, so it's safe that its token can restart runs.
+
+name: Uncaged CI restart
+
+on:
+  workflow_run:
+    workflows: [Uncaged CI]
+    types: [completed]
+
+permissions:
+  actions: write # restart a run
+  contents: read
+  pull-requests: read # see whether the pull request is still open
+
+jobs:
+  restart:
+    name: Restart jobs that never got a machine
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # A run that was replaced by a newer one, or stopped by a person, ends as
+    # "cancelled" and isn't touched. Each attempt waits up to 15 minutes, so 8 are
+    # about two hours. After that, someone has to restart it.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 8
+    steps:
+      - name: Restart them, unless something really failed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          # Chosen by whoever opened the pull request. Only used as quoted variables.
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+
+          # Restarting an old run would cancel a newer one on the same branch, and a
+          # merged or closed pull request doesn't need the machine any more.
+          if [ "$EVENT" = pull_request ]; then
+            heads=$(gh api --paginate "repos/$GH_REPO/pulls?state=open&per_page=100" --jq '.[].head.sha')
+            if ! grep -qxF "$SHA" <<< "$heads"; then
+              echo "No open pull request is at this commit any more. Not restarting."
+              exit 0
+            fi
+          else
+            newest=$(gh api --method GET "repos/$GH_REPO/actions/workflows/$WORKFLOW_ID/runs" \
+              -f branch="$BRANCH" -f event="$EVENT" -F per_page=1 --jq '.workflow_runs[0].id')
+            if [ "$newest" != "$RUN_ID" ]; then
+              echo "There's a newer run for this branch. Not restarting."
+              exit 0
+            fi
+          fi
+
+          unfinished=$(gh api --paginate \
+            "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[]
+              | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")
+              | "\(if .conclusion == "cancelled" and (.steps | length) == 0 and (.runner_name // "") == ""
+                   then "no machine" else "failed" end): \(.name)"')
+          echo "$unfinished"
+
+          # Restarting also repeats jobs that really failed, which could hide a problem.
+          if [ -z "$unfinished" ] || grep -q '^failed: ' <<< "$unfinished"; then
+            echo "Something really failed, or there's nothing to restart. Not restarting."
+            exit 0
+          fi
+
+          gh run rerun "$RUN_ID" --failed
+          echo "Restarted. That's attempt $((ATTEMPT + 1))."

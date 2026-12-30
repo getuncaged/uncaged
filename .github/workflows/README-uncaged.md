@@ -13,7 +13,8 @@ bundle id `dev.uncaged.Uncaged`). See `RELEASING.md` for the full release story.
 
 | File | Trigger | What it does |
 |------|---------|--------------|
-| `uncaged-ci.yml` | push / PR to `master` or `main` | Builds `uncaged` on macOS (gating) plus best-effort Linux/Windows builds; runs `cargo fmt --check`, and best-effort `clippy` + `test`. |
+| `uncaged-ci.yml` | push / PR to `master` or `main` | Runs `cargo fmt --check` and `clippy` on macOS (gating), best-effort `clippy` on Linux and Windows, and advisory unit tests on Linux (on macOS too after a push). Skipped when only `docs/`, `specs/` or top-level `*.md` files changed. |
+| `uncaged-ci-restart.yml` | `uncaged-ci.yml` finished | Restarts jobs that GitHub cancelled because no machine was free, up to 8 attempts in all. Leaves runs with a real failure alone. |
 | `uncaged-review.yml` | PRs, and `@claude` comments | Runs Anthropic's `claude-code-action@v1.0.179` to review the diff for bugs and quality. |
 | `uncaged-release.yml` | pushed tag `v*` | Builds per-OS packages and attaches them to a GitHub Release. |
 
