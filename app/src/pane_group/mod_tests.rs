@@ -696,6 +696,68 @@ fn test_hidden_child_creation_applies_ambient_task_id_to_controller() {
 }
 
 #[test]
+fn restored_plain_panes_follow_the_session_default() {
+    App::test((), |mut app| async move {
+        let _agent_mode = FeatureFlag::AgentMode.override_enabled(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        initialize_app(&mut app);
+        let original = mock_pane_group(&mut app, Default::default());
+        for (mode, blank_agent) in [
+            (DefaultSessionMode::Terminal, false),
+            (DefaultSessionMode::Agent, false),
+            (DefaultSessionMode::Agent, true),
+        ] {
+            AISettings::handle(&app).update(&mut app, |settings, ctx| {
+                settings
+                    .default_session_mode_internal
+                    .set_value(mode, ctx)
+                    .unwrap();
+                settings
+                    .ai_autodetection_enabled_internal
+                    .set_value(false, ctx)
+                    .unwrap();
+                settings
+                    .nld_in_terminal_enabled_internal
+                    .set_value(true, ctx)
+                    .unwrap();
+            });
+            let mut snapshot = original.read(&app, |panes, ctx| panes.snapshot(ctx));
+            if blank_agent {
+                let PaneNodeSnapshot::Leaf(LeafSnapshot {
+                    contents: LeafContents::Terminal(pane),
+                    ..
+                }) = &mut snapshot
+                else {
+                    panic!("expected a terminal pane");
+                };
+                let id = AIConversationId::new();
+                pane.active_conversation_id = Some(id);
+                pane.conversation_ids_to_restore.push(id);
+            }
+            let restored = mock_pane_group(
+                &mut app,
+                MockOptions {
+                    layout: PanesLayout::Snapshot(Box::new(snapshot)),
+                    ..Default::default()
+                },
+            );
+            restored.read(&app, |panes, ctx| {
+                let terminal = panes.active_session_view(ctx).unwrap();
+                let view = terminal.as_ref(ctx);
+                assert_eq!(
+                    view.agent_view_controller().as_ref(ctx).is_active(),
+                    mode == DefaultSessionMode::Agent
+                );
+                if mode == DefaultSessionMode::Agent {
+                    assert!(view.input_config(ctx).is_ai());
+                    assert!(view.input_config(ctx).is_locked);
+                }
+            });
+        }
+    });
+}
+
+#[test]
 fn test_restored_hidden_child_pane_reapplies_ambient_task_id_to_controller() {
     App::test((), |mut app| async move {
         initialize_app(&mut app);

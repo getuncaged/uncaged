@@ -1498,6 +1498,11 @@ impl PaneGroup {
                     .copied()
                     .collect();
 
+                // A blank Agent tab still saves an active ID. Only a conversation
+                // that survived the task filter above can reopen the agent view.
+                let restoring_active_conversation = terminal_snapshot
+                    .active_conversation_id
+                    .is_some_and(|id| filtered_conversation_ids.contains(&id));
                 let conversation_restoration = {
                     let conversations = RestoredAgentConversations::handle(ctx)
                         .update(ctx, |store, _| {
@@ -1526,6 +1531,23 @@ impl PaneGroup {
                     terminal_snapshot.input_config,
                     ctx,
                 );
+
+                let settings = AISettings::as_ref(ctx);
+                if !terminal_snapshot.is_read_only
+                    && !restoring_active_conversation
+                    && settings.default_session_mode(ctx) == DefaultSessionMode::Agent
+                    && !settings.is_ai_autodetection_enabled(ctx)
+                {
+                    terminal_view.update(ctx, |view, ctx| {
+                        if !view.agent_view_controller().as_ref(ctx).is_active() {
+                            view.enter_agent_view_for_new_conversation(
+                                None,
+                                AgentViewEntryOrigin::DefaultSessionMode,
+                                ctx,
+                            );
+                        }
+                    });
+                }
 
                 let terminal_view_id = terminal_view.id();
 
