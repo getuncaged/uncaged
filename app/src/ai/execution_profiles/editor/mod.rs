@@ -194,6 +194,11 @@ pub struct ExecutionProfileEditorView {
 
 impl ExecutionProfileEditorView {
     pub fn new(profile_id: ClientProfileId, ctx: &mut ViewContext<Self>) -> Self {
+        let _ = ctx.spawn_stream_local(
+            crate::uncaged::watch_connections(),
+            |_, (), ctx| ctx.notify(),
+            |_, _| {},
+        );
         let pane_configuration = ctx.add_model(|_ctx| PaneConfiguration::new(HEADER_TEXT));
 
         let apply_code_diffs_dropdown = ctx.add_typed_action_view(|ctx| {

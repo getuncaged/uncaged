@@ -249,6 +249,23 @@ pub fn render_models_section(
     view: &ExecutionProfileEditorView,
     app: &AppContext,
 ) -> Box<dyn Element> {
+    if let Some(model) = crate::uncaged::active_profile_model() {
+        return Flex::column()
+            .with_child(render_separator(appearance))
+            .with_child(render_section_label("ACTIVE MODEL", appearance))
+            .with_child(
+                Text::new(model, appearance.ui_font_family(), 13.)
+                    .with_color(appearance.theme().active_ui_text_color().into())
+                    .finish(),
+            )
+            .with_child(render_info_section(
+                "All profiles share this model. Change it in Settings > Models.",
+                None,
+                appearance,
+            ))
+            .finish();
+    }
+
     let mut column = Flex::column()
         .with_child(render_separator(appearance))
         .with_child(render_section_label("MODELS", appearance))
