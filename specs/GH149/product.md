@@ -2,7 +2,7 @@
 
 > Spec for #149. The implementation plan is in `tech.md` next to this file. Statements about current behavior were checked against `main` @ `233a5494`.
 >
-> Updated for #168 (a model and effort for each conversation) and for the "won't fit" warning from #139 (token limits per model). "The conversation's model" below means the connection and model from #168. Until that lands, it's the one active connection. Automatic compaction needs #168 (31).
+> Updated for #168 (a model and effort for each conversation) and for the "won't fit" warning from #139 (token limits per model). "The conversation's model" below means the model from #168 and its provider, which this document still calls a connection. Until that lands, it's the one active connection. Automatic compaction needs #168 (31).
 
 ## Summary
 

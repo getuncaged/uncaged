@@ -2,6 +2,8 @@
 
 Implements `product.md` in this folder. Numbers in parentheses are its behavior invariants. Line references are to `main` @ `1320075b`.
 
+**"Connection" here is what the app will call a provider** (22b). The code keeps its names, `Connection`, `connections.json` and `connections.rs`, because older versions and scripts read the file. In the code, `providers/` holds the wire protocols.
+
 Some paths are shortened below: `lib.rs`, `config.rs`, `connections.rs`, `model_cache.rs`, `reasoning.rs` and `providers/acp.rs` are in `crates/uncaged_engine/src/`. `uncaged.rs`, `terminal/…`, `settings_view/…` and `ai/…` are in `app/src/`.
 
 ## Context
@@ -141,6 +143,8 @@ pub fn resolve(choice: &ModelChoice) -> Result<UncagedConfig, ChoiceError>;
 6. Only if this is the default connection **and** the default model, and `engine.json` still runs it (`runs`, `connections.rs:887`), take over the values changed by hand there: output limit, effort levels, effort style and controls, and the effort if the conversation has none of its own. The same function as PR #166 does this. Two connections with the same address, model and key both match `runs`, so the `uid` decides.
 
 `resolve` reads the files when they've changed, not the copy in memory, so a second copy of Uncaged or a script is noticed at the next request.
+
+**Room for sign-ins.** A subscription provider would be a connection whose key is a token that's renewed. The `uid` stays the same, keys are read for every request, and a choice never holds one (52), so conversations wouldn't notice a renewal. An expired sign-in would be one more `Missing` value.
 
 **One function works out the effort**, for requests, `engine.json`, the footer and the limits: the conversation's, else the model's, else the connection's (29, 30). Levels are then stepped down as now (`effort::effective`). **Don't send** is applied last and wins (30a). For `ProviderDefault`, both `effort_choice` and `effort` have to be empty, because `RequestEffort::from_config` uses the second when the first is missing (`effort.rs:172`).
 
@@ -289,6 +293,7 @@ PR #160 adds the same kind of check in the same places, so both become one step:
 ### 8. Settings and onboarding (`settings_view/ai_page.rs`, `custom_inference_modal.rs`, `crates/onboarding`)
 
 - `connection_row` becomes an expandable card (22). The fixed pools of 16 row buttons, indexed by position, are replaced by child views keyed by connection ID and model ID. With model rows, an index could point at another model after a list refresh.
+- The groups in 22a are the catalog's `Group` (`catalog.rs:21`), which the gallery for adding one uses already. Its titles change to match.
 - Long lists are drawn with the app's list element, not as one column of hundreds of rows.
 - The "Per model" part of `custom_inference_modal.rs` moves to a model editor. It keeps the same checks for limits (#139) and the same rejection notes (GH100). Fields that don't reach a CLI agent aren't shown for one (25).
 - The connection editor keeps access and connection-wide settings, including **Effort levels** (26).
@@ -341,7 +346,7 @@ Tests use fake servers and temporary `UNCAGED_CONNECTIONS` and `UNCAGED_CONFIG` 
 | T14 | Fork and split, then change one: the other keeps its model | 11 |
 | T15 | Footer, ring and effort menu of two views follow their own conversation; a conversation moved to another pane; an open menu can't change another conversation | 7, 10, 16, 33 |
 | T16 | Menu contents at 20 and 21 models, with an unlisted current model; search finds an unlisted one | 17, 18, 21 |
-| T17 | Settings rows act on the right model after the list changes. Failed loading, **Try again** and a typed ID. Search. No HTTP-only fields for a CLI agent | 22–27 |
+| T17 | Settings rows act on the right model after the list changes. Failed loading, **Try again** and a typed ID. Search. No HTTP-only fields for a CLI agent. Each preset and a custom endpoint are in the right group | 22, 22a, 23–27 |
 | T18 | Suggestions: none after a switch to the new model, an error, a cancelled turn, a `/compact` that had nothing to do, a restart, a fork, or for a CLI agent. Both kinds of request, and a new turn while files are collected. Counted at both servers | 15, 15a |
 | T19 | `model_choice` contains no key, header or address, and isn't in the request's metadata. Session IDs and reasoning keep their addresses, as today | 52, 53 |
 | T20 | After a switch, the new model gets the whole conversation without the earlier model's reasoning | 34, 35 |
@@ -365,6 +370,7 @@ Manual checks, with screenshots in the PRs:
 - Change the model while a command runs, then let it end, and hand one back.
 - Remove a connection that a conversation uses, then choose another model in it.
 - OpenRouter's full list in the menu and in Settings, with the keyboard only (27, 28).
+- The app's text says "provider" throughout, also in onboarding (22b).
 - The footer label, and the separate connection and model editors (16, 26).
 - First use: onboarding with no connection.
 - Claude Code: the note about earlier messages, and a switch to another CLI agent.
@@ -378,7 +384,7 @@ Each phase is one PR and can be merged alone.
 |---|---|---|---|
 | 1. Engine | `uid`, `ModelChoice`, `resolve`, setup states, per-model effort, all not used by the app yet. CLI sessions are tied to the command | Only the CLI fix | T1, T2, T4–T6, T20, T22 |
 | 2. Groundwork in the app | `Turn` and `TurnOrigin` on every request, saving `model_choice`, sending that reports whether it was accepted. All of it still runs on the active connection | Late results of an ended turn no longer continue it | T9, T11, T14, T31, with one model |
-| 3. The switch | Requests use the choice. Footer label, menus and ring per conversation. When `engine.json` is written, **all rules for the default** (4–6), every caller that activates, no default (44), the question in 47, suggestions, onboarding, the rest of the CLI rules. **Use** becomes **Make default** in the current layout | Yes | T3, T7, T8, T10, T12, T13, T15, T18, T19, T21, T23–T26, T28–T30, T32. T9 and T11 again, with two models |
+| 3. The switch | Requests use the choice. Footer label, menus and ring per conversation. When `engine.json` is written, **all rules for the default** (4–6), every caller that activates, no default (44), the question in 47, suggestions, onboarding, the rest of the CLI rules. **Use** becomes **Make default**, and "connection" becomes "provider" in the app's text, in the current layout | Yes | T3, T7, T8, T10, T12, T13, T15, T18, T19, T21, T23–T26, T28–T30, T32. T9 and T11 again, with two models |
 | 4. Menu | Search, long lists with **Show in menu**, `/model`, "Use as default for new conversations" | Yes | T16, T27 |
 | 5. Settings | Expandable cards, model rows and editor, default section, hidden profile rows | Yes | T17 |
 
@@ -416,6 +422,7 @@ Each phase is one PR and can be merged alone.
 | D9 | Conversations from before the upgrade | Ask once, with the default offered first (47) | One click for each old conversation, against sending its history somewhere unnoticed |
 | D10 | Someone else's `engine.json` | Left alone until the user chooses a default | Editing connections no longer takes over from a script's setup |
 | D11 | Suggestions for CLI agents | None | People who use only CLI agents lose them. Each one is a message in the agent's session today |
+| D12 | The name | "Provider" in the app, `Connection` in code and files | Two words for one thing, for those who read both |
 
 ## Not verified
 
