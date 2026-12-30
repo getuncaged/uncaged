@@ -133,8 +133,9 @@ The names and numbers are examples. The layout is a sketch, and the implementati
 
 28b. **Inherited values are visible.** A model's editor shows what applies and where it comes from, such as "High (from provider)". Changing it makes it the model's own, and "Use provider's setting" removes it again. Changing a setting on the provider reaches every model without its own.
 28c. **A provider's context window is only a fallback**, for models whose size isn't known, as with some local servers. It never replaces a size that the provider or Uncaged's list reports, because sizes differ a lot between models.
-28d. **Headers add up.** A model's requests carry the provider's headers and its own. If both have the same name, the model's is used. A model can't leave out a provider's header, and neither can replace the headers Uncaged controls, such as the key or the OpenCode Go session (#136). The editor for headers is #173. Until then they're only set in the file, and secret values don't work yet.
+28d. **Headers add up.** A model's requests carry the provider's headers and its own. If both have the same name, the model's is used. Neither can replace the headers Uncaged controls, such as the key or the OpenCode Go session (#136). The editor for headers is #173. Until then they're only set in the file, and secret values don't work yet.
 28e. A model can't have its own address, key or command. That would be another provider, and a conversation's history could go somewhere its provider doesn't show.
+28f. **Limit for now: a model can't leave out a provider's header.** It can only add headers or replace a value. If one model must not get a header, set that header on the models that need it instead of on the provider. The model's editor says so next to inherited headers. Every other setting in 28a can be set back for one model, such as effort to "Provider's default".
 
 ### Effort and limits
 
@@ -230,6 +231,7 @@ Each has a recommended answer, used in the rest of the spec.
 - A default model per agent profile or project.
 - A separate model for summaries (#149) or background suggestions.
 - Passing the earlier conversation to a CLI agent when switching to it.
+- **Leaving out a provider's header for one model** (28f), if someone needs it.
 - **Subscription providers.** A fourth group for services that let other apps use a subscription. They'd work like API providers, with a sign-in that's renewed instead of a key.
 - **Keys in the system's secure storage**, with a file as the fallback. On macOS that first needs an Apple Developer ID, because the keychain otherwise asks again after every update.
 - Child agents that inherit or choose a model, if the local engine offers them.

@@ -378,7 +378,7 @@ Tests use fake servers and temporary `UNCAGED_CONNECTIONS` and `UNCAGED_CONFIG` 
 | T30 | A conversation started with an external setup: another server, **another path on the same host**, another model and another key in the file; a command whose arguments are split differently; the variable gone after a restart | 49a |
 | T31 | The wasm build compiles. A conversation goes from native to wasm, is pinned there, and comes back with its choice, also an unknown later one | 9, 41 |
 | T32 | Remove the connection after the first of several requests of a turn, with the server waiting: no further request | 12, 40 |
-| T33 | Headers from the provider and the model: added up, the same name in different case, a reserved name, the OpenCode Go session header on a model, an unreadable one, a changed address. A change applies to the next request. Another model of the provider doesn't get them | 28d, 32 |
+| T33 | Headers from the provider and the model: added up, the same name in different case, a reserved name, the OpenCode Go session header on a model, an unreadable one, a changed address. A change applies to the next request. Another model of the provider doesn't get them. An empty value on a model is an error, and doesn't remove the provider's header | 28d, 28f, 32 |
 
 Manual checks, with screenshots in the PRs:
 
