@@ -384,6 +384,8 @@ struct Fetcher<'a> {
     /// The connection's own server; nothing else is asked.
     server: &'a str,
     auth: Auth<'a>,
+    /// Never sent by discovery, but kept out of what a server's error says.
+    headers: &'a headers::StoredHeaders,
     user_agent: Option<&'a str>,
     limits: Limits,
 }
@@ -458,7 +460,9 @@ impl Fetcher<'_> {
                     match self.auth {
                         Auth::Anthropic(key) => key,
                         Auth::Bearer(key) => headers::credential(self.server, key),
-                    },
+                    }
+                    .into_iter()
+                    .chain(self.headers.secrets()),
                 )),
             }
             .into());
@@ -511,6 +515,7 @@ fn fetcher<'a>(
         client: client()?,
         user_agent: None,
         server,
+        headers: &conn.headers,
         auth: if conn.wire == "anthropic" {
             Auth::Anthropic(key)
         } else {

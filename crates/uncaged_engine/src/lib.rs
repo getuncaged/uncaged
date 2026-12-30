@@ -104,7 +104,10 @@ pub struct RunOptions {
     pub sessions: SessionIds,
 }
 
-pub use headers::{SessionIds, StoredHeaders, set_client_user_agent};
+pub use headers::{
+    HeaderEdit, HeaderEditValue, HeaderEdits, HeaderError, HeaderField, HeaderKind, HeaderRow,
+    SessionIds, StoredHeaders, managed_headers, secret_is_for, set_client_user_agent,
+};
 
 /// Whether the local engine is currently active (enabled with a valid backend).
 /// When `false`, callers should fall back to Warp's normal server path.

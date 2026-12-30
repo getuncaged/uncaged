@@ -1987,6 +1987,65 @@ async fn configured_session_survives_retry_and_redacts_echoed_headers() {
     }
 }
 
+/// #173: a secret header goes out as saved, isn't sent on by a redirect, and never shows
+/// in an error that repeats it.
+#[tokio::test]
+async fn a_secret_header_is_sent_and_never_shown_or_redirected() {
+    let echo = r#"bad team te\u0061m-sentinel, or team-sentinel. retry later"#;
+    let sse = "data: {\"error\":{\"message\":\"no team-sentinel here\"}}\n\n";
+    for (status, body) in [
+        (200, SAYS_DONE),
+        (403, echo),
+        (200, sse),
+        (307, "/redirected"),
+    ] {
+        let server = FakeServer::start(vec![(status, body), (200, SAYS_DONE)]).await;
+        let mut client = fake_provider(&server, "gh173");
+        let rules: crate::StoredHeaders = serde_json::from_value(json!({
+            "X-Team":{"secret":"team-sentinel","destination":server.base_url}
+        }))
+        .unwrap();
+        client.headers = rules.resolve(&server.base_url, None, &Default::default());
+        let events = run(&client).await;
+        let sent = server.headers();
+        assert_eq!(sent.len(), 1, "{status}");
+        assert_eq!(sent[0]["x-team"], "team-sentinel");
+        if body == SAYS_DONE {
+            assert!(matches!(events.last(), Some(ProviderEvent::Done)));
+        } else {
+            assert!(matches!(events.last(), Some(ProviderEvent::Error(_))));
+        }
+        assert!(!format!("{events:?}").contains("team-sentinel"));
+    }
+}
+
+/// #173 review: a URL edited by hand can have more than one spelling. The request goes to
+/// the one its headers were checked for.
+#[test]
+fn a_request_with_headers_goes_to_the_checked_url() {
+    let mut client = provider("", "chat", None);
+    let rules: crate::StoredHeaders = serde_json::from_value(json!({
+        "X-Team":{"secret":"sentinel","destination":"https://example.org/v1"}
+    }))
+    .unwrap();
+    for base in [
+        "https://example.org/v1",
+        "https://example.org/v1 ",
+        " https://EXAMPLE.org:443/v1//",
+        r"https://example.org/v1\",
+        "https://example.org/other/../v1",
+    ] {
+        client.base_url = base.into();
+        client.headers = rules.resolve(base, None, &Default::default());
+        let request = client.request(&json!({})).unwrap().build().unwrap();
+        assert_eq!(
+            request.url().as_str(),
+            "https://example.org/v1/chat/completions"
+        );
+        assert_eq!(request.headers()["x-team"], "sentinel");
+    }
+}
+
 #[tokio::test]
 async fn invalid_headers_stop_before_network_and_redirects_are_not_followed() {
     let server = FakeServer::start(vec![(307, "/redirected"), (200, SAYS_DONE)]).await;

@@ -19,6 +19,7 @@ use uncaged_ui::{
 };
 use url::Url;
 
+use super::connection_headers::{ConnectionHeaders, ConnectionHeadersEvent};
 use super::token_limits::{
     format_tokens, Budget, DefaultOutput, LimitFields, LimitNote, LimitText,
 };
@@ -30,23 +31,23 @@ use crate::editor::{
 use crate::modal::{Modal, ModalViewState};
 use crate::ui_components::icons::Icon;
 use crate::uncaged::{
-    DiscoveryView, EffortStyleOption, EffortSubject, EffortView, ModelEffortView, ModelLimits,
-    Unsent, DEFAULT_EFFORT_LABEL,
+    DiscoveryView, EffortStyleOption, EffortSubject, EffortView, HeaderEdits, HeaderFailure,
+    ModelEffortView, ModelLimits, SavedHeaders, Unsent, DEFAULT_EFFORT_LABEL,
 };
 use crate::view_components::action_button::{ActionButton, DangerSecondaryTheme};
 use crate::view_components::{Dropdown, DropdownItem};
 
-const LABEL_FONT_SIZE: f32 = 12.;
-const INPUT_WIDTH: f32 = 480.;
+pub(super) const LABEL_FONT_SIZE: f32 = 12.;
+pub(super) const INPUT_WIDTH: f32 = 480.;
 const EFFORT_DROPDOWN_WIDTH: f32 = 200.;
 /// The hint under the send-style control.
 const EFFORT_STYLE_NOTE: &str = "Most servers take reasoning_effort, OpenRouter takes a \
      reasoning object, and Anthropic takes output_config. Choose Never send for an endpoint that \
      rejects the parameter.";
 
-const MODEL_ROW_SPACING: f32 = 16.;
-const REMOVE_MODEL_BUTTON_COL_WIDTH: f32 = 32.;
-const MODEL_INPUT_WIDTH: f32 = (INPUT_WIDTH - MODEL_ROW_SPACING) / 2.;
+pub(super) const MODEL_ROW_SPACING: f32 = 16.;
+pub(super) const REMOVE_MODEL_BUTTON_COL_WIDTH: f32 = 32.;
+pub(super) const MODEL_INPUT_WIDTH: f32 = (INPUT_WIDTH - MODEL_ROW_SPACING) / 2.;
 
 /// Beside the fields, where the scrollbar goes.
 const RIGHT_PADDING: f32 = 24.;
@@ -68,6 +69,8 @@ pub enum CustomEndpointModalEvent {
         default_max_output: Option<u32>,
         /// The models whose token limits were edited, with both limits as they should be.
         limits: BTreeMap<String, ModelLimits>,
+        /// The changes to the request headers. `None` keeps them.
+        headers: Option<HeaderEdits>,
     },
     SaveEndpoint {
         index: usize,
@@ -80,6 +83,8 @@ pub enum CustomEndpointModalEvent {
         default_max_output: Option<u32>,
         /// The models whose token limits were edited, with both limits as they should be.
         limits: BTreeMap<String, ModelLimits>,
+        /// The changes to the request headers. `None` keeps them.
+        headers: Option<HeaderEdits>,
     },
     RemoveEndpoint {
         index: usize,
@@ -175,6 +180,8 @@ pub struct CustomEndpointModal {
     endpoint_name_editor: ViewHandle<EditorView>,
     endpoint_url_editor: ViewHandle<EditorView>,
     api_key_editor: ViewHandle<EditorView>,
+    /// The request headers. Hidden for a connection that can't have any.
+    headers: ViewHandle<ConnectionHeaders>,
     model_rows: Vec<ModelRow>,
     cancel_button_mouse_state: MouseStateHandle,
     save_button_mouse_state: MouseStateHandle,
@@ -370,6 +377,23 @@ impl CustomEndpointModal {
                 me.handle_model_editor_event(&editor, event, ctx);
             });
         }
+        let headers = ctx.add_typed_action_view(ConnectionHeaders::new);
+        ctx.subscribe_to_view(&headers, |me, _, event, ctx| match event {
+            ConnectionHeadersEvent::FocusNext(editor) => me.focus_next_editor(editor, ctx),
+            ConnectionHeadersEvent::FocusPrevious(editor) => me.focus_prev_editor(editor, ctx),
+            ConnectionHeadersEvent::FocusInRow {
+                editor,
+                row_position_id,
+            } => {
+                ctx.focus(editor);
+                me.scroll_state.scroll_to_position(ScrollTarget {
+                    position_id: row_position_id.clone(),
+                    mode: ScrollToPositionMode::TopIntoView,
+                });
+                ctx.notify();
+            }
+            ConnectionHeadersEvent::Escape => me.cancel(ctx),
+        });
         let remove_endpoint_button = ctx.add_typed_action_view(|_| {
             ActionButton::new("Remove", DangerSecondaryTheme)
                 .with_icon(Icon::Trash)
@@ -455,6 +479,7 @@ impl CustomEndpointModal {
             endpoint_name_editor,
             endpoint_url_editor,
             api_key_editor,
+            headers,
             model_rows,
             cancel_button_mouse_state: Default::default(),
             save_button_mouse_state: Default::default(),
@@ -627,6 +652,27 @@ impl CustomEndpointModal {
             self.url_has_error = false;
         }
         ctx.notify();
+    }
+
+    /// Show a connection's request headers, or hide them for `None`. Call after
+    /// `prefill`.
+    pub fn set_headers(&mut self, saved: Option<SavedHeaders>, ctx: &mut ViewContext<Self>) {
+        let url = self.endpoint_url_editor.as_ref(ctx).buffer_text(ctx);
+        self.headers.update(ctx, |headers, ctx| {
+            headers.load(saved, &url, ctx);
+        });
+        ctx.notify();
+    }
+
+    /// Show which header kept the connection from being saved. Returns false if it isn't
+    /// one of the rows.
+    pub fn show_header_failure(
+        &mut self,
+        failure: &HeaderFailure,
+        ctx: &mut ViewContext<Self>,
+    ) -> bool {
+        self.headers
+            .update(ctx, |headers, ctx| headers.show_failure(failure, ctx))
     }
 
     /// Show the effort section for an Uncaged connection, prefilled with its saved
@@ -925,7 +971,7 @@ impl CustomEndpointModal {
         let error = self.limits_error(ctx);
         if self.shown_limits_error != error {
             self.shown_limits_error = error;
-            let editors = self.editors();
+            let editors = self.editors(ctx);
             if let Some(editor) = editors.into_iter().find(|editor| editor.is_focused(ctx)) {
                 self.scroll_to_field(editor);
             }
@@ -1214,7 +1260,7 @@ impl CustomEndpointModal {
         } else {
             theme.outline()
         };
-        let input = Container::new(Self::render_input(editor, MODEL_INPUT_WIDTH, appearance))
+        let input = Container::new(render_input(editor, MODEL_INPUT_WIDTH, appearance))
             .with_border(Border::all(1.).with_border_fill(border_fill))
             .with_corner_radius(CornerRadius::with_all(Radius::Pixels(
                 uncaged_core::ui::radius::SMALL,
@@ -1528,23 +1574,6 @@ impl CustomEndpointModal {
     }
 
     /// A text field, whose position is kept so [`Self::focus_field`] can scroll to it.
-    fn render_input(
-        editor: &ViewHandle<EditorView>,
-        width: f32,
-        appearance: &Appearance,
-    ) -> Box<dyn Element> {
-        let input = appearance
-            .ui_builder()
-            .text_input(editor.clone())
-            .with_style(UiComponentStyles {
-                width: Some(width),
-                ..Default::default()
-            })
-            .build()
-            .finish();
-        SavePosition::new(input, &field_position_id(editor)).finish()
-    }
-
     fn render_error(text: String, appearance: &Appearance) -> Box<dyn Element> {
         Container::new(
             ConstrainedBox::new(
@@ -1720,6 +1749,7 @@ impl CustomEndpointModal {
         });
         // Empties the two fields.
         self.refresh_limits(ctx);
+        self.set_headers(None, ctx);
     }
 
     /// Re-applies theme-derived text colors to every editor in the modal.
@@ -1799,6 +1829,7 @@ impl CustomEndpointModal {
             self.refresh_limits(ctx);
             return;
         };
+        let headers = self.headers.as_ref(ctx).edits(ctx);
         if let Some(index) = self.editing_index {
             ctx.emit(CustomEndpointModalEvent::SaveEndpoint {
                 index,
@@ -1809,6 +1840,7 @@ impl CustomEndpointModal {
                 effort,
                 default_max_output,
                 limits,
+                headers,
             });
         } else {
             ctx.emit(CustomEndpointModalEvent::AddEndpoint {
@@ -1819,6 +1851,7 @@ impl CustomEndpointModal {
                 effort,
                 default_max_output,
                 limits,
+                headers,
             });
         }
     }
@@ -1874,12 +1907,13 @@ impl CustomEndpointModal {
     }
 
     /// The fields in Tab order.
-    fn editors(&self) -> Vec<&ViewHandle<EditorView>> {
+    fn editors<'a>(&'a self, app: &'a AppContext) -> Vec<&'a ViewHandle<EditorView>> {
         let mut editors: Vec<&ViewHandle<EditorView>> =
             vec![&self.endpoint_name_editor, &self.endpoint_url_editor];
         // A CLI agent has no key field.
         if self.kind == EndpointKind::Api {
             editors.push(&self.api_key_editor);
+            editors.extend(self.headers.as_ref(app).editors());
         }
         for row in &self.model_rows {
             editors.push(&row.name_editor);
@@ -1926,18 +1960,19 @@ impl CustomEndpointModal {
     }
 
     fn focus_next_editor(&self, current: &ViewHandle<EditorView>, ctx: &mut ViewContext<Self>) {
-        let editors = self.editors();
+        let editors = self.editors(ctx);
         if let Some(pos) = editors.iter().position(|e| *e == current) {
-            let next = (pos + 1) % editors.len();
-            self.focus_field(editors[next], ctx);
+            let next = editors[(pos + 1) % editors.len()].clone();
+            self.focus_field(&next, ctx);
         }
     }
 
     fn focus_prev_editor(&self, current: &ViewHandle<EditorView>, ctx: &mut ViewContext<Self>) {
-        let editors = self.editors();
+        let editors = self.editors(ctx);
         if let Some(pos) = editors.iter().position(|e| *e == current) {
             let prev = if pos == 0 { editors.len() - 1 } else { pos - 1 };
-            self.focus_field(editors[prev], ctx);
+            let prev = editors[prev].clone();
+            self.focus_field(&prev, ctx);
         }
     }
 
@@ -1998,6 +2033,9 @@ impl CustomEndpointModal {
             EditorEvent::Edited(_) => {
                 // Whether replay holds effort back depends on the host (OpenRouter).
                 self.refresh_effort(ctx);
+                let url = self.endpoint_url_editor.as_ref(ctx).buffer_text(ctx);
+                self.headers
+                    .update(ctx, |headers, ctx| headers.set_base_url(&url, ctx));
                 // A CLI command never enters an error state; only validate an API URL.
                 if self.kind == EndpointKind::Api {
                     if !self.validate_url_field(ctx) {
@@ -2024,18 +2062,11 @@ impl CustomEndpointModal {
 
     fn handle_api_key_event(&mut self, event: &EditorEvent, ctx: &mut ViewContext<Self>) {
         match event {
-            EditorEvent::Navigate(NavigationKey::Tab) => {
-                if let Some(first_row) = self.model_rows.first() {
-                    self.focus_field(&first_row.name_editor, ctx);
-                }
+            EditorEvent::Navigate(NavigationKey::Tab) | EditorEvent::Enter => {
+                self.focus_next_editor(&self.api_key_editor, ctx);
             }
             EditorEvent::Navigate(NavigationKey::ShiftTab) => {
                 self.focus_field(&self.endpoint_url_editor, ctx);
-            }
-            EditorEvent::Enter => {
-                if let Some(first_row) = self.model_rows.first() {
-                    self.focus_field(&first_row.name_editor, ctx);
-                }
             }
             EditorEvent::Escape => {
                 self.cancel(ctx);
@@ -2133,7 +2164,7 @@ impl View for CustomEndpointModal {
                 .finish(),
         );
         column.add_child(
-            Container::new(Self::render_input(
+            Container::new(render_input(
                 &self.endpoint_name_editor,
                 INPUT_WIDTH,
                 appearance,
@@ -2158,7 +2189,7 @@ impl View for CustomEndpointModal {
             theme.outline()
         };
         column.add_child(
-            Container::new(Self::render_input(
+            Container::new(render_input(
                 &self.endpoint_url_editor,
                 INPUT_WIDTH,
                 appearance,
@@ -2179,14 +2210,15 @@ impl View for CustomEndpointModal {
                     .finish(),
             );
             column.add_child(
-                Container::new(Self::render_input(
-                    &self.api_key_editor,
-                    INPUT_WIDTH,
-                    appearance,
-                ))
-                .with_margin_bottom(16.)
-                .finish(),
+                Container::new(render_input(&self.api_key_editor, INPUT_WIDTH, appearance))
+                    .with_margin_bottom(16.)
+                    .finish(),
             );
+        }
+
+        // Request headers — takes no room when the connection can't have any.
+        if self.kind == EndpointKind::Api {
+            column.add_child(ChildView::new(&self.headers).finish());
         }
 
         // Model rows
@@ -2220,9 +2252,9 @@ impl View for CustomEndpointModal {
         );
 
         for (i, row) in self.model_rows.iter().enumerate() {
-            let name_input = Self::render_input(&row.name_editor, MODEL_INPUT_WIDTH, appearance);
+            let name_input = render_input(&row.name_editor, MODEL_INPUT_WIDTH, appearance);
 
-            let alias_input = Self::render_input(&row.alias_editor, MODEL_INPUT_WIDTH, appearance);
+            let alias_input = render_input(&row.alias_editor, MODEL_INPUT_WIDTH, appearance);
 
             let remove_button = if self.model_rows.len() > 1 {
                 appearance
@@ -2355,7 +2387,7 @@ impl View for CustomEndpointModal {
                     .finish(),
             );
             column.add_child(
-                Container::new(Self::render_input(
+                Container::new(render_input(
                     &self.effort_levels_editor,
                     INPUT_WIDTH,
                     appearance,
@@ -2441,6 +2473,7 @@ impl View for CustomEndpointModal {
             self.effort_control_dropdown.clone(),
             self.reasoning_control_dropdown.clone(),
         ];
+        let headers = self.headers.clone();
         let fields = ClippedScrollable::vertical(
             self.scroll_state.clone(),
             Container::new(column.finish())
@@ -2455,9 +2488,10 @@ impl View for CustomEndpointModal {
         .with_padding_start(0.)
         .with_padding_end(4.)
         .with_wheel_blocked_while(move |app| {
-            dropdowns
-                .iter()
-                .any(|dropdown| dropdown.as_ref(app).is_expanded())
+            headers.as_ref(app).has_open_menu(app)
+                || dropdowns
+                    .iter()
+                    .any(|dropdown| dropdown.as_ref(app).is_expanded())
         })
         .finish();
 
@@ -2541,6 +2575,34 @@ impl View for CustomEndpointModal {
 
 /// Where the scrolling part, the fields, was painted.
 const FIELDS_POSITION_ID: &str = "connection_editor_fields";
+
+fn render_input(
+    editor: &ViewHandle<EditorView>,
+    width: f32,
+    appearance: &Appearance,
+) -> Box<dyn Element> {
+    render_outlined_input(editor, width, false, appearance)
+}
+
+/// A text field, with its own outline in the error color for `has_error`.
+pub(super) fn render_outlined_input(
+    editor: &ViewHandle<EditorView>,
+    width: f32,
+    has_error: bool,
+    appearance: &Appearance,
+) -> Box<dyn Element> {
+    let input = appearance
+        .ui_builder()
+        .text_input(editor.clone())
+        .with_style(UiComponentStyles {
+            width: Some(width),
+            border_color: has_error.then(|| appearance.theme().ui_error_color().into()),
+            ..Default::default()
+        })
+        .build()
+        .finish();
+    SavePosition::new(input, &field_position_id(editor)).finish()
+}
 
 /// Where `editor`'s field was painted, to scroll to it.
 fn field_position_id(editor: &ViewHandle<EditorView>) -> String {
@@ -2715,6 +2777,29 @@ impl CustomEndpointModalViewState {
                 body.set_effort(context, choice, manual_levels, style, ctx);
             });
         });
+    }
+
+    /// Show the request headers (see [`CustomEndpointModal::set_headers`]). Call after
+    /// `prefill`.
+    pub fn set_headers<T: View>(&mut self, saved: Option<SavedHeaders>, ctx: &mut ViewContext<T>) {
+        self.state.view.update(ctx, |modal, ctx| {
+            modal
+                .body()
+                .update(ctx, |body, ctx| body.set_headers(saved, ctx));
+        });
+    }
+
+    /// See [`CustomEndpointModal::show_header_failure`].
+    pub fn show_header_failure<T: View>(
+        &mut self,
+        failure: &HeaderFailure,
+        ctx: &mut ViewContext<T>,
+    ) -> bool {
+        self.state.view.update(ctx, |modal, ctx| {
+            modal
+                .body()
+                .update(ctx, |body, ctx| body.show_header_failure(failure, ctx))
+        })
     }
 
     pub fn prefill<T: View>(
