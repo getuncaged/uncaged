@@ -11,7 +11,6 @@ use futures::StreamExt as _;
 use futures::channel::mpsc;
 use futures::stream::BoxStream;
 use reqwest::header::HeaderMap;
-use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 
 use super::retry::{self, Next, Omissions, Retrier, SentEffort, SentRequest, Wire};
@@ -176,13 +175,7 @@ impl OpenAiProvider {
 
     fn request(&self, body: &Value) -> anyhow::Result<reqwest::RequestBuilder> {
         let headers = self.headers.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
-        let client = if headers.is_empty() {
-            reqwest::Client::new()
-        } else {
-            reqwest::Client::builder()
-                .redirect(Policy::none())
-                .build()?
-        };
+        let client = super::inference_client()?;
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let mut builder = client
             .post(url)
@@ -299,6 +292,7 @@ impl OpenAiProvider {
         tx: &mpsc::UnboundedSender<ProviderEvent>,
     ) -> anyhow::Result<StreamEnd> {
         let response = self.request(body)?.send().await?;
+        super::check_response(&response)?;
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();

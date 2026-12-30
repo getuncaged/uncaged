@@ -28,6 +28,21 @@ use crate::model::Conversation;
 use crate::reasoning::{Reasoning, ReasoningReplay};
 use crate::{connections, model_cache};
 
+fn inference_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+/// Stop before reading an error body or considering a retry.
+fn check_response(response: &reqwest::Response) -> anyhow::Result<()> {
+    if response.status().is_redirection() {
+        let message = crate::headers::redirect_message(response.url(), response.headers());
+        anyhow::bail!("HTTP {}: {message}", response.status());
+    }
+    Ok(())
+}
+
 /// A normalized streaming event from any provider.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderEvent {

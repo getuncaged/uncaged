@@ -51,7 +51,10 @@ impl Provider for AnthropicProvider {
         let provider = self.clone();
         tokio::spawn(async move {
             if let Err(err) = provider.run(conversation, &tx).await {
-                let _ = tx.unbounded_send(ProviderEvent::Error(err.to_string()));
+                // Keep the original response for retry classification. Only the final
+                // diagnostic leaves the provider, including errors after output starts.
+                let message = crate::headers::scrub(&err.to_string(), [provider.api_key.as_str()]);
+                let _ = tx.unbounded_send(ProviderEvent::Error(message));
             }
         });
         rx.boxed()
@@ -170,7 +173,7 @@ impl AnthropicProvider {
 
     async fn send(&self, body: &Value) -> anyhow::Result<reqwest::Response> {
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
-        Ok(reqwest::Client::new()
+        Ok(super::inference_client()?
             .post(url)
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", "2023-06-01")
@@ -249,6 +252,7 @@ impl AnthropicProvider {
         tx: &mpsc::UnboundedSender<ProviderEvent>,
     ) -> anyhow::Result<StreamEnd> {
         let response = self.send(body).await?;
+        super::check_response(&response)?;
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
