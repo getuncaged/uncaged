@@ -683,10 +683,10 @@ async fn write_message(
     Ok(())
 }
 
-/// The option of a permission request that allows the call, preferring "allow always"
-/// so the agent stops asking for the rest of the session.
+/// The option of a permission request that allows the call, preferring "allow once":
+/// "allow always" can leave a lasting permission the user didn't choose.
 fn allow_option(params: &Value) -> Option<String> {
-    ["allow_always", "allow_once"]
+    ["allow_once", "allow_always"]
         .iter()
         .find_map(|kind| option_of_kind(params, kind))
 }
