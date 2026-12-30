@@ -111,15 +111,15 @@ pub enum ModelSource {
     External { destination: String },
 }
 
-/// `ProviderDefault` sends no effort. That differs from having picked none.
-pub enum EffortChoice { ProviderDefault, Level(String) }
+/// `NoPreference` sends no effort. That differs from having picked none.
+pub enum EffortChoice { NoPreference, Level(String) }
 
 pub enum ChoiceError {
     EngineOff,
     NoConnections,
     NoDefault,
     ConnectionRemoved,
-    ConnectionNotReady { label: String, missing: Missing }, // key, address, command
+    ConnectionNotReady { label: String, missing: Missing }, // key, address, command, valid headers
     SetupChanged,       // an external setup that's gone or points elsewhere
     RosterUnreadable,
     SetupUnreadable,
@@ -138,10 +138,8 @@ pub fn resolve(choice: &ModelChoice) -> Result<UncagedConfig, ChoiceError>;
 1. Engine off: `EngineOff`. See the table in section 2.
 2. `External`: the current external setup, if its fingerprint matches. The path counts, since one host can lead to several providers (`/team-a/v1`, `/team-b/v1`). A trailing slash doesn't. Its model has to be the conversation's too. The file holds the final headers, limits and controls of one model, and nothing says which would be right for another. Otherwise `SetupChanged` (49a). The conversation's effort is put into it.
 3. `Connection`: the connection with that `uid`, or an error. It never tries another (41).
-4. Check that its access is complete. This is a new check of the key, address and command, without `model`: `usable()` also wants the connection's own `model` set (`connections.rs:164`), which says nothing about the one chosen here.
+4. Check that its access is complete. This is a new check of the key, address and command, without `model`: `usable()` also wants the connection's own `model` set (`connections.rs:164`), which says nothing about the one chosen here. Headers are validated here too, not only when a provider runs, so an invalid one is found before anything is cancelled or taken from the queue (28d, 40).
 5. Build the config with `to_provider` on a copy of the connection, with `model` and `effort` replaced by the resolved ones.
-
-Values changed by hand in `engine.json` need no step here: they're in the connection's settings by then (section 2).
 
 `resolve` reads the files when they've changed, not the copy in memory, so a second copy of Uncaged or a script is noticed at the next request.
 
@@ -152,9 +150,18 @@ Values changed by hand in `engine.json` need no step here: they're in the connec
 - `settings_for(connection, model)` returns the configured values with where each came from. The editors and `engine.json` use it.
 - `request_settings(settings, effort, facts)` returns what a request really uses. `effort` is the conversation's, or the turn's while one runs, and `facts` are discovery and learned rejections. It steps levels down (`effort::effective`), applies **Don't send**, which wins (30a), and works out the output that's reserved. Requests, the footer, the ring, the "won't fit" warning and compaction use it. Two conversations with the same model can differ: High may raise the reserved output on a thinking model (`claude_thinking.rs:178`), and no effort doesn't.
 
-For `ProviderDefault`, both `effort_choice` and `effort` have to be empty, because `RequestEffort::from_config` uses the second when the first is missing (`effort.rs:172`).
+For `NoPreference`, both `effort_choice` and `effort` have to be empty, because `RequestEffort::from_config` uses the second when the first is missing (`effort.rs:172`).
 
-**No redirects (41a).** Requests to a model never follow one, for any provider. A redirect is an error that isn't retried.
+**Where a key and a conversation can go (39b, 41a, 41b, 54):**
+
+- **No redirects**, for model requests and for discovery. A redirect is an error that isn't retried. It names scheme, host and port only, because the rest can hold a secret.
+- **A provider's address includes its path.** A key is kept on an edit only if the whole address stays the same apart from a trailing slash, as for secret headers (#136). The check at `connections.rs:726` changes to that.
+- **Discovery** asks only below the provider's address without its final `/v1`, which covers the llama.cpp and LiteLLM checks. That includes the next page of a list. The fixed addresses in `headers::profile` are the only exception.
+- **One function makes error texts**, for every provider, discovery and connection failures. It removes the known key and header values before a text is shortened, shown or logged.
+- **Addresses with a user name, password or query** can't be saved on a connection any more. For existing ones, errors and the origin saved with reasoning leave those parts out, as #149 does for its checkpoints. Origins are compared the same way, so saved reasoning still matches.
+- **CLI agents** are started without any `UNCAGED_*` variable, and so is the shell that looks up `PATH`.
+
+**Checked before every attempt.** A provider can send a second request by itself, such as without a field the server refused. Before each one, the choice is resolved again. If that fails, or gives another address or command, the turn stops (12, 32, 40).
 
 **Errors aren't retried.** `AIApiError::Other` counts as recoverable (`ai/api_error.rs:103`), so a removed connection would be tried again. `ChoiceError` gets its own variant that isn't.
 
@@ -176,34 +183,29 @@ For `ProviderDefault`, both `effort_choice` and `effort` have to be empty, becau
 | An unreadable file, no valid `UNCAGED_PROVIDER` | `SetupUnreadable`, as it might say `"enabled": false` | `SetupUnreadable` |
 | `connections.json` unreadable | `External` if the file or variables give one, else `RosterUnreadable` | `External` works, others `RosterUnreadable` |
 
-**Whose file it is (48a, 50a).** The roster gets a `written` entry: the file's path, a hash of its content, the connection's `uid` and model, the server or command, a hash of the key, and the values that can be edited (output limit, effort choice, levels, style, controls). When Uncaged starts, and before each change to the roster, it compares the file, under the roster's lock:
+**Whose file it is (48a, 50a).** Uncaged adds one entry to the file, which older versions and scripts ignore: `"written_by_uncaged": { "connection": <uid>, "hash": <of everything else in the file> }`. The file is Uncaged's if either is true:
 
-| The file | Whose | What happens |
+1. The hash is right, and the connection is in this roster.
+2. **Older versions** write no entry, or change the file without updating it. So the file is also Uncaged's if it says the same as what this version, or an older one, would write for the default. Effort levels don't count, because discovery updates them without saving the roster (`connections.rs:915`). Neither do fields the file doesn't have, as in one from `script/uncaged-setup`. "What an older one would write" is `to_provider` without the fields added here, so a provider's **Don't send** that an older version doesn't know isn't taken for an edit.
+
+**Any other file is someone else's**, also one that's disabled or can't be read. There's no third case, nothing is imported from it, and nothing is remembered about it in the roster.
+
+**Writing it.** Uncaged compares the file with what the default needs when it starts, and after each change to the roster, under the roster's lock. It reads the file right before writing or deleting it, and does neither to someone else's.
+
+| Change | Order | Interrupted in between |
 |---|---|---|
-| Has the same hash | Uncaged's | Nothing |
-| Differs, but server or command, model and key are the written ones | Uncaged's, edited by hand | Each value that differs from `written` becomes that model's own setting. Headers aren't taken over |
-| Anything else | Someone else's | Left alone |
-| There's no `written`: the first start, or an older version saved the roster | Uncaged's, if `runs` matches the default without comparing headers | Output limit, effort choice, style and controls are taken over where they differ. Levels aren't, since they may come from discovery |
+| The default, or its connection's settings | Roster, then file | The file is still Uncaged's, and is written again at the next start |
+| Removing the default's connection | File first, then roster | The connection is still there, and its file is written again. The removal has to be repeated. The other order could leave a file from which an older version adds the connection again |
+| Choosing a default over someone else's file | Roster, then file | The file still applies, and Settings shows it |
 
-Comparing with what was written, not with the current settings, is the point: a changed provider setting or a new discovery result isn't an edit by hand.
+If the file can't be written, the change holds and the error says so. It's tried again at the next change or start. If it can't be deleted, the connection isn't removed.
 
-**Writing it.** Only for a change to the default or its connection, and when the user chooses a default:
-
-1. Save the roster: edits taken over, the change made, and `written` set to what the file has **now**.
-2. Write the file. With no default, delete it.
-3. Save the roster with the new `written`.
-
-| Interrupted or failed | Next start, before any request |
-|---|---|
-| Before 1 is saved | Nothing changed. The error is shown |
-| Between 1 and 2 | The file is still the one in `written`, so it's Uncaged's and out of date. Step 2 is done again. The new default applies already, and a removed connection stays removed |
-| Between 2 and 3 | The file is what Uncaged would write for the default. Step 3 is done again |
-
-If step 2 fails while Uncaged runs, the change holds, the error says that `engine.json` is out of date, and it's tried again at the next change or start.
+**Several copies of Uncaged.** The entry is in the file itself, so copies with different `UNCAGED_CONFIG` paths don't mix them up. A file whose connection is in another roster is someone else's. Files are replaced in one step, so none is ever half written by Uncaged.
 
 **Roster changes**
 
 - **A connection gets a `uid` (43)**, a random value that's never reused. `id` stays as it is. Conversations refer to the `uid` only. Older versions don't know the field and drop it when they save, so a connection they changed or added can't pass for an earlier one: the next start gives every connection without a `uid` a new one, and conversations ask (47, 51). Two connections with the same `uid`, as after copying entries by hand, both get new ones.
+- **Seeding only happens when there's no `connections.json` (46a).** Today it happens whenever the roster is empty (`connections.rs:500`), which would bring a removed provider back as the default from someone else's file. The output limit and controls go to the one model in the file (`model_limits`, `model_controls`), not to the whole connection as today (`connections.rs:1002`). Headers do too, if the file has Uncaged's entry, because it then holds those of one model. Otherwise they stay on the connection.
 - Seeding, repairing and assigning a `uid` happen in one step under the lock, and the saved roster is returned. `load_or_seed` seeds twice today (`connections.rs:531`), which would give two different values.
 - **Servers without a key.** A connection made from a working `engine.json` without a key gets `needs_key: false`. The Anthropic preset sets it to true today (`connections.rs:1032`), so such a connection only works while it's the active one.
 - **Settings that models inherit (28a).** New fields on `Connection`: `model_settings: BTreeMap<String, ModelSettings>`, `controls: ModelControls`, `context_window: Option<u32>` and `service: Option<String>`.
@@ -211,7 +213,7 @@ If step 2 fails while Uncaged runs, the change holds, the error says that `engin
   ```rust
   /// What a model has instead of its connection's settings. `None` inherits.
   pub struct ModelSettings {
-      pub effort: Option<EffortChoice>,     // `ProviderDefault` sends none
+      pub effort: Option<EffortChoice>,     // `NoPreference` sends none
       pub effort_levels: Option<Levels>,    // `Detect`, or a list typed by hand
       pub effort_style: Option<EffortStyle>,
       pub auto_effort: bool,                // an explicit Auto, see below
@@ -232,17 +234,18 @@ If step 2 fails while Uncaged runs, the change holds, the error says that `engin
   | Send effort as | Model, connection, the preset's. One that the wire can't send is skipped. A model's style is kept even if it's the preset's, which `own_style` (`connections.rs:1102`) would drop |
   | Send effort, Send reasoning back | Model, connection, **Auto**. **Auto** still follows learned rejections |
   | Context window | Model, known size, connection, unknown (28c) |
-  | Maximum output | Model, connection, built-in |
+  | Maximum output | Model, connection. A connection always has one (`connections.rs:68`) |
+
 - **Headers (28d)**, in this order, so that no bad one goes unnoticed:
   1. Read the connection's and the model's as `StoredHeaders`, with duplicates and unsupported values, as #136 does.
   2. Validate each set by itself. An error in either blocks the request.
   3. Put the model's over the connection's, by normalized name.
   4. Check against the headers Uncaged controls, and fill in the session ID.
 
-  Secrets on a model are bound to the connection's whole address, like its own. Discovery checks only the connection's, and sends none of them. `engine.json` gets the merged ones, since it holds one model.
+  This is for the OpenAI-compatible wire only, the one that has headers. Secrets on a model are bound to the connection's whole address, like its own. Discovery checks only the connection's, and sends none of them. `engine.json` gets the merged ones, since it holds one model.
 - **Reading the new fields.** One bad value can't make the file unreadable, as with `model_limits`. But `deserialize_model_limits` reads through a `Value` and logs what it ignores (`limits.rs:59`), which would lose duplicate headers and could log a secret. `model_settings` is read directly, and only names of fields are logged.
-- **A second account (22).** Repairing the roster keeps one connection per named preset (`connections.rs:411`), also in older versions. So another account is saved with the preset `custom`, its own wire and address, and `service` naming the catalog entry for the icon, models and defaults. Older versions keep it and can run it. Only API providers get this: a CLI agent has one login on the computer.
-- `set_default(id, model)` replaces `set_active` and `set_model`, in one change.
+- **A second account (22).** Repairing the roster keeps one connection per named preset (`connections.rs:411`), also in older versions. So another account is saved with the preset `custom`, its own wire and address, and `service` naming the catalog entry for the icon, models and defaults. It's built from the service's own preset first, and the way it sends effort is saved explicitly, because older versions would use that of a custom endpoint (`effort_style.rs:126`). They keep the account and can run it, but drop `service` when they save (51). Only API providers get this: a CLI agent has one login on the computer.
+- `set_default(uid, model)` replaces `set_active` and `set_model`, in one change.
 - `add_configured` and `connect_or_focus` make a connection the default only when there's none (4, 5). `Added.active` becomes two values, `ready` and `is_default`: the app reads it today as "can run", and would tell people that a working connection can't.
 - `remove` clears `active_id` (6), and so does repairing duplicates if it drops the active one.
 
@@ -254,7 +257,7 @@ If step 2 fails while Uncaged runs, the change holds, the error says that `engin
 - **Leaving.** `acp.rs` never hears about a turn on an HTTP model, so the engine's entry point ends the session of a conversation whose turn goes elsewhere. Suggestions never end one.
 - **Key.** Sessions are kept by the app's conversation ID, passed in `RunOptions`. Today's key is the server token, or a new ID without one (`request_parse.rs:199`). Rewinding to the start clears the token, and the session would be lost but still running. Rewinding ends it.
 - **Agent's own default.** Returning to it after an explicit model can't be sent to a live session. Today it's skipped, and noted as done (`:206`). The session is reopened instead: Claude Code resumes it, others start a new one, with the note from invariant 37.
-- **A refused model (39a).** `select_model` returns one of three results: accepted, refused, or not supported by the agent. After a refusal the prompt isn't sent. Neither is it after a timeout, a lost connection or any other unclear error. "Not supported" needs a clear sign: the agent offers no `model` option, or answers that it doesn't know the method. The agent then runs with its own model, and the footer shows "Agent's own default". Today all three look the same (`:486`).
+- **A refused model (39a).** `select_model` returns one of three results: accepted, refused, or not supported by the agent. After a refusal the prompt isn't sent. Neither is it after a timeout, a lost connection or any other unclear error. If the agent has no `model` option, `session/set_model` is tried, as now: Claude Code uses it. "Not supported" is only the answer that the method doesn't exist (JSON-RPC error -32601), so `read_result` has to keep the error's code (`:596`). The agent then runs with its own model, and the footer shows "Agent's own default". Today all three look the same (`:486`).
 - **Reported models.** The agent's `model` option and `availableModels` are remembered with the model cache, so they're also known after a restart (39). Discovery skips CLI agents today (`models.rs:187`).
 - **Levels per model.** What an agent advertises is kept by connection only (`acp_config.rs:194`), so two conversations with different models would overwrite each other's. It's kept by connection and model. The level to go back to is read after the model is selected, not before.
 - **Effort is what the agent accepted.** Levels typed by hand are only offered if the agent has an option for effort with the selected model, as now (`acp_config.rs:217`). Claude Code is the exception, since its effort is set when a session starts. A refused level isn't noted as set (`acp.rs:381`). If an earlier level can't be taken back, the session is reopened.
@@ -294,7 +297,8 @@ Every request says why it's sent. `is_auto_resume_after_error` can't decide this
 
 ```rust
 enum TurnOrigin {
-    /// The user asked for this. Starts a turn with the conversation's `model_choice`.
+    /// The user asked for this. Starts a turn with the conversation's `model_choice`,
+    /// at the moment they asked.
     User,
     /// The agent goes on by itself, in the turn that started the work. If that isn't the
     /// conversation's current turn, nothing is sent.
@@ -311,7 +315,7 @@ enum TurnOrigin {
 | An accepted suggestion (`send_passive_suggestion_result`, `:1278`) | `User` |
 | Resume and retry buttons (`terminal/view.rs:5406`) | `User` |
 | Tool results (`send_follow_up_for_conversation`, `:1351`) | `Continuation` |
-| The same function with `FollowUpTrigger::UserRequested` (`:1251`), such as going on with an accepted code suggestion | `User` |
+| The same function with `FollowUpTrigger::UserRequested` (`:1251`), such as going on with an accepted code suggestion | The turn starts when the user accepts, and is kept in `pending_passive_follow_ups` instead of only the conversation (`:282`). When the actions are done, it's a `Continuation` of that turn |
 | Automatic resume after an error (`:1505`) | `Continuation` |
 | A command ended after a takeover, or was handed back | `Continuation` |
 | Automatic retry in `ResponseStream` | Resends the same `RequestParams`, with the choice in them |
@@ -322,13 +326,15 @@ The parameter has no default value, so a new caller has to decide.
 
 **Why a turn has an ID (12c).** The agent starts a command on model A. The user takes over, switches to B and sends a new message, which ends the agent's hold on the command but not the command (`engine.rs:254`). When it finishes, the callback knows only the conversation (`terminal/view.rs:8557`), and would continue it on B. So the turn's ID is stored with each action and running command, and in the pending automatic resume, and is compared when they come back. A question about the command starts a new turn, which takes the command over.
 
-**Results have the ID too.** Finished results are kept by conversation, and all of them go out with the next request (`action_model.rs:1137`). A late one from model A's command would go along when model B's own tool call finishes. So a `Continuation` takes only its own turn's results, and a `User` request takes all.
+**Results have the ID too (12c).** Finished results are kept by conversation, and all of them go out with the next request (`action_model.rs:1137`). A request takes only those of the turn it continues or ends. Later ones are dropped. A model couldn't use them anyway: the earlier call has a placeholder as its result by then (`model.rs:195`).
+
+**One queue (14).** The older queue, for builds without `QueuedPromptsV2`, keeps only text for the pane, and sends it to the conversation shown there later (`terminal/input.rs:11120`). The flag is on by default (`app/Cargo.toml:541`). Phase 3 removes it and the older queue.
 
 **After a restart** there's no turn, so nothing continues by itself. Commands that were running are restored as cancelled (`ai/blocklist/action_model.rs:639`).
 
 **A message during a turn** cancels the rest of that turn and takes finished tool results along (`:604`). They're part of the history by then, and go to the new turn's model (12a).
 
-**Check first, then change anything (40).** Several callers cancel work, take tool results, or remove a queued row before the send can fail. A queued prompt is removed even if it was never sent (`terminal/view.rs:4313`). The choice is resolved before any of that, and sending returns whether it was accepted. Only then is the row removed. **During a turn** the choice is resolved again for every request, and compaction does so between its passes (#149). A connection that was removed, or an engine that was turned off, stops the turn. Retries inside a single provider call aren't checked again.
+**Check first, then change anything (40).** Several callers cancel work, take tool results, or remove a queued row before the send can fail. A queued prompt is removed even if it was never sent (`terminal/view.rs:4313`). The choice is resolved before any of that, and sending returns whether it was accepted. Only then is the row removed. **During a turn** the choice is resolved again for every request, and compaction does so between its passes (#149). A connection that was removed, or an engine that was turned off, stops the turn. That includes further attempts inside one provider call (section 1).
 
 PR #160 adds the same kind of check in the same places, so both become one step: does this message have a destination, and does it fit?
 
@@ -368,8 +374,8 @@ PR #160 adds the same kind of check in the same places, so both become one step:
 | Work | Effect |
 |---|---|
 | #139 (token limits per model), PR #160 (warn before a message that won't fit) | The ring and warning use `context_for(choice)`. #160 should merge first, since section 5 shares its path. |
-| #165 (small windows, hand-edited `engine.json`), PR #166 | It keeps values changed by hand in the file and applies them from there. Taking them over (section 2) replaces that. It has to be merged first. |
-| #136, header rules | It skips rewriting `engine.json` when headers differ. With `written`, that isn't needed: the ones in `connections.json` apply (50a). |
+| #165 (small windows, hand-edited `engine.json`), PR #166 | It keeps values changed by hand in the file and applies them from there. With section 2, such a file is the user's own and is used as it is, so that part goes away in phase 3. It has to be merged first. |
+| #136, header rules | It skips rewriting `engine.json` when headers differ. With section 2, a file with other headers is someone else's, and is left alone with them. |
 | #167 (footer shows the old model), PR #169 | Its listener stays. |
 | #149 (compaction) | `specs/GH149` is updated in the same PR. Summaries use the turn's model. |
 | #136 (OpenCode Go, session headers) | `SessionIds` are already per endpoint. Two models on one endpoint share a session ID, as they do today after a switch. |
@@ -398,22 +404,22 @@ Tests use fake servers and temporary `UNCAGED_CONNECTIONS` and `UNCAGED_CONFIG` 
 |---|---|---|
 | T1 | Two choices on two fake servers, run at the same time: each server gets only its own model's requests | 7, 12 |
 | T2 | `resolve` for each error; none returns another connection's config, and none is retried | 1, 6, 40, 41, 44 |
-| T3 | A value changed by hand in `engine.json` becomes that model's own setting, and not another model's or that of a second connection with the same address and key. It survives an unrelated save, discovery and another default. **The other way round: an inherited value that wasn't touched stays inherited** after the provider's setting changes, after discovery, and after switching the default twice | 3, 48, 50a |
-| T4 | Every row of the table in section 2, and combinations: `UNCAGED_MODEL` alone, an unknown provider, `acp` without a command, an unreadable file that says `"enabled": false`, a variable plus a changed default. A server that needs no key works, also when it's no longer the default | 49, 50 |
-| T5 | Every row of the order table in section 2: nothing set, on the provider, on the model, removed again. After each: save, load, change the provider, and check the request, the saved fields and the source shown, each by itself. **Auto** on a model against **Don't send** on the provider; back to the provider's setting from an old **Don't send**; `Detect`; a style equal to the preset's. A conversation's effort never reaches `engine.json`, and the file has the configured output, not the raised one. Two conversations with different effort reserve different output. Effort: provider's default at each level; stepping down | 28a, 28c, 29–31, 30a |
+| T3 | `engine.json` edited by hand, one field at a time, also with an invalid header: it's left alone, new conversations use it exactly, and those of the saved provider don't. **Not taken for an edit:** a changed provider setting, discovery, and a file written by the previous version's own save, seeding and discovery functions, also with a provider's **Don't send** that it doesn't know | 3, 48, 48a, 50a |
+| T4 | Every row of the table in section 2, and combinations: `UNCAGED_MODEL` alone, an unknown provider, `acp` without a command, an unreadable file that says `"enabled": false`, a variable plus a changed default. A server that needs no key works, also when it's no longer the default. **With a disabled file:** saving a key, a provider's setting or a restart leaves it off, removing the default leaves the file alone and says that it still has the key, and choosing a default turns it on | 49, 50 |
+| T5 | Every row of the order table in section 2: nothing set, on the provider, on the model, removed again. After each: save, load, change the provider, and check the request, the saved fields and the source returned, each by itself. **Auto** on a model against **Don't send** on the provider; back to the provider's setting from an old **Don't send**; `Detect`; a style equal to the preset's. A conversation's effort never reaches `engine.json`, and the file has the configured output, not the raised one. Two conversations with different effort reserve different output. Effort: no preference at each level; stepping down | 28a, 28c, 29–31, 30a |
 | T6 | A 0.3.x `connections.json` loads with the same model, effort and `engine.json` | 46 |
-| T7 | Connecting, connecting again, saving a key, removing, and repairing duplicates: what the default is after each. A connection without a suggested model asks. First start with only an `engine.json`: the `uid` returned is the one saved | 4–6, 46 |
-| T8 | Fake CLI agents, through the app's request path: A to B, with and without an effort change, and while A is working; A to HTTP to A; same command on two connections; rewinding to the start; an effort change that resumes. No session ID reaches another agent, and no process is left | 37, 38 |
-| T9 | Save and restore: a choice; a change without a message after it; a damaged choice next to valid session IDs, which survive; damaged session IDs; cut-off JSON. Where the choice is lost, it asks and no server gets a request. In phase 2, with a saved choice made by the test | 9, 41, 47 |
+| T7 | Connecting, connecting again, saving a key, removing, and repairing duplicates: what the default is after each. A connection without a suggested model asks. First start with only an `engine.json`: the `uid` returned is the one saved, and the file's limit, controls and marked headers belong to its one model | 4–6, 46 |
+| T8 | Fake CLI agents, through the app's request path: A to B, with and without an effort change, and while A is working; A to HTTP to A; same command on two connections; rewinding to the start; an effort change that resumes. The agent sees no `UNCAGED_*` variable. No session ID reaches another agent, and no process is left | 37, 38, 39b |
+| T9 | Save and restore: a choice; a change without a message after it; a damaged choice next to valid session IDs, which survive; damaged session IDs; cut-off JSON. Where the choice is lost, it asks and no server gets a request. A choice, then a message in a build of phase 2, then back: it asks | 9, 41, 47 |
 | T10 | Between a tool call and its result: changing the model and the saved effort, where the result goes out as the turn started and the next message with the change; and changing limits, levels, the style and **Don't send**, which apply at once | 12, 32 |
-| T11 | Each row of the table in section 5, after the footer was changed. A new message that takes finished tool results along goes to the new model. **A second turn starts before the first one's command, retry or automatic resume comes back:** nothing is sent for it. Then the second turn's own tool call finishes: its request doesn't contain the late result, and the user's next message does | 12, 12a, 12b, 12c, 13 |
-| T12 | A queued message: the model shown when it's sent; a removed connection; no default. The row and its attachments stay, and so does a draft in the input | 14, 40, 44 |
+| T11 | Each row of the table in section 5, after the footer was changed. A new message that takes finished tool results along goes to the new model. **A second turn starts before the first one's command, retry or automatic resume comes back:** nothing is sent for it. Then the second turn's own tool call finishes: neither its request nor the user's next message contains the late result, checked in the body the server receives. **A suggestion is accepted while an action is pending, and the model changed before it ends:** the request goes to the model shown when accepting | 12, 12a, 12b, 12c, 13 |
+| T12 | A queued message: the model shown when it's sent; a removed connection; no default; an invalid header; the pane showing another conversation by then. The row and its attachments stay, and so does a draft in the input | 14, 40, 44 |
 | T13 | A new conversation next to one with another model; changing the default with and without messages, and from a second process just before sending: the message goes where the footer says | 2, 3, 8 |
 | T14 | Fork and split, then change one: the other keeps its model | 11 |
 | T15 | Footer, ring and effort menu of two views follow their own conversation; a conversation moved to another pane; an open menu can't change another conversation. **A provider removed and added again by a second process while the menu is open:** choosing its old row does nothing | 7, 10, 16, 33, 43 |
 | T16 | Menu contents at 20 and 21 models, with an unlisted current model; search finds an unlisted one | 17, 18, 21 |
-| T17 | Settings rows act on the right model after the list changes. Failed loading, **Try again** and a typed ID. Search. No HTTP-only fields for a CLI agent. Each preset and a custom endpoint are in the right group. An inherited value says so, "Use provider's setting" restores it, and a changed provider setting shows on its models. A model's editor has no address, key or command. The same after closing and opening the editor. A provider replaced by another while its editor is open isn't changed. Two accounts at one service: added, renamed, still there after a restart and after the previous version ran | 22, 22a, 23–27, 28b, 28e |
-| T18 | Suggestions: none after a switch to the new model, an error, a cancelled turn, a `/compact` that had nothing to do, a restart, a fork, or for a CLI agent. Both kinds of request, and a new turn while files are collected. Counted at both servers | 15, 15a |
+| T17 | Settings rows act on the right model after the list changes. Failed loading, **Try again** and a typed ID. Search. No HTTP-only fields for a CLI agent. Each preset and a custom endpoint are in the right group. An inherited value says so, "Use provider's setting" restores it, and a changed provider setting shows on its models. A model's editor has no address, key or command. The same after closing and opening the editor. A provider replaced by another while its editor is open isn't changed. Two accounts at one service: added, renamed, and after a restart and a save by the previous version still there with the same sign-in and request format, on both wires | 22, 22a, 23–27, 28b, 28e |
+| T18 | Suggestions: none after a switch to the new model, an error, a cancelled turn, a turn that sent nothing, a restart, a fork, or for a CLI agent. Both kinds of request, and a new turn while files are collected. Counted at both servers | 15, 15a |
 | T19 | `model_choice` contains no key, header or address, and isn't in the request's metadata. Session IDs and reasoning keep their addresses, as today | 52, 53 |
 | T20 | After a switch, the new model gets the whole conversation without the earlier model's reasoning | 34, 35 |
 | T21 | The "won't fit" warning uses the new model's window. An unknown size is shown as unknown | 33, 36 |
@@ -421,15 +427,16 @@ Tests use fake servers and temporary `UNCAGED_CONNECTIONS` and `UNCAGED_CONFIG` 
 | T23 | Remove and add again: the same preset, and another custom endpoint; after a restart, and during a turn. Old conversations ask. **The same with the previous version's code doing the removing and adding** | 43, 51 |
 | T24 | With no connection, the current message is shown | 45 |
 | T25 | Files from this version, read, changed and saved by a copy of the previous version's types and roster functions, then read again. Pinning a conversation there, without touching the roster, makes only that one ask. Settings on the provider and **Don't send** on a model, before and after, with no old entry coming back | 47, 51 |
-| T26 | The CLI note: on moving, coming back, forking and resuming; once; not in a new conversation. "Agent's own default" after an explicit model. A model that's refused, also after an earlier one worked; an agent that can't switch; a timeout or lost connection while selecting. A model without effort, a refused level, and one that can't be taken back. Reported models | 37, 39, 39a |
+| T26 | The CLI note: on moving, coming back, forking and resuming; once; not in a new conversation. "Agent's own default" after an explicit model. A model that's refused, also after an earlier one worked; an agent that can't switch, one without a `model` option that can; a timeout or lost connection while selecting. A model without effort, a refused level, and one that can't be taken back. Reported models | 37, 39, 39a |
 | T27 | `/model` opens the menu, and "Use as default for new conversations" changes only the default | 19, 20 |
 | T28 | Old conversations: nothing is sent before the answer, whatever the default is by then. The answer is kept. The same for one that was used with two providers in a build with only phases 1 and 2 | 47 |
-| T29 | Someone else's file survives adding, editing and removing connections, and is replaced by choosing a default. **Stopped at each row of the second table in section 2**, over Uncaged's file, one edited by hand, someone else's, and when removing: check the default, the connections, the values taken over, the file, and which server the next message goes to | 6, 48, 48a, 50a |
+| T29 | Someone else's file, also disabled or unreadable, survives adding, editing and removing connections, and is replaced by choosing a default. **Stopped between the two steps of each row in section 2**, then edited by hand or not, then started with this version and with the previous one: check the default, the connections, the file, and which server the next message goes to. A removed connection never comes back, also not the last one. Two copies with different files, and with different rosters on one file | 6, 46a, 48, 48a, 50a |
 | T30 | A conversation started with an external setup: another server, **another path on the same host**, another model on the same address with other headers and controls, and another key; a command whose arguments are split differently; the variable gone after a restart | 49a |
 | T31 | The wasm build compiles. A conversation goes from native to wasm, is pinned there, and comes back with its choice, also an unknown later one | 9, 41 |
-| T32 | Remove the connection after the first of several requests of a turn, with the server waiting: no further request | 12, 40 |
+| T32 | Remove the connection after the first of several requests of a turn, with the server waiting: no further request. The same when the first answer is a refusal that Uncaged would repair and send again | 12, 40 |
 | T33 | From JSON files: headers from the provider and the model added up; the same name in different case; **the same name twice in one set**; a reserved name; an invalid provider header that a model replaces; an unsupported secret, which is still there after an unrelated save and never logged; the OpenCode Go session header on a model; a changed address. Every invalid case sends no request. Discovery isn't stopped by a model's bad header. **Headers changed only in `connections.json`**, then a restart: new and old conversations use them. Another model of the provider doesn't get a model's headers. An empty value is an error, and doesn't remove the provider's header | 28d, 28f, 32, 50a |
-| T34 | Redirects to another server, and to another path on the same one, for every HTTP provider, with and without custom headers: the second address gets nothing, and the error isn't retried | 41a |
+| T34 | Redirects to another server, and to another path on the same one, for every HTTP provider and for discovery, with and without custom headers: the second address gets nothing, and the error isn't retried. **Two providers on one host under different paths:** a next page that leads to the other, and an address changed to the other, don't take the key there | 26, 41a, 41b |
+| T35 | A server that repeats the key and headers in its error, in a stream and in a redirect's address, for every HTTP provider and discovery: they're in no error, log or saved conversation. The same for an address with a user name and password | 54 |
 
 Manual checks, with screenshots in the PRs:
 
@@ -450,13 +457,13 @@ Each phase is one PR and can be merged alone.
 
 | Phase | Changes | User-visible | Tests |
 |---|---|---|---|
-| 1. Engine | `uid`, `ModelChoice`, `resolve`, setup states, settings that models inherit, all not used by the app yet. CLI sessions are tied to the command. No redirects | The CLI fix, and an error for redirects | T1, T2, T4–T6, T20, T22, T33, T34 |
-| 2. Groundwork in the app | `Turn` and `TurnOrigin` on every request, the saved format of `model_choice`, sending that reports whether it was accepted. All of it still runs on the active connection | Late results of an ended turn no longer continue it | T9, T11, T14, T31, with one model |
-| 3. The switch | Requests use the choice. Footer label, menus and ring per conversation. When `engine.json` is written, **all rules for the default** (4–6), every caller that activates, no default (44), the question in 47, suggestions, onboarding, the rest of the CLI rules. **Use** becomes **Make default**, and "connection" becomes "provider" in the app's text, in the current layout | Yes | T3, T7, T8, T10, T12, T13, T15, T18, T19, T21, T23–T26, T28–T30, T32. T9 and T11 again, with two models |
+| 1. Engine | `uid`, `ModelChoice`, `resolve`, setup states, settings that models inherit, all not used by the app yet. CLI sessions are tied to the command. The rules for keys in section 1 | The CLI fix, an error for redirects, and asking for the key after a changed path | T1, T2, T4–T6, T20, T22, T33–T35. T4 and T33 only as far as `resolve` and discovery go |
+| 2. Groundwork in the app | `Turn` and `TurnOrigin` on every request, sending that reports whether it was accepted. All of it still runs on the active connection | Late results of an ended turn no longer continue it | T11, with one model |
+| 3. The switch | Requests use the choice, and conversations save it. Footer label, menus and ring per conversation. When `engine.json` is written, **all rules for the default** (4–6), every caller that activates, no default (44), the question in 47, suggestions, onboarding, the rest of the CLI rules. **Use** becomes **Make default**, and "connection" becomes "provider" in the app's text, in the current layout | Yes | T3, T7–T10, T12–T15, T18, T19, T21, T23–T26, T28–T32. T4, T11 and T33 again, through the app and with two models |
 | 4. Menu | Search, long lists with **Show in menu**, `/model`, "Use as default for new conversations" | Yes | T16, T27 |
 | 5. Settings | Expandable cards, model rows and editor, default section, hidden profile rows | Yes | T17 |
 
-- **Phase 2 reads and keeps a saved choice, but never makes one.** Requests still follow the active connection there. A choice saved then could be out of date by phase 3, and send the conversation back to an earlier provider. Conversations from that time ask once instead (47).
+- **Phase 2 saves nothing new.** Requests still follow the active connection there, so a choice saved or kept then could be out of date by phase 3. A conversation continued in such a build loses its choice, as with any older version, and asks once (47, 51).
 - **Phase 3 changes the rules all at once on purpose.** If conversations kept their model while saving a key or removing a connection still changed the default, the app would contradict itself. Phases 1 and 2 take out what can be reviewed without that.
 - In phase 3 the footer gets a plain "Choose a model" state, and the current menu can choose a model for the conversation. **Make default** in Settings uses the connection's own model until phase 5 has rows for each one. In the editor, the Model field of the default connection is the default model, and says so.
 - Header rows in the editors come with #173, after phase 5. Until then, headers of a model can be set in the file, like a provider's.
@@ -490,11 +497,12 @@ Each phase is one PR and can be merged alone.
 | D7 | Feature flag | None | Phases can't be turned off separately |
 | D8 | Conversations when a connection's address is edited | They follow, and the editor says so | History goes to the new address without asking in each conversation |
 | D9 | Conversations from before the upgrade | Ask once, with the default offered first (47) | One click for each old conversation, against sending its history somewhere unnoticed |
-| D10 | Someone else's `engine.json` | Left alone until the user chooses a default | Editing connections no longer takes over from a script's setup |
+| D10 | Someone else's `engine.json`, also one edited by hand | Used as it is, and left alone until the user chooses a default (48a) | An edit no longer changes the saved provider, only new conversations |
 | D11 | Suggestions for CLI agents | None | People who use only CLI agents lose them. Each one is a message in the agent's session today |
 | D12 | The name | "Provider" in the app, `Connection` in code and files | Two words for one thing, for those who read both |
 | D13 | Where settings live | On the provider, with overrides per model (28a) | Editors have to show where a value comes from |
-| D14 | Redirects | Never followed (41a) | A server that has moved needs its new address entered |
+| D14 | Redirects | Never followed, also when loading models (41a) | A server that has moved needs its new address entered |
+| D15 | A key after an address changes | Entered again, also for another path on the same server (26) | One more step after correcting a typo in the path |
 
 ## Not verified
 

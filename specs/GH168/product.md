@@ -62,11 +62,11 @@ This spec separates three things that **Use** mixes today.
 10. A conversation has one model wherever it's shown. When it moves to another pane, the footer there shows the same one.
 11. A fork starts with the model and effort of the conversation it came from. After that they're independent. The same goes for any other conversation made from part of an existing one.
 12. **A turn keeps its model and effort.** A change made while the agent is working applies to the next message. Everything the agent does by itself stays with the turn's model: returning tool results, automatic retries, and continuing after a command ends or is handed back to it. Settings that limit what can be sent, such as **Don't send**, still apply at once (32).
-12a. **A turn ends when the user sends something new**: a message, a question about a running command, or an accepted suggestion. That starts a turn with the model in the footer. Finished tool results that go along with a new message are part of the history, and go to the new turn's model.
+12a. **A turn ends when the user sends something new**: a message, a question about a running command, or an accepted suggestion. That starts a turn with the model in the footer at that moment, even if the message has to wait for something to finish first. Finished tool results that go along with a new message are part of the history, and go to the new turn's model.
 12b. If Uncaged can't tell which model a turn was using, the agent doesn't continue by itself. The user can resume it.
-12c. **Work from an ended turn doesn't continue.** If a command from an earlier turn finishes after the user has sent something new, the agent isn't started for it. Its result is there for the user's next message, and isn't added to what the agent sends by itself before that.
+12c. **Work from an ended turn doesn't continue.** If a command from an earlier turn finishes after the user has sent something new, the agent isn't started for it, and its result isn't sent to any model. The output stays in the terminal, and the user can attach it to a message.
 13. When the user resumes or retries, such as after an error or a restart, it uses the model shown in the footer. Switching model is a common way to get past an error.
-14. A queued message uses the model shown when it's sent, not when it was queued. If it can't be sent (40, 44), it stays in the queue with its attachments, and what's typed in the input isn't touched. The prompt of `/compact-and` is the exception: it belongs to the compaction's turn (#149, 23a).
+14. A queued message uses the model shown when it's sent, not when it was queued, and always goes to the conversation it was queued in, whatever the pane shows by then. If it can't be sent (40, 44), it stays in the queue with its attachments, and what's typed in the input isn't touched. The prompt of `/compact-and` is the exception: it belongs to the compaction's turn (#149, 23a).
 15. Background suggestions about a conversation go only to a model that has just answered in it, and so already has the history. There are none after an error, a cancelled turn, a turn that sent nothing to a model, or a restart, until the next reply. If the user has chosen another model since, that one receives nothing until the next message.
 15a. Suggestions without a conversation use the default. CLI agents get no background suggestions, since each would be a message in the agent's own session.
 
@@ -75,7 +75,7 @@ This spec separates three things that **Use** mixes today.
 16. The model button shows the conversation's model and effort, as it does now. It says "Choose a model" when there is none (44).
 17. Its menu lists models grouped by provider, for all usable providers, with the current one checked. The default is marked "Default".
 18. The menu has a search field that matches model and provider names. It searches every model of every provider, including those not listed (21).
-19. The menu has "Use as default for new conversations" for the current model, and "Manage models", which opens Settings.
+19. The menu has "Use as default for new conversations" for the current model, unless that comes from `engine.json` or a variable (49), and "Manage models", which opens Settings.
 20. `/model` and its keyboard shortcut open this menu. Today they open Settings.
 21. **Long lists.** A provider with 20 models or fewer lists them all. With more, such as OpenRouter, the menu lists the suggested models, the default, this conversation's model, and any the user has turned on with **Show in menu**. Search finds the rest.
 
@@ -94,7 +94,7 @@ This spec separates three things that **Use** mixes today.
 23. Adding a provider loads its models at once. While loading, and if it fails, the card says so and offers **Try again**. The suggested models, and a model ID typed by hand, can be used either way.
 24. Each model shows its context window, maximum output and effort. The default has a "Default" badge. The others have **Make default**.
 25. Per model, the user can override the provider's settings (28a), set the context window and, on long lists, turn on **Show in menu**. A CLI agent's models have only effort, **Effort levels** and **Show in menu**, because the others don't reach the agent.
-26. The provider's editor has its name, access (address and key, or command) and the settings its models inherit (28a). Models and access are no longer edited in one form. Changing the address says that conversations using this provider will continue at the new one.
+26. The provider's editor has its name, access (address and key, or command) and the settings its models inherit (28a). Models and access are no longer edited in one form. Changing the address says that conversations using this provider will continue at the new one. The key has to be entered again, unless only a trailing slash changed: one server can host several providers under different paths.
 27. Long model lists have a search field.
 28. Every control can be reached and used with the keyboard, and the state of a card or badge is also given as text.
 
@@ -133,17 +133,17 @@ The names and numbers are examples. The layout is a sketch, and the implementati
 
 28b. **Inherited values are visible.** A model's editor shows what applies and where it comes from, such as "High (from provider)". Changing it makes it the model's own, and "Use provider's setting" removes it again. If the provider has its own **Effort levels**, a model can also choose "Detect automatically". Changing a setting on the provider reaches every model without its own.
 28c. **A provider's context window is only a fallback**, for models whose size isn't known, as with some local servers. It never replaces a size that the provider or Uncaged's list reports, because sizes differ a lot between models.
-28d. **Headers add up.** A model's requests carry the provider's headers and its own. If both have the same name, the model's is used. Neither can replace the headers Uncaged controls, such as the key or the OpenCode Go session (#136). If a header is invalid, requests it applies to aren't sent, and the error names it. That includes a provider's invalid header that a model would replace. The editor for headers is #173. Until then they're only set in the file, and secret values don't work yet.
+28d. **Headers add up.** A model's requests carry the provider's headers and its own. If both have the same name, the model's is used. Neither can replace the headers Uncaged controls, such as the key or the OpenCode Go session (#136). If a header is invalid, requests it applies to aren't sent, and the error names it. That includes a provider's invalid header that a model would replace. Only OpenAI-compatible providers have headers, as today. The editor for them is #173. Until then they're only set in the file, and secret values don't work yet.
 28e. A model can't have its own address, key or command. That would be another provider, and a conversation's history could go somewhere its provider doesn't show.
-28f. **Limit for now: a model can't leave out a provider's header.** It can only add headers or replace a value. If one model must not get a header, set that header on the models that need it instead of on the provider. The model's editor says so next to inherited headers. Every other setting in 28a can be set back for one model, such as effort to "Provider's default".
+28f. **Limit for now: a model can't leave out a provider's header.** It can only add headers or replace a value. If one model must not get a header, set that header on the models that need it instead of on the provider. The model's editor says so next to inherited headers. Every other inherited setting can be replaced for one model, such as effort with "No preference".
 
 ### Effort and limits
 
 29. Effort follows 28a. A model without its own uses the provider's saved effort, so nothing changes on upgrade.
 30. A conversation uses the effort saved for its model until the user picks another in the footer. That choice belongs to the conversation. The menu offers:
     - the model's levels,
-    - "Provider's default", which sends no effort,
-    - "Use the model's setting", which removes the conversation's own choice.
+    - "No preference", which sends no effort. It's called "Default" today, which could now also mean the provider's setting or the default model,
+    - "Use saved setting", which removes the conversation's own choice.
 30a. **Send effort** and **Send reasoning back** are changed in Settings only, because they apply to every conversation with that model. When effort isn't sent for a model, the footer says "Effort not sent" instead of showing a level, and its menu links to the setting. Today, picking a level in the footer turns sending on again for all conversations.
 31. Choosing another model in a conversation drops its own effort choice, and the new model's saved effort applies. Levels differ between models, so carrying one over would be a guess. Choosing the same model again changes nothing.
 32. Changes in Settings reach conversations as follows:
@@ -168,12 +168,14 @@ The names and numbers are examples. The layout is a sketch, and the implementati
 
 39. A CLI agent is listed like any other provider. Its models are those it has reported, or the suggested ones before its first session, plus "Agent's own default".
 39a. If a CLI agent refuses the chosen model, or it isn't clear whether it accepted it, the message isn't sent, and the error offers "Agent's own default". If the agent says it can't switch models at all, it runs with its own, and the footer says so. The same goes for effort: the footer shows a level only once the agent has accepted it.
+39b. An agent isn't given the keys and settings of other providers, such as `UNCAGED_API_KEY`, when it's started.
 
 ### When a model can't be used
 
-40. If a conversation's provider was removed or can't be used, the footer shows the model's name with a warning, and a message isn't sent. The text and attachments stay where they were, and nothing that's running is cancelled for it. The user is told why, such as a missing key, and can choose another model or open Settings.
+40. If a conversation's provider was removed or can't be used, the footer shows the model's name with a warning, and a message isn't sent. The text and attachments stay where they were, and nothing that's running is cancelled for it. The user is told why, such as a missing key or an invalid header (28d), and can choose another model or open Settings.
 41. Uncaged never replaces a conversation's model with the default or any other. The history may contain things the user wouldn't send to another provider, and prices differ. When a conversation has messages but its model isn't known, it asks (47).
-41a. **A server can't pass a conversation on.** If a provider's server redirects a request to another address, Uncaged doesn't follow. The error shows where it pointed, so the user can change the provider's address if that's right.
+41a. **A server can't pass a conversation or a key on.** Uncaged never follows a redirect, neither for a conversation nor for loading the list of models. The error names the server it pointed to, so the user can change the provider's address if that's right.
+41b. **A key only goes to its provider's own address**, and to what's below it. Loading models asks nothing else on that server with the key, except addresses Uncaged itself knows for a named service, such as OpenCode Go.
 42. A model the provider no longer lists is still sent, since lists can be incomplete. If the provider refuses it, its error is shown.
 43. Adding a removed provider again doesn't reconnect old conversations, even with the same name and address. The user chooses a model once in each.
 44. With providers but no default, a new conversation shows "Choose a model" and doesn't send until one is chosen.
@@ -182,19 +184,21 @@ The names and numbers are examples. The layout is a sketch, and the implementati
 ### Upgrading, `engine.json` and scripts
 
 46. The active provider with its model becomes the default. The user does nothing, and new conversations behave as before.
+46a. A setup in `engine.json` is added to the providers only on the first start, when there's no `connections.json` yet. Later it's used as described in 49, so a removed provider can't come back from that file.
 47. **When a conversation has messages but no known model, Uncaged asks once before sending.** That's the case for conversations from before the upgrade, and when the saved choice was damaged, lost or written by a later version. The question offers the default first, so it's one click: "Continue with claude-sonnet-5-5 · Anthropic (Claude)" or "Choose another". The conversation keeps the answer.
 48. `engine.json` keeps its format. When the default is a saved provider's model, the file describes it, and scripts that read it keep working. With no default there's no file, as today without an active provider.
-48a. **Another provider's setup in `engine.json` is left alone.** Uncaged remembers what it last wrote there. If a person or script put a different server, command, model or key in the file, changes to providers don't overwrite or delete it. Only choosing a default in Uncaged replaces it, and that says so first. Uncaged's own file is updated with the default and removed with it.
-49. If `engine.json` describes a provider that isn't the saved default, or `UNCAGED_PROVIDER` is set, that setup is the default for new conversations, shown as "From engine.json" or "From UNCAGED_PROVIDER". The variable wins over the file, as today. `UNCAGED_MODEL`, `UNCAGED_BASE_URL`, `UNCAGED_API_KEY` and `UNCAGED_ACP_COMMAND` only matter together with it.
+48a. **Uncaged only changes an `engine.json` it wrote itself.** It marks the file, and notices any change made to it. A file that a person or script wrote or edited is theirs: Uncaged uses it (49), but never overwrites or deletes it. Only choosing a default replaces it, and that says so first. Uncaged's own file is updated with the default, and removed with it.
+49. If `engine.json` is someone's own (48a), or `UNCAGED_PROVIDER` is set, that setup is the default for new conversations, shown as "From engine.json" or "From UNCAGED_PROVIDER". The variable wins over the file, as today. While it's set, choosing a default is saved but doesn't apply yet, and Settings says so. `UNCAGED_MODEL`, `UNCAGED_BASE_URL`, `UNCAGED_API_KEY` and `UNCAGED_ACP_COMMAND` only matter together with it.
 49a. Such a setup is one address or command with one model. A conversation started with it stays with exactly that. If the setup later has another address, command or model, or is gone, the conversation asks for a model (40). A changed key doesn't matter. Today it would silently follow.
-50. `UNCAGED_ENABLED=0`, or `"enabled": false` in `engine.json`, turns the engine off for every conversation, as today. `UNCAGED_PROVIDER` or `UNCAGED_ENABLED=1` still overrides a disabled file. Choosing a default in Uncaged turns a disabled file on again, as **Use** does now. A file that can't be read turns the engine off too, as today, and the error says so.
-50a. **Values changed by hand in Uncaged's own `engine.json`**, such as the output limit, become that model's own settings (28a), and are kept after another default is chosen. They're read when Uncaged starts and before it changes the file. Headers are the exception: they're edited in `connections.json` (#136), and those apply.
-51. An older version of Uncaged can open the same files. It sees the default as the active provider, and ignores the models saved in conversations. Without a default, it shows no active model until one is chosen there. Anything it saves again loses what it doesn't know: the new settings from 28a and **Show in menu** in `connections.json`, and the model of a conversation it continues. If it saves any change to the providers, all conversations ask once after coming back (47), because an older version can give a new provider the identity of a removed one.
+50. `UNCAGED_ENABLED=0`, or `"enabled": false` in `engine.json`, turns the engine off for every conversation, as today. `UNCAGED_PROVIDER` or `UNCAGED_ENABLED=1` still overrides a disabled file. Choosing a default in Uncaged turns a disabled file on again, as **Use** does now. Nothing else does, such as saving a key or removing a provider. A file that can't be read turns the engine off too, as today, and the error says so.
+50a. **Editing `engine.json` by hand** therefore makes it the setup for new conversations, exactly as written, with its output limit, effort and headers. Conversations that use a saved provider keep that provider's settings. Settings shows that new conversations use the file. **Effort levels** are the exception: Uncaged updates them there itself, so a change to only those is overwritten. If a provider is removed while such a file still contains its key, the message says so.
+51. An older version of Uncaged can open the same files. It sees the default as the active provider, and ignores the models saved in conversations. Without a default, it shows no active model until one is chosen there. Without any provider, it adds the one in `engine.json`, if a person or script wrote one. Anything it saves again loses what it doesn't know: the new settings from 28a and **Show in menu** in `connections.json`, the service of a second account (22), which then shows as a custom endpoint, and the model of a conversation it continues. If it saves any change to the providers, all conversations ask once after coming back (47), because an older version can give a new provider the identity of a removed one.
 
 ### Privacy
 
 52. The saved choice holds the provider's ID, the model ID and the effort. For a setup from `engine.json` or variables, it holds a fingerprint of the address or command. It never holds a key, header or address.
 53. The choice isn't sent to the provider, apart from the model and effort fields every request already has.
+54. Keys and secret headers never appear in an error, a log or a saved conversation, whichever provider or server caused it.
 
 ## Acceptance criteria
 
@@ -212,6 +216,7 @@ The names and numbers are examples. The layout is a sketch, and the implementati
 - [ ] **Use** is gone, and the default is always visible in Settings (22, 24).
 - [ ] Switching between two CLI agents reaches the second one (38).
 - [ ] An existing setup, a hand-written `engine.json` and `UNCAGED_*` variables work without changes, and Uncaged doesn't overwrite a setup it didn't write (46–51).
+- [ ] A key never reaches another address, another agent, an error message or a saved conversation (39b, 41a, 41b, 54).
 
 ## Open questions
 
