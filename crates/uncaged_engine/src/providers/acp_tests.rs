@@ -106,11 +106,60 @@ fn set_config_option_params_follow_the_acp_schema() {
     );
 }
 
+#[test]
+fn a_reject_option_without_an_id_counts_as_absent() {
+    let params = json!({ "options": [{ "kind": "reject_once" }] });
+    assert_eq!(decline_outcome(&params), json!({ "outcome": "cancelled" }));
+}
+
+/// The declined message's opening for a request with this tool call title.
+fn declined_opening(title: &str) -> String {
+    let message = declined_message(&json!({ "toolCall": { "title": title } }));
+    let (opening, _) = message.split_once(". Uncaged can't").unwrap();
+    opening
+        .strip_prefix("Declined the agent's request for permission")
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a_title_is_shown_as_one_code_span() {
+    assert_eq!(
+        declined_opening("Write /tmp/hello.txt"),
+        ": `Write /tmp/hello.txt`"
+    );
+    // Several lines become one.
+    assert_eq!(
+        declined_opening("cat <<EOF\n  [a](http://x)\nEOF"),
+        ": `cat <<EOF [a](http://x) EOF`"
+    );
+    // Claude Code's own wrapping and escaping are undone, and the frame outgrows the
+    // backticks left inside.
+    assert_eq!(declined_opening("`ls -la`"), ": `ls -la`");
+    assert_eq!(
+        declined_opening("`echo \\`date\\` done`"),
+        ": ``echo `date` done``"
+    );
+    assert_eq!(declined_opening("a ``b`` c"), ": ```a ``b`` c```");
+    assert_eq!(declined_opening("run `date`"), ": `` run `date` ``");
+    // A blank title is no title.
+    assert_eq!(declined_opening(" \n "), "");
+    assert_eq!(declined_opening("``"), "");
+}
+
+#[test]
+fn a_long_title_is_cut() {
+    let exact = "é".repeat(200);
+    assert_eq!(declined_opening(&exact), format!(": `{exact}`"));
+    assert_eq!(declined_opening(&"é".repeat(201)), format!(": `{exact}…`"));
+}
+
 /// End-to-end turns against a fake agent: a small `sh` script that logs each
 /// request and answers it with recorded ACP JSON. No real CLI agent runs.
 #[cfg(unix)]
 mod fake_agent {
     use std::path::PathBuf;
+    use std::time::Duration;
 
     use futures::StreamExt as _;
     use serde_json::{Value, json};
@@ -121,6 +170,9 @@ mod fake_agent {
     /// Answers `initialize`, `session/new` (with `session_new.json`),
     /// `session/set_config_option` (with `set_config_option.json`), `session/prompt`
     /// (one text chunk, then `end_turn`) and anything else with `{}`.
+    ///
+    /// With `agent_messages.jsonl`, `session/prompt` first sends each of its lines, and
+    /// for a line with an `id` waits for the reply, logged to `replies.jsonl`.
     const SCRIPT: &str = r#"
 dir="$1"
 while IFS= read -r line; do
@@ -131,6 +183,14 @@ while IFS= read -r line; do
     *'"method":"session/new"'*) result=$(cat "$dir/session_new.json") ;;
     *'"method":"session/set_config_option"'*) result=$(cat "$dir/set_config_option.json") ;;
     *'"method":"session/prompt"'*)
+      if [ -f "$dir/agent_messages.jsonl" ]; then
+        while IFS= read -r message <&3; do
+          printf '%s\n' "$message"
+          case "$message" in
+            *'"id":'*) IFS= read -r reply; printf '%s\n' "$reply" >> "$dir/replies.jsonl" ;;
+          esac
+        done 3< "$dir/agent_messages.jsonl"
+      fi
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_fake","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}'
       result='{"stopReason":"end_turn"}' ;;
     *) result='{}' ;;
@@ -202,6 +262,15 @@ done
             .unwrap();
         }
 
+        /// What the agent sends during each later `session/prompt`, before its answer.
+        fn sends(&self, messages: &[Value]) {
+            let lines: String = messages
+                .iter()
+                .map(|message| format!("{message}\n"))
+                .collect();
+            std::fs::write(self.dir.path().join("agent_messages.jsonl"), lines).unwrap();
+        }
+
         fn path(&self, name: &str) -> String {
             self.dir.path().join(name).to_string_lossy().into_owned()
         }
@@ -212,7 +281,16 @@ done
 
         /// Every request the agent received, in order.
         fn requests(&self) -> Vec<Value> {
-            std::fs::read_to_string(PathBuf::from(self.path("requests.jsonl")))
+            self.logged("requests.jsonl")
+        }
+
+        /// Every reply to the agent's own requests, in order.
+        fn replies(&self) -> Vec<Value> {
+            self.logged("replies.jsonl")
+        }
+
+        fn logged(&self, name: &str) -> Vec<Value> {
+            std::fs::read_to_string(PathBuf::from(self.path(name)))
                 .unwrap_or_default()
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
@@ -253,7 +331,7 @@ done
             }
         }
 
-        async fn run(&self, provider: &AcpProvider) {
+        async fn run(&self, provider: &AcpProvider) -> Vec<ProviderEvent> {
             let provider = AcpProvider {
                 conversation_id: self.conversation_id.clone(),
                 ..provider.clone()
@@ -264,11 +342,17 @@ done
                 tools: vec![],
                 ..Default::default()
             };
-            let events: Vec<ProviderEvent> = provider.stream(conversation).collect().await;
+            let events: Vec<ProviderEvent> = tokio::time::timeout(
+                Duration::from_secs(10),
+                provider.stream(conversation).collect(),
+            )
+            .await
+            .expect("the turn hangs");
             assert!(
                 matches!(events.last(), Some(ProviderEvent::Done)),
                 "the turn finishes: {events:?}"
             );
+            events
         }
     }
 
@@ -534,6 +618,209 @@ done
         assert_eq!(
             agent.params_of("session/set_model")[0],
             json!({ "sessionId": "sess_fake", "modelId": "sonnet" })
+        );
+    }
+
+    const DECLINED: &str = "Declined the agent's request for permission: `Write /tmp/hello.txt`. \
+        Uncaged can't show approval prompts for CLI agents yet. To allow this, change the CLI's \
+        own permission settings.";
+    const DECLINED_UNTITLED: &str = "Declined the agent's request for permission. Uncaged can't \
+        show approval prompts for CLI agents yet. To allow this, change the CLI's own permission \
+        settings.";
+    const WRITE: Option<&str> = Some("Write /tmp/hello.txt");
+    const SEARCH: Option<&str> = Some("mcp__uncaged__search_codebase");
+
+    /// A permission request offering one option of each of `kinds`, with the kind as
+    /// its id.
+    fn permission_request(id: Value, title: Option<&str>, kinds: &[&str]) -> Value {
+        let options: Vec<Value> = kinds
+            .iter()
+            .map(|kind| json!({ "optionId": kind, "kind": kind, "name": kind }))
+            .collect();
+        let mut tool_call = json!({ "toolCallId": "call_1" });
+        if let Some(title) = title {
+            tool_call["title"] = json!(title);
+        }
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "session/request_permission",
+            "params": { "sessionId": "sess_fake", "toolCall": tool_call, "options": options }
+        })
+    }
+
+    fn chunk(text: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": { "sessionId": "sess_fake", "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": text }
+            } }
+        })
+    }
+
+    fn selected(id: Value, option_id: &str) -> Value {
+        let outcome = json!({ "outcome": "selected", "optionId": option_id });
+        json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } })
+    }
+
+    fn cancelled(id: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": { "outcome": "cancelled" } } })
+    }
+
+    /// One turn in which the agent sends `messages`, then says "ok". Returns the
+    /// replies it got and the conversation's text.
+    async fn turn_with(conversation_id: &str, messages: &[Value]) -> (Vec<Value>, String) {
+        let agent = FakeAgent::new(json!([]));
+        agent.sends(messages);
+        let turns = Turns::new(conversation_id);
+        let events = turns
+            .run(&provider(&agent, AcpEffort::ClaudeCodeOptions, None))
+            .await;
+        let text = events
+            .into_iter()
+            .filter_map(|event| {
+                if let ProviderEvent::TextDelta(text) = event {
+                    Some(text)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        (agent.replies(), text)
+    }
+
+    const ALL_KINDS: &[&str] = &["allow_always", "allow_once", "reject_once", "reject_always"];
+
+    #[tokio::test]
+    async fn a_permission_request_is_declined_with_reject_once() {
+        let (replies, text) = turn_with(
+            "acp-tests-reject-once",
+            &[permission_request(json!(0), WRITE, ALL_KINDS)],
+        )
+        .await;
+        assert_eq!(replies, [selected(json!(0), "reject_once")]);
+        assert_eq!(text, format!("{DECLINED}\n\nok"));
+    }
+
+    #[tokio::test]
+    async fn without_reject_once_a_permission_request_is_cancelled() {
+        let (replies, text) = turn_with(
+            "acp-tests-cancelled",
+            &[
+                permission_request(
+                    json!(0),
+                    WRITE,
+                    &["allow_always", "allow_once", "reject_always"],
+                ),
+                permission_request(json!(1), None, &[]),
+            ],
+        )
+        .await;
+        assert_eq!(replies, [cancelled(json!(0)), cancelled(json!(1))]);
+        // Each request gets its own paragraph.
+        assert_eq!(text, format!("{DECLINED}\n\n{DECLINED_UNTITLED}\n\nok"));
+    }
+
+    #[tokio::test]
+    async fn the_declined_message_is_a_paragraph_between_the_agents_text() {
+        let (_, text) = turn_with(
+            "acp-tests-paragraph",
+            &[
+                chunk("I'll write it."),
+                permission_request(json!(0), WRITE, ALL_KINDS),
+                chunk("It was"),
+                chunk(" refused."),
+            ],
+        )
+        .await;
+        assert_eq!(
+            text,
+            format!("I'll write it.\n\n{DECLINED}\n\nIt was refused.ok")
+        );
+    }
+
+    #[tokio::test]
+    async fn uncageds_own_code_search_is_still_allowed() {
+        let (replies, text) = turn_with(
+            "acp-tests-own-search",
+            &[permission_request(json!(0), SEARCH, ALL_KINDS)],
+        )
+        .await;
+        assert_eq!(replies, [selected(json!(0), "allow_always")]);
+        assert_eq!(text, "ok");
+    }
+
+    #[tokio::test]
+    async fn code_search_with_no_allow_option_is_declined() {
+        let (replies, text) = turn_with(
+            "acp-tests-own-search-no-allow",
+            &[permission_request(json!(0), SEARCH, &["reject_once"])],
+        )
+        .await;
+        assert_eq!(replies, [selected(json!(0), "reject_once")]);
+        assert!(text.starts_with("Declined the agent's request"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_request_with_the_awaited_id_is_not_taken_for_the_response() {
+        // A fresh Claude Code session with no model sends `session/prompt` as id 3.
+        let (replies, text) = turn_with(
+            "acp-tests-same-id",
+            &[permission_request(json!(3), WRITE, ALL_KINDS)],
+        )
+        .await;
+        assert_eq!(replies, [selected(json!(3), "reject_once")]);
+        assert_eq!(text, format!("{DECLINED}\n\nok"));
+    }
+
+    #[tokio::test]
+    async fn a_string_request_id_is_echoed() {
+        let (replies, _) = turn_with(
+            "acp-tests-string-id",
+            &[permission_request(json!("req-1"), WRITE, ALL_KINDS)],
+        )
+        .await;
+        assert_eq!(replies, [selected(json!("req-1"), "reject_once")]);
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_request_gets_method_not_found() {
+        let (replies, text) = turn_with(
+            "acp-tests-unsupported",
+            &[json!({
+                "jsonrpc": "2.0", "id": "fs-1", "method": "fs/read_text_file",
+                "params": { "path": "/tmp/hello.txt" }
+            })],
+        )
+        .await;
+        assert_eq!(
+            replies,
+            [json!({
+                "jsonrpc": "2.0", "id": "fs-1",
+                "error": { "code": -32601, "message": "Method not found" }
+            })]
+        );
+        assert_eq!(text, "ok");
+    }
+
+    #[tokio::test]
+    async fn a_notification_gets_no_reply() {
+        let agent = FakeAgent::new(json!([]));
+        agent.sends(&[json!({ "jsonrpc": "2.0", "method": "agent/progress", "params": {} })]);
+        let turns = Turns::new("acp-tests-notification");
+        let provider = provider(&agent, AcpEffort::ClaudeCodeOptions, None);
+        turns.run(&provider).await;
+        // By the time the second prompt is answered, the agent has read anything sent
+        // during the first.
+        turns.run(&provider).await;
+        // A reply would be a line without a method, which `methods` can't read.
+        assert_eq!(
+            agent.methods(),
+            [
+                "initialize",
+                "session/new",
+                "session/prompt",
+                "session/prompt"
+            ]
         );
     }
 }
