@@ -233,15 +233,24 @@ impl TerminalView {
             .as_ref(ctx)
             .pending_context_block_ids()
             .clone();
-        let was_in_agent_view_already = self
+        let previous_conversation_id = self
             .agent_view_controller
             .as_ref(ctx)
             .agent_view_state()
-            .is_active();
+            .active_conversation_id();
+        let was_in_agent_view_already = previous_conversation_id.is_some();
 
         let conversation_id = self.agent_view_controller.update(ctx, |controller, ctx| {
             controller.try_enter_agent_view(conversation_id, origin.clone(), ctx)
         })?;
+
+        // The commands run in the conversation before go with its messages, not with this
+        // one's. The model also drops them when it hears of the change, but the initial
+        // prompt is sent before that.
+        if previous_conversation_id.is_some_and(|id| id != conversation_id) {
+            self.ai_context_model
+                .update(ctx, |model, _| model.clear_auto_attached_blocks());
+        }
 
         // Associate pending context blocks with the new conversation so they remain
         // visible in the agent view. This must happen after the conversation is created
@@ -292,13 +301,24 @@ impl TerminalView {
                     }
                 });
 
-                self.ai_controller.update(ctx, |controller, ctx| {
-                    controller.send_user_query_in_conversation(
-                        initial_prompt,
-                        conversation_id,
-                        ctx,
-                    );
+                let is_from_input = matches!(origin, AgentViewEntryOrigin::Input { .. });
+                let is_held_back = self.input.update(ctx, |input, ctx| {
+                    let is_held_back =
+                        input.holds_back_literal_prompt(&initial_prompt, conversation_id, ctx);
+                    if is_from_input && !is_held_back {
+                        input.stop_loading_images(ctx);
+                    }
+                    is_held_back
                 });
+                if !is_held_back {
+                    self.ai_controller.update(ctx, |controller, ctx| {
+                        controller.send_user_query_in_conversation(
+                            initial_prompt,
+                            conversation_id,
+                            ctx,
+                        );
+                    });
+                }
             } else {
                 let appearance = Appearance::handle(ctx).as_ref(ctx);
                 let message = Message::new(vec![

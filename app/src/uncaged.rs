@@ -1201,6 +1201,11 @@ mod imp {
         })
     }
 
+    /// About how many tokens a message from the user takes, by the texts it's made of.
+    pub fn message_tokens<'a>(texts: impl IntoIterator<Item = &'a str>) -> u32 {
+        uncaged_engine::message_tokens(texts)
+    }
+
     /// Find out, in the background, how large the window of the model in use is. Call after
     /// a reply: a server that loads models on demand has it loaded then.
     pub fn check_window(context: &ActiveContext) {
@@ -1562,6 +1567,9 @@ mod imp {
     pub fn active_context() -> Option<ActiveContext> {
         None
     }
+    pub fn message_tokens<'a>(_texts: impl IntoIterator<Item = &'a str>) -> u32 {
+        0
+    }
     pub fn check_window(_context: &ActiveContext) {}
     pub fn effort_styles(_preset: &str, _wire: &str) -> Vec<EffortStyleOption> {
         Vec::new()
@@ -1646,9 +1654,9 @@ mod imp {
 pub use imp::{
     activate, active_context, add_configured, catalog_sections, check_window, connect, connections,
     discover_models, discovery, effort_styles, effort_view, engine_active, format_effort_levels,
-    known_limits, managed_headers, model_effort, parse_effort_levels, preset_allows_multiple,
-    preset_seed, refresh_models, remove, secret_is_for, set_effort, set_model, set_model_control,
-    try_again, update,
+    known_limits, managed_headers, message_tokens, model_effort, parse_effort_levels,
+    preset_allows_multiple, preset_seed, refresh_models, remove, secret_is_for, set_effort,
+    set_model, set_model_control, try_again, update,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]

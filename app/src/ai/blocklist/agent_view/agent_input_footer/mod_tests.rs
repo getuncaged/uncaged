@@ -8,6 +8,7 @@ use uncaged_ui::App;
 
 use super::*;
 use crate::ai::agent::conversation::AIConversationId;
+use crate::ai::agent::AIAgentExchangeId;
 use crate::test_util::assert_eventually;
 use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
 
@@ -158,5 +159,34 @@ fn the_details_open_from_the_ring_and_close_with_escape_or_another_conversation(
         assert!(act(&mut app, AgentInputFooterAction::ToggleContextDetails));
         start_conversation(&mut app, &footer);
         assert!(!footer.read(&app, |footer, _| footer.context_details_open));
+    });
+}
+
+#[test]
+fn a_reply_that_is_streaming_doesnt_change_the_context_usage() {
+    App::test((), |mut app| async move {
+        let _flag = FeatureFlag::ContextWindowUsageV2.override_enabled(true);
+        let (footer, conversation_id) = footer_with_conversation(&mut app, None);
+        let changes = Rc::new(Cell::new(0));
+        app.update(|ctx| {
+            let changes = changes.clone();
+            ctx.subscribe_to_view(&footer, move |_, event, _| {
+                if matches!(event, AgentInputFooterEvent::ContextUsageChanged) {
+                    changes.set(changes.get() + 1);
+                }
+            });
+        });
+        let terminal_view_id = footer.read(&app, |footer, _| footer.terminal_view_id);
+        BlocklistAIHistoryModel::handle(&app).update(&mut app, |_, ctx| {
+            ctx.emit(BlocklistAIHistoryEvent::UpdatedStreamingExchange {
+                exchange_id: AIAgentExchangeId::new(),
+                terminal_view_id,
+                conversation_id,
+                is_hidden: false,
+            });
+        });
+        assert_eq!(changes.get(), 0);
+        finish_reply(&mut app, conversation_id, 1_000, 0);
+        assert!(changes.get() > 0);
     });
 }

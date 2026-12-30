@@ -20,18 +20,18 @@ cask "uncaged" do
   # (e.g. tag v0.2.3 -> version "0.2.3"). Pinned to the current release; on each
   # new release, bump `version` and both per-arch `sha256` below to that tag's
   # DMG checksums (see "Updating the cask").
-  version "0.3.11"
+  version "0.3.12"
 
   # Per-arch DMGs (there is no universal DMG). Homebrew picks the block matching
   # the host. The download URL points at a versioned release asset (not /latest/)
   # so Homebrew can verify the checksum deterministically.
   on_arm do
-    sha256 "13141cbaf03d6b552d661690bcd828af017ee64f1b7dee86900fc3a5144b8eed"
+    sha256 "22986d5d6d6f92dccdaea10d7a33fb27c9a73afbd7b6e08f190ca228791265d7"
     url "https://github.com/getuncaged/uncaged/releases/download/v#{version}/Uncaged-macos-aarch64.dmg",
         verified: "github.com/getuncaged/uncaged/"
   end
   on_intel do
-    sha256 "4c51265e0a301d3e846314d0a320e4c364de8530b52790e26430ca2ce5e9823b"
+    sha256 "28028ed680b2c7b77c753919a636cfa0f0bc8cea13035cd59363d09ae98f01c7"
     url "https://github.com/getuncaged/uncaged/releases/download/v#{version}/Uncaged-macos-x86_64.dmg",
         verified: "github.com/getuncaged/uncaged/"
   end

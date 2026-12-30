@@ -12,7 +12,8 @@
 //!
 //! IMPORTANT, documented honestly: an ACP agent runs *its own* tool loop in its
 //! *own* process, so this path does NOT drive Warp's native client-side tools /
-//! permission UI — it surfaces the agent's text output. The one native feature it does
+//! permission UI — it surfaces the agent's text output. A permission request is
+//! therefore declined, and the text says so. The one native feature it does
 //! get is codebase search: every session is handed Uncaged's code search MCP server
 //! (see [`crate::code_search`]) when the agent can reach HTTP MCP servers. For the full native
 //! Agent Mode experience powered by your own model, use the Anthropic or
@@ -535,27 +536,25 @@ async fn send(
     method: &str,
     params: Value,
 ) -> anyhow::Result<()> {
-    let line = serde_json::to_string(&json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": method,
-        "params": params,
-    }))?;
-    stdin.write_all(line.as_bytes()).await?;
-    stdin.write_all(b"\n").await?;
-    stdin.flush().await?;
-    Ok(())
+    write_message(
+        stdin,
+        &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+    )
+    .await
 }
 
 /// Read lines until the JSON-RPC response with `id` arrives, forwarding any
-/// `session/update` text chunks to the event stream along the way, and answering the
-/// agent's permission requests for Uncaged's own code search tool.
+/// `session/update` text chunks to the event stream along the way, and answering every
+/// request the agent makes, since it waits for the reply before going on.
 async fn read_result(
     lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     stdin: &mut tokio::process::ChildStdin,
     id: u64,
     tx: &mpsc::UnboundedSender<ProviderEvent>,
 ) -> anyhow::Result<Value> {
+    // A declined message is a paragraph of its own among the agent's text.
+    let mut sent_text = false;
+    let mut after_declined = false;
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
@@ -564,29 +563,31 @@ async fn read_result(
             continue;
         };
 
-        // Notification: streamed agent output.
-        if message.get("method").and_then(Value::as_str) == Some("session/update") {
-            if let Some(text) = extract_chunk_text(&message) {
-                let _ = tx.unbounded_send(ProviderEvent::TextDelta(text));
+        // A request or notification from the agent. Never a response, even with the id
+        // being waited for: both sides number their own requests.
+        if let Some(method) = message.get("method") {
+            let method = method.as_str().unwrap_or_default();
+            // Notification: streamed agent output.
+            if method == "session/update" {
+                if let Some(mut text) = extract_chunk_text(&message).filter(|t| !t.is_empty()) {
+                    if after_declined {
+                        text.insert_str(0, "\n\n");
+                    }
+                    let _ = tx.unbounded_send(ProviderEvent::TextDelta(text));
+                    sent_text = true;
+                    after_declined = false;
+                }
+            } else if let Some(request_id) = message.get("id")
+                && let Some(mut declined) =
+                    answer_request(stdin, request_id, method, message.get("params")).await?
+            {
+                if sent_text {
+                    declined.insert_str(0, "\n\n");
+                }
+                let _ = tx.unbounded_send(ProviderEvent::TextDelta(declined));
+                sent_text = true;
+                after_declined = true;
             }
-            continue;
-        }
-
-        // The agent asking to run Uncaged's code search: it only reads the on-device
-        // index, so allow it rather than leave the turn waiting on a prompt the text
-        // bridge can't show.
-        if message.get("method").and_then(Value::as_str) == Some("session/request_permission")
-            && let Some(request_id) = message.get("id")
-            && let Some(params) = message.get("params")
-            && code_search::is_own_tool_permission(params)
-            && let Some(option_id) = allow_option(params)
-        {
-            respond(
-                stdin,
-                request_id,
-                json!({ "outcome": { "outcome": "selected", "optionId": option_id } }),
-            )
-            .await?;
             continue;
         }
 
@@ -605,31 +606,158 @@ async fn read_result(
     anyhow::bail!("ACP agent closed the stream before responding");
 }
 
+/// Reply to a request from the agent. Returns what to tell the user, if anything was
+/// declined.
+async fn answer_request(
+    stdin: &mut tokio::process::ChildStdin,
+    request_id: &Value,
+    method: &str,
+    params: Option<&Value>,
+) -> anyhow::Result<Option<String>> {
+    if method != "session/request_permission" {
+        respond_error(stdin, request_id, -32601, "Method not found").await?;
+        return Ok(None);
+    }
+    let params = params.unwrap_or(&Value::Null);
+
+    // The agent asking to run Uncaged's code search: it only reads the on-device
+    // index, so allow it.
+    if code_search::is_own_tool_permission(params)
+        && let Some(option_id) = allow_option(params)
+    {
+        respond(
+            stdin,
+            request_id,
+            json!({ "outcome": { "outcome": "selected", "optionId": option_id } }),
+        )
+        .await?;
+        return Ok(None);
+    }
+
+    // The text bridge can't show a prompt, so nothing else is allowed.
+    respond(
+        stdin,
+        request_id,
+        json!({ "outcome": decline_outcome(params) }),
+    )
+    .await?;
+    Ok(Some(declined_message(params)))
+}
+
 /// Write one JSON-RPC response line to the agent's stdin.
 async fn respond(
     stdin: &mut tokio::process::ChildStdin,
     id: &Value,
     result: Value,
 ) -> anyhow::Result<()> {
-    let line = serde_json::to_string(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))?;
+    write_message(
+        stdin,
+        &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+    )
+    .await
+}
+
+/// Write one JSON-RPC error response line to the agent's stdin.
+async fn respond_error(
+    stdin: &mut tokio::process::ChildStdin,
+    id: &Value,
+    code: i64,
+    message: &str,
+) -> anyhow::Result<()> {
+    let error = json!({ "code": code, "message": message });
+    write_message(
+        stdin,
+        &json!({ "jsonrpc": "2.0", "id": id, "error": error }),
+    )
+    .await
+}
+
+async fn write_message(
+    stdin: &mut tokio::process::ChildStdin,
+    message: &Value,
+) -> anyhow::Result<()> {
+    let line = serde_json::to_string(message)?;
     stdin.write_all(line.as_bytes()).await?;
     stdin.write_all(b"\n").await?;
     stdin.flush().await?;
     Ok(())
 }
 
-/// The option of a permission request that allows the call, preferring "allow always"
-/// so the agent stops asking for the rest of the session.
+/// The option of a permission request that allows the call, preferring "allow once":
+/// "allow always" can leave a lasting permission the user didn't choose.
 fn allow_option(params: &Value) -> Option<String> {
-    let options = params.get("options")?.as_array()?;
-    ["allow_always", "allow_once"].iter().find_map(|kind| {
-        options
-            .iter()
-            .find(|option| option.get("kind").and_then(Value::as_str) == Some(kind))
-            .and_then(|option| option.get("optionId"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    })
+    ["allow_once", "allow_always"]
+        .iter()
+        .find_map(|kind| option_of_kind(params, kind))
+}
+
+/// The id of a permission request's option of this `kind`.
+fn option_of_kind(params: &Value, kind: &str) -> Option<String> {
+    params
+        .get("options")?
+        .as_array()?
+        .iter()
+        .filter(|option| option.get("kind").and_then(Value::as_str) == Some(kind))
+        .find_map(|option| option.get("optionId").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+/// The `outcome` that declines a permission request. Never `reject_always`: that would
+/// store a lasting refusal the user didn't choose.
+fn decline_outcome(params: &Value) -> Value {
+    match option_of_kind(params, "reject_once") {
+        Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
+        None => json!({ "outcome": "cancelled" }),
+    }
+}
+
+/// What the conversation says about a declined permission request.
+fn declined_message(params: &Value) -> String {
+    let title = params
+        .pointer("/toolCall/title")
+        .and_then(Value::as_str)
+        .and_then(title_code_span)
+        .map(|title| format!(": {title}"))
+        .unwrap_or_default();
+    format!(
+        "Declined the agent's request for permission{title}. Uncaged can't show approval \
+         prompts for CLI agents yet. To allow this, change the CLI's own permission settings."
+    )
+}
+
+/// A tool call's title as one short code span, so that what the agent wrote can't
+/// render as links or formatting. `None` for a blank title.
+fn title_code_span(title: &str) -> Option<String> {
+    const MAX_CHARS: usize = 200;
+    // Claude Code already wraps a command in backticks, escaping the ones inside.
+    let title = match title
+        .strip_prefix('`')
+        .and_then(|rest| rest.strip_suffix('`'))
+    {
+        Some(inner) => inner.replace("\\`", "`"),
+        None => title.to_string(),
+    };
+    let mut title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        return None;
+    }
+    if let Some((end, _)) = title.char_indices().nth(MAX_CHARS) {
+        title.truncate(end);
+        title.push('…');
+    }
+    // The frame must be longer than any run of backticks inside it.
+    let longest_run = title
+        .split(|c| c != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    let frame = "`".repeat(longest_run + 1);
+    let pad = if title.starts_with('`') || title.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    Some(format!("{frame}{pad}{title}{pad}{frame}"))
 }
 
 /// Whether the agent's `initialize` result says it can connect to HTTP MCP servers.
