@@ -2023,6 +2023,7 @@ async fn a_secret_header_is_sent_and_never_shown_or_redirected() {
 /// the one its headers were checked for.
 #[test]
 fn a_request_with_headers_goes_to_the_checked_url() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let mut client = provider("", "chat", None);
     let rules: crate::StoredHeaders = serde_json::from_value(json!({
         "X-Team":{"secret":"sentinel","destination":"https://example.org/v1"}

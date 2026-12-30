@@ -1573,7 +1573,6 @@ impl CustomEndpointModal {
         ))
     }
 
-    /// A text field, whose position is kept so [`Self::focus_field`] can scroll to it.
     fn render_error(text: String, appearance: &Appearance) -> Box<dyn Element> {
         Container::new(
             ConstrainedBox::new(
@@ -2576,6 +2575,7 @@ impl View for CustomEndpointModal {
 /// Where the scrolling part, the fields, was painted.
 const FIELDS_POSITION_ID: &str = "connection_editor_fields";
 
+/// A text field that records its position so [`CustomEndpointModal::focus_field`] can scroll to it.
 fn render_input(
     editor: &ViewHandle<EditorView>,
     width: f32,
