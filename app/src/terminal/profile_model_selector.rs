@@ -153,6 +153,8 @@ pub struct ProfileModelSelector {
     is_profile_menu_open: bool,
     is_model_menu_open: bool,
     is_effort_menu_open: bool,
+    /// Uncaged: the connection and model the effort menu's choices are for.
+    effort_menu_target: Option<(String, String)>,
     terminal_view_id: EntityId,
     profile_mouse_state: MouseStateHandle,
     model_mouse_state: MouseStateHandle,
@@ -329,6 +331,7 @@ impl ProfileModelSelector {
         let Some(conn) = Self::uncaged_effort_connection() else {
             return;
         };
+        self.effort_menu_target = Some((conn.id.clone(), conn.model.clone()));
         let mut selected_index = 0;
         let mut items: Vec<MenuItem<ProfileModelSelectorAction>> =
             Self::effort_menu_levels(&conn.effort)
@@ -836,6 +839,13 @@ impl ProfileModelSelector {
             },
         );
 
+        // Settings and the other panes switch connections, models and efforts too.
+        let _ = ctx.spawn_stream_local(
+            crate::uncaged::watch_connections(),
+            |me, (), ctx| me.show_changed_connection(ctx),
+            |_, _| {},
+        );
+
         let mut me = Self {
             profile_button,
             model_button,
@@ -852,6 +862,7 @@ impl ProfileModelSelector {
             is_profile_menu_open: false,
             is_model_menu_open: false,
             is_effort_menu_open: false,
+            effort_menu_target: None,
             terminal_view_id,
             profile_mouse_state: Default::default(),
             model_mouse_state: Default::default(),
@@ -865,6 +876,19 @@ impl ProfileModelSelector {
         };
         me.refresh_state(ctx);
         me
+    }
+
+    /// Uncaged: show the active connection as it is now. The button reads it when it's
+    /// drawn. An effort menu that's open for another connection or model would change that
+    /// one, so it closes.
+    fn show_changed_connection(&mut self, ctx: &mut ViewContext<Self>) {
+        if self.is_effort_menu_open {
+            let target = Self::uncaged_effort_connection().map(|conn| (conn.id, conn.model));
+            if target != self.effort_menu_target {
+                self.set_effort_menu_visibility(false, ctx);
+            }
+        }
+        ctx.notify();
     }
 
     pub fn set_profile_menu_visibility(&mut self, is_open: bool, ctx: &mut ViewContext<Self>) {

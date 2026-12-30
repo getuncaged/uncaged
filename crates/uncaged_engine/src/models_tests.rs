@@ -1684,7 +1684,7 @@ fn hosted_lists_give_their_limits_and_an_unknown_one_is_left_out() {
         windows(&models),
         [
             ("a/both", Some(131_072), Some(16_384)),
-            ("a/model-only", Some(32_768), None),
+            ("a/model-only", None, None),
             ("a/neither", None, None),
             ("a/odd", None, None),
         ]

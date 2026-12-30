@@ -587,6 +587,7 @@ impl ToolRegistry {
         match name {
             BUILTIN_RUN_SHELL => Some(tc::Tool::RunShellCommand(tc::RunShellCommand {
                 command: str_field(input, "command"),
+                risk_category: command_risk(input).into(),
                 ..Default::default()
             })),
             BUILTIN_READ_FILES => {
@@ -784,7 +785,14 @@ pub(crate) fn decode_tool_call_named(
 ) -> ToolUse {
     use api::message::tool_call::Tool;
     let (name, input) = match &call.tool {
-        Some(Tool::RunShellCommand(c)) => (BUILTIN_RUN_SHELL, json!({ "command": c.command })),
+        Some(Tool::RunShellCommand(c)) => {
+            let mut input = json!({ "command": c.command });
+            // Calls from before the parameter existed replay as they were made.
+            if let Some(risk) = command_risk_label(c.risk_category()) {
+                input["risk"] = json!(risk);
+            }
+            (BUILTIN_RUN_SHELL, input)
+        }
         Some(Tool::ReadFiles(r)) => {
             let paths: Vec<String> = r.files.iter().map(|f| f.name.clone()).collect();
             (BUILTIN_READ_FILES, json!({ "paths": paths }))
@@ -1422,6 +1430,31 @@ fn format_mcp(r: &api::CallMcpToolResult) -> (String, bool) {
 
 // ---- JSON Schemas for built-in tools ----
 
+/// What the model said `run_shell_command` would do. A missing or unknown label
+/// stays unspecified, which the client treats as needing the user's approval.
+fn command_risk(input: &Value) -> api::RiskCategory {
+    match input.get("risk").and_then(Value::as_str) {
+        Some("read_only") => api::RiskCategory::ReadOnly,
+        Some("local_change") => api::RiskCategory::NontrivialLocalChange,
+        Some("external_change") => api::RiskCategory::ExternalChange,
+        Some("destructive") => api::RiskCategory::Risky,
+        Some(_) | None => api::RiskCategory::Unspecified,
+    }
+}
+
+/// The label [`command_risk`] reads as `risk`.
+fn command_risk_label(risk: api::RiskCategory) -> Option<&'static str> {
+    match risk {
+        api::RiskCategory::Unspecified => None,
+        api::RiskCategory::ReadOnly => Some("read_only"),
+        api::RiskCategory::TrivialLocalChange | api::RiskCategory::NontrivialLocalChange => {
+            Some("local_change")
+        }
+        api::RiskCategory::ExternalChange => Some("external_change"),
+        api::RiskCategory::Risky => Some("destructive"),
+    }
+}
+
 fn spec_run_shell() -> ToolSpec {
     ToolSpec {
         name: BUILTIN_RUN_SHELL.into(),
@@ -1433,9 +1466,21 @@ fn spec_run_shell() -> ToolSpec {
         schema: json!({
             "type": "object",
             "properties": {
-                "command": { "type": "string", "description": "The shell command to run." }
+                "command": { "type": "string", "description": "The shell command to run." },
+                "risk": {
+                    "type": "string",
+                    "enum": ["read_only", "local_change", "external_change", "destructive"],
+                    "description": "The most serious thing any part of the command does. \
+                        read_only: only reads, and changes nothing anywhere. local_change: \
+                        creates or changes files, packages, settings or processes on this \
+                        machine. external_change: changes something outside this machine, or \
+                        sends data out, such as a push, a deploy or an upload. destructive: \
+                        deletes, overwrites or rewrites something that may not be \
+                        recoverable, or runs with elevated rights. If unsure, pick the more \
+                        serious one."
+                }
             },
-            "required": ["command"]
+            "required": ["command", "risk"]
         }),
     }
 }

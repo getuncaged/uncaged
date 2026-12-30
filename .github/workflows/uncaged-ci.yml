@@ -10,8 +10,22 @@ on:
   push:
     # main is where Uncaged's work lands and releases are cut from.
     branches: [master, main, uncaged-0.3]
+    # Skip CI when nothing but documents changed. A pull request is judged by all of
+    # its changes, not only the last commit. Keep this list narrow: other Markdown files
+    # are part of the app, such as the skills in resources/bundled.
+    # If a job here is ever made a required check, remove this: a skipped workflow
+    # never reports, so the pull request would wait forever.
+    paths-ignore:
+      - "*.md" # top level only
+      - "docs/**"
+      - "specs/**"
   pull_request:
     branches: [master, main, uncaged-0.3]
+    # The same list as above.
+    paths-ignore:
+      - "*.md"
+      - "docs/**"
+      - "specs/**"
 
 # Cancel superseded runs on the same ref to save runner minutes.
 concurrency:
@@ -34,6 +48,10 @@ jobs:
   #
   # The advisory unit tests live in their own non-blocking job so a slow or
   # flaky test never holds up (or, by hitting the job ceiling, cancels) a lint.
+  #
+  # macOS machines can be scarce. A job that never gets one is cancelled after
+  # 15 minutes, and uncaged-ci-restart.yml then restarts it. Use as few macOS
+  # jobs as possible.
   macos-clippy-default:
     name: Lint (macOS, default features)
     runs-on: macos-latest
@@ -110,9 +128,19 @@ jobs:
 
   # Advisory: never fails the check (continue-on-error). nextest runs each test
   # in its own process, in parallel; installed from a prebuilt binary.
-  macos-tests:
-    name: Unit tests (macOS, advisory)
-    runs-on: macos-latest
+  #
+  # Pull requests run them on Linux only, where machines are easy to get. Pushes
+  # to main also run them on macOS, for the few tests and code paths only it has.
+  unit-tests:
+    name: Unit tests (${{ matrix.name }}, advisory)
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON(github.event_name == 'push'
+          && '[{"name":"Linux","os":"ubuntu-latest"},{"name":"macOS","os":"macos-latest"}]'
+          || '[{"name":"Linux","os":"ubuntu-latest"}]') }}
+    runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 60
     steps:
@@ -121,6 +149,20 @@ jobs:
         with:
           lfs: true
 
+      # The same packages as in the Linux build below, plus the shells some tests start
+      # (as in script/linux/install_test_deps).
+      - name: Install system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake pkg-config python-is-python3 \
+            libssl-dev libfreetype-dev libexpat1-dev libgit2-dev \
+            libfontconfig1-dev jq brotli libclang-dev \
+            libx11-dev libxcb1-dev libxi-dev libxcursor-dev \
+            libxkbcommon-x11-dev libwayland-dev libegl1-mesa-dev \
+            zsh fish
+
       - name: Install pinned Rust toolchain
         run: |
           rustup show active-toolchain || rustup toolchain install
@@ -128,7 +170,7 @@ jobs:
       - name: Cache cargo & target
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-tests
+          key: ${{ matrix.name }}-tests
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2

@@ -427,7 +427,7 @@ pub fn watch_connections() -> async_channel::Receiver<()> {
 }
 
 /// Call after the change is saved.
-fn connections_changed() {
+pub(crate) fn connections_changed() {
     ROSTER_GENERATION.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut watchers) = WATCHERS.lock() {
         watchers.retain(|tx| match tx.try_send(()) {
@@ -1181,6 +1181,11 @@ mod imp {
     /// The user's saved connections (seeding from an existing `engine.json` the
     /// first time so a hand-made setup shows up).
     pub fn connections() -> Vec<ConnectionView> {
+        // Tests that don't set up a connection of their own must not see the developer's.
+        #[cfg(test)]
+        if std::env::var_os("UNCAGED_CONNECTIONS").is_none() {
+            return Vec::new();
+        }
         let roster = uncaged_engine::roster();
         let active = roster.active_id.clone();
         let cache = uncaged_engine::load_model_cache();

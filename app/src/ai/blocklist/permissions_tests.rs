@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
+use uncaged_agent_api::message::tool_call::RunShellCommand;
+use uncaged_agent_api::RiskCategory;
 use uncaged_core::execution_mode::ExecutionMode;
+use uncaged_core::features::FeatureFlag;
 use uncaged_ui::{App, EntityId, ModelHandle};
 use uncaged_util::path::EscapeChar;
 use uuid::Uuid;
@@ -8,6 +11,7 @@ use uuid::Uuid;
 use super::{BlocklistAIHistoryModel, BlocklistAIPermissions};
 use crate::ai::active_agent_views_model::ActiveAgentViewsModel;
 use crate::ai::agent::conversation::AIConversationId;
+use crate::ai::agent::AIAgentActionType;
 use crate::ai::blocklist::permissions::{
     CommandExecutionPermission, CommandExecutionPermissionAllowedReason,
     CommandExecutionPermissionDeniedReason, FileReadPermission, FileReadPermissionAllowedReason,
@@ -741,5 +745,65 @@ fn test_denylist_matches_multiline_commands() {
                 )
             ));
         });
+    })
+}
+
+/// "Agent decides" is what onboarding sets by default. Without asking, it runs only what the model
+/// labelled read-only: not a command it called risky, and not one it never labelled.
+#[test]
+fn test_agent_decides_asks_before_unlabelled_and_risky_commands() {
+    App::test((), |mut app| async move {
+        let _agent_decides = FeatureFlag::AgentDecidesCommandExecution.override_enabled(true);
+        let PermissionsTestState {
+            convo_id,
+            permissions,
+            profile_model,
+            terminal_view_id,
+            ..
+        } = initialize_permissions_test(&mut app);
+
+        profile_model.update(&mut app, |model, ctx| {
+            let profile_id = *model.active_profile(Some(terminal_view_id), ctx).id();
+            model.set_execute_commands(profile_id, &ActionPermission::AgentDecides, ctx);
+        });
+
+        for (command, risk, runs_without_asking) in [
+            ("git push --force", RiskCategory::Unspecified, false),
+            ("git push --force", RiskCategory::ExternalChange, false),
+            ("mv a b", RiskCategory::NontrivialLocalChange, false),
+            ("dd if=/dev/zero of=disk.img", RiskCategory::Risky, false),
+            ("git status", RiskCategory::ReadOnly, true),
+        ] {
+            let action = AIAgentActionType::from(RunShellCommand {
+                command: command.to_owned(),
+                risk_category: risk.into(),
+                ..Default::default()
+            });
+            let AIAgentActionType::RequestCommandOutput {
+                command,
+                is_read_only,
+                is_risky,
+                ..
+            } = action
+            else {
+                panic!("wrong action: {action:?}");
+            };
+            permissions.read(&app, |model, ctx| {
+                let result = model.can_autoexecute_command(
+                    &convo_id,
+                    &command,
+                    EscapeChar::Backslash,
+                    is_read_only.unwrap_or(false),
+                    is_risky,
+                    Some(terminal_view_id),
+                    ctx,
+                );
+                assert_eq!(
+                    result.is_allowed(),
+                    runs_without_asking,
+                    "{command:?} labelled {risk:?}: {result:?}"
+                );
+            });
+        }
     })
 }

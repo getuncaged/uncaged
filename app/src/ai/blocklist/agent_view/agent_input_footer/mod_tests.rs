@@ -9,6 +9,7 @@ use uncaged_ui::App;
 use super::*;
 use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::agent::AIAgentExchangeId;
+use crate::test_util::assert_eventually;
 use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
 
 /// A footer in a terminal with a new conversation, for a model with this much space.
@@ -107,6 +108,30 @@ fn the_ring_appears_with_the_first_reply_and_says_the_space_left_only_when_low()
         // A CLI agent keeps its own context.
         footer.update(&mut app, |footer, _| footer.active_context = None);
         assert!(!is_shown(&app));
+    });
+}
+
+/// #167: Settings and the other panes change the connection too.
+#[test]
+fn the_model_button_is_drawn_again_when_the_connection_changes() {
+    App::test((), |mut app| async move {
+        let (footer, _) = footer_with_conversation(&mut app, None);
+        let selector = footer.read(&app, |footer, _| footer.model_selector.clone());
+        let window_id = app.read(|ctx| selector.window_id(ctx));
+        let is_due = Rc::new(Cell::new(false));
+        let due = is_due.clone();
+        let selector_id = selector.id();
+        app.on_window_invalidated(window_id, move |window_id, ctx| {
+            if ctx.take_updated_views(window_id).contains(&selector_id) {
+                due.set(true);
+            }
+        });
+        // What setting the footer up left to draw.
+        app.update(|_| {});
+        is_due.set(false);
+
+        crate::uncaged::connections_changed();
+        assert_eventually!(is_due.get(), "the button still shows the old model");
     });
 }
 
