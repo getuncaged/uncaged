@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ai::project_context::model::ProjectContextModel;
+use itertools::Itertools;
 use parking_lot::FairMutex;
 use uncaged_core::features::FeatureFlag;
 use uncaged_ui::{
@@ -97,6 +98,14 @@ impl PendingQueryState {
     pub fn targets_existing_conversation(&self) -> bool {
         matches!(self, PendingQueryState::Existing { .. })
     }
+}
+
+/// Text that goes with the user's next message.
+#[derive(Clone, Debug)]
+pub struct AttachedText {
+    pub text: String,
+    /// From a command the user ran in the conversation, not something they chose to attach.
+    pub is_auto_attached: bool,
 }
 
 /// Model responsible for keeping track of session context to be attached to the next AI query.
@@ -268,7 +277,7 @@ impl BlocklistAIContextModel {
             match event {
                 AgentViewControllerEvent::ExitedAgentView { .. }
                 | AgentViewControllerEvent::EnteredAgentView { .. } => {
-                    me.auto_attached_agent_view_user_block_ids.clear();
+                    me.clear_auto_attached_blocks();
                 }
             }
         });
@@ -383,6 +392,16 @@ impl BlocklistAIContextModel {
             .collect()
     }
 
+    /// Forgets the commands the user ran in a conversation, for when it's left.
+    pub fn clear_auto_attached_blocks(&mut self) {
+        self.auto_attached_agent_view_user_block_ids.clear();
+    }
+
+    #[cfg(test)]
+    pub fn auto_attach_block_for_test(&mut self, block_id: BlockId) {
+        self.auto_attached_agent_view_user_block_ids.push(block_id);
+    }
+
     /// Given a block ID, transform it into an AIAgentContext::Block.
     pub fn transform_block_to_context(
         &self,
@@ -477,25 +496,11 @@ impl BlocklistAIContextModel {
 
         // If this is a user query, add user-selected contexts
         if is_user_query {
-            // Add selected blocks (manually attached)
-            for block_id in &self.pending_context_block_ids {
-                if let Some(block_context) = self.transform_block_to_context(block_id, false) {
-                    context.push(block_context);
-                }
-            }
-
-            // Add auto-attached user-executed blocks (when AgentViewBlockContext is enabled)
-            if FeatureFlag::AgentViewBlockContext.is_enabled() {
-                for block_id in &self.auto_attached_agent_view_user_block_ids {
-                    // Skip if already in pending_context_block_ids to avoid duplicates
-                    if !self.pending_context_block_ids.contains(block_id) {
-                        if let Some(block_context) = self.transform_block_to_context(block_id, true)
-                        {
-                            context.push(block_context);
-                        }
-                    }
-                }
-            }
+            context.extend(
+                self.attached_blocks()
+                    .into_iter()
+                    .map(|block| AIAgentContext::Block(Box::new(block))),
+            );
 
             // Add selected text
             if let Some(selected_text) = &self.pending_context_selected_text {
@@ -504,6 +509,58 @@ impl BlocklistAIContextModel {
         }
 
         context
+    }
+
+    /// The terminal blocks that go with the user's next message.
+    fn attached_blocks(&self) -> Vec<BlockContext> {
+        // Selected blocks (manually attached)
+        let mut blocks = self
+            .pending_context_block_ids
+            .iter()
+            .map(|block_id| (block_id, false))
+            .collect_vec();
+        // Auto-attached user-executed blocks (when AgentViewBlockContext is enabled)
+        if FeatureFlag::AgentViewBlockContext.is_enabled() {
+            blocks.extend(
+                self.auto_attached_agent_view_user_block_ids
+                    .iter()
+                    // Skip if already in pending_context_block_ids to avoid duplicates
+                    .filter(|block_id| !self.pending_context_block_ids.contains(block_id))
+                    .map(|block_id| (block_id, true)),
+            );
+        }
+        if blocks.is_empty() {
+            return Vec::new();
+        }
+        let terminal_model = self.terminal_model.lock();
+        blocks
+            .into_iter()
+            .filter_map(|(block_id, is_auto_attached)| {
+                block_context_from_terminal_model(&terminal_model, block_id, is_auto_attached)
+            })
+            .collect()
+    }
+
+    /// The texts that go with the user's next message: the attached blocks' commands and
+    /// output, and the selected text. Images and files aren't text.
+    pub fn attached_texts(&self) -> Vec<AttachedText> {
+        let selected_text = self
+            .pending_context_selected_text
+            .clone()
+            .map(|text| AttachedText {
+                text,
+                is_auto_attached: false,
+            });
+        self.attached_blocks()
+            .into_iter()
+            .flat_map(|block| {
+                [block.command, block.output].map(|text| AttachedText {
+                    text,
+                    is_auto_attached: block.is_auto_attached,
+                })
+            })
+            .chain(selected_text)
+            .collect()
     }
 
     pub fn current_pwd(&self) -> Option<String> {

@@ -88,6 +88,7 @@ pub use effort::{
 };
 pub use effort_style::EffortStyle;
 pub use engine::{EngineStream, run_turn};
+pub use estimate::message_tokens;
 pub use limits::{Limit, LimitSource, ModelLimits, TokenLimits};
 pub use model_cache::{
     DiscoveredEffort, DiscoveryStatus, ModelCache, ModelEffort, ModelQuery,

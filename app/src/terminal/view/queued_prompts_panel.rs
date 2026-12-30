@@ -654,7 +654,7 @@ impl QueuedPromptsPanelView {
     }
 
     /// Test helper: replaces the inline edit editor buffer.
-    pub(super) fn set_edit_buffer_text_for_test(
+    pub(crate) fn set_edit_buffer_text_for_test(
         &mut self,
         text: &str,
         ctx: &mut ViewContext<Self>,

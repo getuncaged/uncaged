@@ -340,6 +340,31 @@ fn enable_vim_mode(app: &mut App) {
     });
 }
 
+/// A command run by the user finishes without output.
+pub fn completed_command(command: &str) -> BlockCompletedEvent {
+    BlockCompletedEvent {
+        block_type: BlockType::User(UserBlockCompleted {
+            index: BlockIndex::zero(),
+            serialized_block: Arc::new(SerializedBlock::new_for_test(
+                command.as_bytes().to_vec(),
+                vec![],
+            )),
+            command: command.to_owned(),
+            command_with_obfuscated_secrets: command.to_owned(),
+            output_truncated: String::new(),
+            output_truncated_with_obfuscated_secrets: String::new(),
+            was_part_of_agent_interaction: false,
+            started_at: None,
+            num_output_lines: 0,
+            num_output_lines_truncated: 0,
+        }),
+        block_index: BlockIndex::zero(),
+        block_id: BlockId::new(),
+        session_id: None,
+        restored_block_was_local: None,
+    }
+}
+
 pub async fn add_window_with_bootstrapped_terminal(
     app: &mut App,
     history_file_commands: Option<Vec<String>>,
@@ -1199,30 +1224,7 @@ fn queued_command_completion_preserves_draft() {
         input.update(&mut app, |input, ctx| {
             input.replace_buffer_content("draft in progress", ctx);
             input.latest_block_id = BlockId::new();
-            input.handle_block_completed_event(
-                BlockCompletedEvent {
-                    block_type: BlockType::User(UserBlockCompleted {
-                        index: BlockIndex::zero(),
-                        serialized_block: Arc::new(SerializedBlock::new_for_test(
-                            b"echo 1".to_vec(),
-                            vec![],
-                        )),
-                        command: "echo 1".to_owned(),
-                        command_with_obfuscated_secrets: "echo 1".to_owned(),
-                        output_truncated: String::new(),
-                        output_truncated_with_obfuscated_secrets: String::new(),
-                        was_part_of_agent_interaction: false,
-                        started_at: None,
-                        num_output_lines: 0,
-                        num_output_lines_truncated: 0,
-                    }),
-                    block_index: BlockIndex::zero(),
-                    block_id: BlockId::new(),
-                    session_id: None,
-                    restored_block_was_local: None,
-                },
-                ctx,
-            );
+            input.handle_block_completed_event(completed_command("echo 1"), ctx);
         });
 
         input.read(&app, |input, ctx| {

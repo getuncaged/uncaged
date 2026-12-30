@@ -153,3 +153,18 @@ fn a_turn_of_only_reasoning_counts_nothing() {
     estimate.add_reply(&"a".repeat(35));
     assert_eq!(total(&estimate.usage(None)), 1010);
 }
+
+#[test]
+fn a_new_message_counts_as_it_will_in_the_conversation() {
+    let texts = [
+        "Why does this fail?",
+        "$ cargo test",
+        "error[E0308]: mismatched types",
+    ];
+    let sent = Conversation {
+        messages: vec![NeutralMsg::User(texts.concat())],
+        ..Default::default()
+    };
+    let estimate = ContextEstimate::of(&sent, |_| true);
+    assert_eq!(message_tokens(texts), estimate.messages.ceil() as u32);
+}

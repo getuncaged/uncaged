@@ -36,6 +36,13 @@ fn json(value: &Value) -> f64 {
     text(&value.to_string())
 }
 
+/// About how many tokens a message from the user takes, by the texts it's made of.
+pub fn message_tokens<'a>(texts: impl IntoIterator<Item = &'a str>) -> u32 {
+    let tokens = PER_MESSAGE + texts.into_iter().map(text).sum::<f64>();
+    // `as` saturates.
+    tokens.ceil() as u32
+}
+
 /// What a request takes, by part, with the reply added as it streams in.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ContextEstimate {

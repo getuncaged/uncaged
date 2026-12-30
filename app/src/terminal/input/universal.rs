@@ -233,9 +233,16 @@ impl Input {
             self.render_active_inline_menu(app)
         };
 
+        let fit_warning = self
+            .fit_warning
+            .as_ref(app)
+            .warning()
+            .map(|_| ChildView::new(&self.fit_warning).finish());
+
         // The agent view keeps its conversation at the bottom, whatever the input mode.
         if input_mode.is_pinned_to_top() && !is_agent_view {
             column.add_child(input);
+            column.extend(fit_warning);
             if let Some(menu) = inline_menu {
                 column.add_child(menu);
             }
@@ -257,6 +264,7 @@ impl Input {
             if let Some(menu) = inline_menu {
                 column.add_child(menu);
             }
+            column.extend(fit_warning);
             column.add_child(input);
         }
 

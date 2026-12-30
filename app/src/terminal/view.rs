@@ -4315,12 +4315,16 @@ impl TerminalView {
                 let action = QueuedQueryModel::as_ref(ctx).peek_autofire(conversation_id);
                 match action {
                     Some(AutofireAction::Submit { query_id, text }) => {
-                        self.input.update(ctx, |input, ctx| {
-                            input.submit_queued_prompt(text, conversation_id, query_id, ctx);
+                        let submitted = self.input.update(ctx, |input, ctx| {
+                            input.submit_queued_prompt(text, conversation_id, query_id, ctx)
                         });
-                        QueuedQueryModel::handle(ctx).update(ctx, |model, ctx| {
-                            model.remove_fired_row(conversation_id, query_id, ctx);
-                        });
+                        if submitted {
+                            QueuedQueryModel::handle(ctx).update(ctx, |model, ctx| {
+                                model.remove_fired_row(conversation_id, query_id, ctx);
+                            });
+                        } else {
+                            self.focus_held_message(conversation_id, query_id, ctx);
+                        }
                     }
                     Some(AutofireAction::ExecuteCommand { query_id, command }) => {
                         let started = self.input.update(ctx, |input, ctx| {
@@ -4393,8 +4397,7 @@ impl TerminalView {
                     return;
                 }
 
-                let input_is_empty = self.input.as_ref(ctx).buffer_text(ctx).is_empty();
-                if !input_is_empty {
+                if self.input.as_ref(ctx).is_input_in_use(ctx) {
                     return;
                 }
 
@@ -4417,9 +4420,26 @@ impl TerminalView {
                             context_model
                                 .append_pending_attachments(query.attachments().to_vec(), ctx);
                         });
+                        // It isn't being sent, but it may have been held back already.
+                        self.input.update(ctx, |input, ctx| {
+                            input.holds_back_input(ctx);
+                        });
                     }
                 }
             }
+        }
+    }
+
+    /// Call after a queued message was held back: if it went from the queue to the input,
+    /// focuses that, unless the user is somewhere else.
+    fn focus_held_message(
+        &mut self,
+        conversation_id: AIConversationId,
+        query_id: QueuedQueryId,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        if !QueuedQueryModel::as_ref(ctx).has_row(conversation_id, query_id) {
+            self.redetermine_terminal_focus(ctx);
         }
     }
 
@@ -4459,9 +4479,14 @@ impl TerminalView {
             .map(|row| (row.id(), row.text().to_owned()))
             .collect();
         for (query_id, text) in rows {
-            self.input.update(ctx, |input, ctx| {
-                input.submit_queued_prompt(text, conversation_id, query_id, ctx);
+            let submitted = self.input.update(ctx, |input, ctx| {
+                input.submit_queued_prompt(text, conversation_id, query_id, ctx)
             });
+            // The rows after it go after it.
+            if !submitted {
+                self.focus_held_message(conversation_id, query_id, ctx);
+                break;
+            }
             QueuedQueryModel::handle(ctx).update(ctx, |model, ctx| {
                 model.remove_fired_row(conversation_id, query_id, ctx);
             });
