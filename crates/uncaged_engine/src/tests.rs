@@ -5229,6 +5229,74 @@ fn skill_request(typed: Option<&str>) -> api::Request {
 }
 
 #[tokio::test]
+async fn skill_references_reach_the_model_and_replay_in_stable_order() {
+    use api::attachment::Value;
+    for typed in ["", "explain <block:42>"] {
+        let mut request = skill_request(Some(typed));
+        let Some(api::request::input::Type::InvokeSkill(skill)) =
+            &mut request.input.as_mut().unwrap().r#type
+        else {
+            unreachable!()
+        };
+        let refs = &mut skill.user_query.as_mut().unwrap().referenced_attachments;
+        refs.insert(
+            "file".into(),
+            api::Attachment {
+                value: Some(Value::FilePathReference(api::FilePathReference {
+                    file_path: "/work/notes with spaces.txt".into(),
+                })),
+            },
+        );
+        if !typed.is_empty() {
+            refs.insert(
+                "<block:42>".into(),
+                api::Attachment {
+                    value: Some(Value::ExecutedShellCommand(api::ExecutedShellCommand {
+                        command: "cargo check".into(),
+                        output: "example output".into(),
+                        ..Default::default()
+                    })),
+                },
+            );
+        }
+        let expected = refs.clone();
+        let mut client = FakeClient::new(vec![]);
+        let ran = client
+            .turn(
+                request,
+                then_done(tool_call(
+                    "tc-1",
+                    "run_shell_command",
+                    json!({ "command": "ls" }),
+                )),
+            )
+            .await;
+        let text = user_turns(&ran).join("\n");
+        assert_eq!(text.matches("/work/notes with spaces.txt").count(), 1);
+        if !typed.is_empty() {
+            assert!(text.contains("cargo check") && text.contains("example output"));
+            assert!(text.ends_with(typed));
+            assert!(text.find("<block:42>") < text.find("/work/notes with spaces.txt"));
+        }
+        let saved = client
+            .task("task-1")
+            .messages
+            .iter()
+            .find_map(|message| {
+                if let Some(api::message::Message::InvokeSkill(skill)) = &message.message {
+                    return skill.user_query.as_ref();
+                }
+                None
+            })
+            .unwrap();
+        assert_eq!(saved.referenced_attachments, expected);
+        let next = tool_results_request(vec![], vec![shell_result("tc-1", "main.rs")]);
+        let after = client.turn(next, says_done()).await;
+        assert_repeats(&ran, &after);
+    }
+}
+
+#[tokio::test]
 async fn a_skill_the_user_runs_reaches_the_model_and_stays_in_the_conversation() {
     for typed in [Some("only src/main.rs"), None] {
         let mut client = FakeClient::new(vec![]);

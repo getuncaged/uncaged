@@ -409,6 +409,7 @@ pub(crate) fn echoed_inputs(input: &api::request::Input) -> Vec<EchoedInput> {
                     .as_ref()
                     .map(|query| api::message::UserQuery {
                         query: query.query.clone(),
+                        referenced_attachments: query.referenced_attachments.clone(),
                         ..Default::default()
                     }),
             }))]
@@ -1039,7 +1040,55 @@ fn lower_skill(invoked: &api::message::InvokeSkill, builder: &mut Conversation) 
         text.push_str(&format!("\n<skill>\n{instructions}\n</skill>"));
     }
     push_user_deduped(builder, &text);
-    push_user_deduped(builder, skill_query(invoked));
+    if let Some(query) = &invoked.user_query {
+        lower_references(&query.referenced_attachments, builder);
+        push_user_deduped(builder, &query.query);
+    }
+}
+
+/// Keep the reference next to its value so the model can resolve inline tokens
+/// such as `<block:42>`. Pending files need not occur in the typed text at all.
+fn lower_references(references: &HashMap<String, api::Attachment>, builder: &mut Conversation) {
+    use api::attachment::Value;
+    use api::drive_object::ObjectPayload;
+
+    // The wire map has no order. Replay must reproduce the same prompt.
+    let mut entries: Vec<_> = references.iter().collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    for (key, attachment) in entries {
+        let Some(value) = &attachment.value else {
+            continue;
+        };
+        #[allow(deprecated)]
+        let text = match value {
+            Value::FilePathReference(file) => format!("File: {}", file.file_path),
+            Value::PlainText(text) => text.clone(),
+            Value::DocumentContent(doc) => doc.content.clone(),
+            Value::ExecutedShellCommand(cmd) => format!("$ {}\n{}", cmd.command, cmd.output),
+            Value::RunningShellCommand(cmd) => {
+                let output = cmd.snapshot.as_ref().map_or("", |s| s.output.as_str());
+                format!("$ {}\n{output}", cmd.command)
+            }
+            Value::DiffHunk(hunk) => format!("{}\n{}", hunk.file_path, hunk.diff_content),
+            Value::DiffSet(set) => set
+                .hunks
+                .iter()
+                .map(|hunk| format!("{}\n{}", hunk.file_path, hunk.diff_content))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Value::DriveObject(object) => match &object.object_payload {
+                Some(ObjectPayload::Workflow(w)) => {
+                    format!("{}\n{}\n{}", w.name, w.description, w.command)
+                }
+                Some(ObjectPayload::Notebook(n)) => format!("{}\n{}", n.title, n.content),
+                Some(ObjectPayload::GenericStringObject(s)) => s.payload.clone(),
+                None => object.uid.clone(),
+            },
+        };
+        if !text.is_empty() {
+            push_user_deduped(builder, &format!("[Attachment {key}]\n{text}"));
+        }
+    }
 }
 
 fn skill_name(invoked: &api::message::InvokeSkill) -> &str {
