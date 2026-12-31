@@ -44,8 +44,8 @@
 //!
 //! Discovery talks only to the connection's own server (product invariant 14):
 //! every request, pagination included, must have the same scheme, host and port
-//! as the connection's base URL before its API key is attached, and redirects to
-//! another server are not followed.
+//! as the connection's base URL before its API key is attached. Redirects are
+//! never followed, even within that server.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -116,7 +116,7 @@ pub(crate) struct Found {
     /// Whether the server is a router: `Some(true)` when LiteLLM answered
     /// `/model_group/info`, `Some(false)` when the server answered that it
     /// isn't, and `None` when nothing conclusive came back (a timeout, a
-    /// refused connection, a 429 or a 5xx). `None` keeps what an earlier
+    /// refused connection, a redirect, a 429 or a 5xx). `None` keeps what an earlier
     /// discovery found, so a slow probe can't turn a router into a plain
     /// server and have its upstreams' rejections saved (GH100 12a).
     pub router: Option<bool>,
@@ -444,14 +444,11 @@ impl Fetcher<'_> {
         };
         let response = request.send()?;
         let status = response.status();
-        if status.is_redirection() {
-            anyhow::bail!(
-                "the server redirected {} to another server, which discovery doesn't follow \
-                 (HTTP {status})",
-                url.path()
-            );
-        }
-        let body = response.text()?;
+        let body = if status.is_redirection() {
+            headers::redirect_message(response.url(), response.headers())
+        } else {
+            response.text()?
+        };
         if !status.is_success() {
             return Err(HttpError {
                 status,
@@ -482,22 +479,10 @@ fn snippet(body: &str) -> String {
     }
 }
 
-/// A blocking client that follows a redirect only to the server it started on.
 fn client() -> anyhow::Result<Client> {
-    let policy = Policy::custom(|attempt| {
-        let same = attempt
-            .previous()
-            .first()
-            .is_some_and(|first| connections::same_server(first.as_str(), attempt.url().as_str()));
-        if same && attempt.previous().len() < 5 {
-            attempt.follow()
-        } else {
-            attempt.stop()
-        }
-    });
     Ok(Client::builder()
         .timeout(DISCOVERY_TIMEOUT)
-        .redirect(policy)
+        .redirect(Policy::none())
         .build()?)
 }
 
@@ -635,10 +620,14 @@ fn model_ids(fetcher: &Fetcher) -> anyhow::Result<Vec<ModelInfo>> {
 /// When a local server's own model list can't be read (an older version, or a
 /// proxy in front of it), its OpenAI-compatible list still gives the ids. Their
 /// levels are unresolved, so they keep what an earlier refresh found. If that
-/// list fails too, the native list's error is reported.
+/// list fails too, report the native error. A redirect on either list takes precedence.
 fn ids_after_failed_native_list(fetcher: &Fetcher, native: anyhow::Error) -> anyhow::Result<Found> {
+    // Surface a moved listing in Settings even if a different route still works.
+    if is_redirect(&native) {
+        return Err(native);
+    }
     tracing::debug!("uncaged: the server's own model list failed ({native}); reading /models");
-    let models = model_ids(fetcher).map_err(|_| native)?;
+    let models = model_ids(fetcher).map_err(|err| if is_redirect(&err) { err } else { native })?;
     let unresolved = models.iter().map(|model| model.id.clone()).collect();
     Ok(Found {
         models,
@@ -820,14 +809,19 @@ impl std::fmt::Display for HttpError {
 
 impl std::error::Error for HttpError {}
 
-/// Whether a failed probe said nothing about the server: no answer came back
-/// (a timeout or a refused connection), or the server was too busy or broken
-/// to answer (429 or 5xx). A 404, another 4xx, or an answer that isn't the
-/// expected list is the server saying no.
+fn is_redirect(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<HttpError>()
+        .is_some_and(|err| err.status.is_redirection())
+}
+
+/// A transport failure, redirect, 429 or 5xx tells us nothing about the
+/// server's capabilities. Keep the last known answer in those cases.
 fn inconclusive(err: &anyhow::Error) -> bool {
     match err.downcast_ref::<HttpError>() {
         Some(HttpError { status, .. }) => {
-            *status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+            status.is_redirection()
+                || *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status.is_server_error()
         }
         None => err.downcast_ref::<reqwest::Error>().is_some(),
     }

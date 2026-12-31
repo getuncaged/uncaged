@@ -116,6 +116,33 @@ fn headerless_connections_do_not_allocate_session_state() {
 }
 
 #[test]
+fn redirect_guidance_shows_only_an_http_origin() {
+    let url = Url::parse("https://example.org/private?query").unwrap();
+    for (location, origin) in [
+        (
+            "https://user:pass@other.example:8443/path?token#fragment",
+            Some("https://other.example:8443"),
+        ),
+        ("//other.example/path", Some("https://other.example")),
+        ("/next", Some("https://example.org")),
+        ("data:text/plain,hidden", None),
+        ("http://[invalid", None),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(reqwest::header::LOCATION, location.parse().unwrap());
+        let message = redirect_message(&url, &headers);
+        let target = origin.map(|o| format!(" to {o}")).unwrap_or_default();
+        assert_eq!(
+            message,
+            format!(
+                "The server redirected the request{target}. Check the final API base URL and path in Settings."
+            )
+        );
+    }
+    assert!(redirect_message(&url, &HeaderMap::new()).contains("Settings"));
+}
+
+#[test]
 fn diagnostic_scrubs_json_escapes_before_truncating() {
     let message = scrub(
         r#"{"error":"unknown model, key private\u002dvalue"}"#,

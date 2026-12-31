@@ -993,7 +993,7 @@ async fn a_failed_binding_retry_leaves_the_conversation_unchanged() {
         (400, BINDING_ERROR),
         (
             529,
-            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded test-key"}}"#,
         ),
         (200, SAYS_DONE),
     ])
@@ -1005,7 +1005,7 @@ async fn a_failed_binding_retry_leaves_the_conversation_unchanged() {
         .collect()
         .await;
     assert!(
-        matches!(&events[..], [ProviderEvent::Error(message)] if message.contains("Overloaded")),
+        matches!(&events[..], [ProviderEvent::Error(message)] if message.contains("Overloaded") && !message.contains(&provider.api_key)),
         "{events:?}"
     );
 
@@ -1845,4 +1845,44 @@ fn the_replay_filter_leaves_out_other_models_and_dropped_blocks() {
         vec![replay_fallback::block_id("gh139-sig")],
     );
     assert!(!provider.replay_filter()(&own));
+}
+
+#[tokio::test]
+async fn a_moved_messages_endpoint_ends_the_turn_without_contacting_the_target() {
+    let other = FakeServer::start(vec![(200, SAYS_DONE)]).await;
+    let location = format!("{}/private?token=hidden#fragment", other.base_url);
+    let server = FakeServer::start(vec![(307, &location)]).await;
+    let provider = fake_provider(&server, "moved-messages");
+    let events: Vec<_> = provider.stream(plain_conversation()).collect().await;
+    assert!(matches!(&events[..], [ProviderEvent::Error(message)]
+        if message.contains(&other.base_url) && message.contains("307")
+        && !message.contains("private") && !message.contains("hidden")));
+    assert_eq!(server.requests().len(), 1);
+    assert!(other.requests().is_empty());
+}
+
+#[tokio::test]
+async fn anthropic_errors_keep_the_explanation_before_and_after_output() {
+    let error =
+        r#"{"type":"error","error":{"type":"authentication_error","message":"expired test-key"}}"#;
+    let stream = format!("data: {error}\n\n");
+    let after_text = format!(
+        "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"Hello\"}}}}\n\n{stream}"
+    );
+    for (status, body, started) in [
+        (401, error, false),
+        (200, stream.as_str(), false),
+        (200, after_text.as_str(), true),
+    ] {
+        let server = FakeServer::start(vec![(status, body)]).await;
+        let provider = fake_provider(&server, "messages-diagnostic");
+        let events: Vec<_> = provider.stream(plain_conversation()).collect().await;
+        assert!(matches!(events.last(), Some(ProviderEvent::Error(message))
+            if message.contains("expired") && !message.contains(&provider.api_key)));
+        assert_eq!(
+            matches!(events.first(), Some(ProviderEvent::TextDelta(t)) if t == "Hello"),
+            started
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
 }

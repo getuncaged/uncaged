@@ -2124,3 +2124,16 @@ async fn local_placeholder_key_keeps_recovery_instructions_readable() {
         matches!(events.last(), Some(ProviderEvent::Error(message)) if message.contains("ollama pull llama3"))
     );
 }
+
+#[tokio::test]
+async fn a_moved_chat_endpoint_stops_even_without_extra_headers() {
+    let server = FakeServer::start(vec![(308, "/private?token=hidden"), (200, SAYS_DONE)]).await;
+    let mut client = fake_provider(&server, "moved-chat");
+    client.api_key = Some("test-key".into());
+    assert!(
+        matches!(run(&client).await.as_slice(), [ProviderEvent::Error(message)]
+        if message.contains("308") && message.contains(&server.base_url)
+        && !message.contains("private") && !message.contains("hidden"))
+    );
+    assert_eq!(server.requests().len(), 1);
+}
