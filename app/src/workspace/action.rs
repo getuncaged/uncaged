@@ -527,6 +527,8 @@ pub enum WorkspaceAction {
         page: SettingsSection,
         widget_id: &'static str,
     },
+    /// Open the active connection's editor on the context window of the model in use.
+    SetContextWindow,
     /// Navigate to an existing AI conversation, focusing on its terminal view.
     ///
     /// If the conversation is not in an open pane, restore it based on the layout setting or override.
@@ -805,6 +807,7 @@ impl WorkspaceAction {
             | AddWindowWithShell { .. }
             | CloseWindow
             | ScrollToSettingsWidget { .. }
+            | SetContextWindow
             | NewTabInAgentMode { .. }
             | NewPaneInAgentMode { .. }
             | FixInAgentMode { .. }

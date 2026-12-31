@@ -6,6 +6,7 @@
 //! helpers construct those events; the engine sequences them.
 
 use crate::proto::api;
+use crate::proto::api::response_event::stream_finished::ConversationUsageMetadata;
 
 /// The agent-output field path used by `AppendToMessageContent` to stream text
 /// deltas into an existing message.
@@ -37,20 +38,27 @@ pub fn client_actions(actions: Vec<api::ClientAction>) -> api::ResponseEvent {
     }
 }
 
-pub fn finished_done() -> api::ResponseEvent {
+/// The turn ended normally. `usage` is `None` when no request says how large the
+/// conversation is now: the client then keeps what it had.
+pub fn finished_done(usage: Option<ConversationUsageMetadata>) -> api::ResponseEvent {
     api::ResponseEvent {
         r#type: Some(api::response_event::Type::Finished(
             api::response_event::StreamFinished {
                 reason: Some(api::response_event::stream_finished::Reason::Done(
                     api::response_event::stream_finished::Done {},
                 )),
+                conversation_usage_metadata: usage,
                 ..Default::default()
             },
         )),
     }
 }
 
-pub fn finished_error(message: impl Into<String>) -> api::ResponseEvent {
+/// The turn failed. `usage` as for [`finished_done`].
+pub fn finished_error(
+    message: impl Into<String>,
+    usage: Option<ConversationUsageMetadata>,
+) -> api::ResponseEvent {
     api::ResponseEvent {
         r#type: Some(api::response_event::Type::Finished(
             api::response_event::StreamFinished {
@@ -59,6 +67,7 @@ pub fn finished_error(message: impl Into<String>) -> api::ResponseEvent {
                         message: message.into(),
                     },
                 )),
+                conversation_usage_metadata: usage,
                 ..Default::default()
             },
         )),
@@ -400,18 +409,21 @@ pub fn tool_call_message(
 /// And the terminal's working directory when the result came back, if known:
 /// with the directories saved with user turns, the client knows every
 /// directory the conversation has been in, and keeps offering their MCP
-/// servers (#122).
+/// servers (#122). `shell` is the one it came back to, when the result says it
+/// moved to another host (`request_parse::ParsedHistory::moved_to_shell`).
 pub fn tool_call_result_message(
     message_id: &str,
     result: &api::request::input::ToolCallResult,
     directory: Option<&str>,
+    shell: Option<api::input_context::Shell>,
     request_id: &str,
 ) -> api::Message {
-    let context = directory.map(|pwd| api::InputContext {
-        directory: Some(api::input_context::Directory {
+    let context = (directory.is_some() || shell.is_some()).then(|| api::InputContext {
+        directory: directory.map(|pwd| api::input_context::Directory {
             pwd: pwd.to_string(),
             ..Default::default()
         }),
+        shell,
         ..Default::default()
     });
     api::Message {

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use uncaged_agent_api as api;
 
-use super::{AgentConversation, AgentConversationData, ModelTokenUsage};
+use super::{AgentConversation, AgentConversationData, ConversationUsageMetadata, ModelTokenUsage};
 
 fn parentless_task(id: &str, message_count: usize) -> api::Task {
     api::Task {
@@ -104,6 +104,7 @@ fn is_restorable_accepts_empty_and_single_task_conversations() {
 #[test]
 fn agent_conversation_data_roundtrips_last_event_sequence() {
     let data = AgentConversationData {
+        provider_sessions: Default::default(),
         server_conversation_token: None,
         conversation_usage_metadata: None,
         reverted_action_ids: None,
@@ -141,6 +142,7 @@ fn agent_conversation_data_accepts_legacy_orchestration_avatar_id() {
 #[test]
 fn agent_conversation_data_roundtrips_remote_child_marker() {
     let data = AgentConversationData {
+        provider_sessions: Default::default(),
         server_conversation_token: None,
         conversation_usage_metadata: None,
         reverted_action_ids: None,
@@ -165,6 +167,7 @@ fn agent_conversation_data_roundtrips_remote_child_marker() {
 #[test]
 fn agent_conversation_data_roundtrips_optimistic_root_marker() {
     let data = AgentConversationData {
+        provider_sessions: Default::default(),
         server_conversation_token: None,
         conversation_usage_metadata: None,
         reverted_action_ids: None,
@@ -201,6 +204,7 @@ fn agent_conversation_data_deserializes_legacy_payload_without_last_event_sequen
 #[test]
 fn agent_conversation_data_skips_serializing_none_last_event_sequence() {
     let data = AgentConversationData {
+        provider_sessions: Default::default(),
         server_conversation_token: None,
         conversation_usage_metadata: None,
         reverted_action_ids: None,
@@ -227,6 +231,7 @@ fn agent_conversation_data_skips_serializing_none_last_event_sequence() {
 #[test]
 fn agent_conversation_data_roundtrips_pinned() {
     let data = AgentConversationData {
+        provider_sessions: Default::default(),
         server_conversation_token: None,
         conversation_usage_metadata: None,
         reverted_action_ids: None,
@@ -251,6 +256,7 @@ fn agent_conversation_data_roundtrips_pinned() {
 #[test]
 fn agent_conversation_data_skips_serializing_unpinned() {
     let data = AgentConversationData {
+        provider_sessions: Default::default(),
         server_conversation_token: None,
         conversation_usage_metadata: None,
         reverted_action_ids: None,
@@ -311,4 +317,21 @@ fn model_token_usage_replay_skips_non_custom_endpoint_entries() {
         ..Default::default()
     };
     assert!(warp_only.to_proto_custom_endpoint_usage().is_none());
+}
+
+#[test]
+fn the_reported_size_of_a_request_survives_a_restart() {
+    let usage = ConversationUsageMetadata {
+        reported_input_tokens: Some(55_912),
+        ..Default::default()
+    };
+    let saved = serde_json::to_string(&usage).unwrap();
+    let restored: ConversationUsageMetadata = serde_json::from_str(&saved).unwrap();
+    assert_eq!(restored.reported_input_tokens, Some(55_912));
+
+    // Saved without one, or before it was kept.
+    let saved = serde_json::to_string(&ConversationUsageMetadata::default()).unwrap();
+    assert!(!saved.contains("reported_input_tokens"));
+    let restored: ConversationUsageMetadata = serde_json::from_str(&saved).unwrap();
+    assert_eq!(restored.reported_input_tokens, None);
 }

@@ -59,6 +59,8 @@ impl From<ServerConversationToken> for String {
 
 #[derive(Debug, Clone)]
 pub struct RequestParams {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) provider_sessions: uncaged_engine::SessionIds,
     pub input: Vec<AIAgentInput>,
     pub conversation_token: Option<ServerConversationToken>,
     pub forked_from_conversation_token: Option<ServerConversationToken>,
@@ -108,6 +110,8 @@ pub type ResponseStream = Pin<Box<dyn Stream<Item = Event>>>;
 
 #[derive(Debug, Clone)]
 pub struct ConversationData {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) provider_sessions: uncaged_engine::SessionIds,
     pub id: AIConversationId,
     pub tasks: Vec<uncaged_agent_api::Task>,
     pub server_conversation_token: Option<ServerConversationToken>,
@@ -125,6 +129,8 @@ impl RequestParams {
     pub fn new_for_test() -> Self {
         Self {
             input: vec![],
+            #[cfg(not(target_family = "wasm"))]
+            provider_sessions: Default::default(),
             conversation_token: None,
             forked_from_conversation_token: None,
             ambient_agent_task_id: None,
@@ -306,6 +312,8 @@ impl RequestParams {
 
         Self {
             input: request_input.all_inputs().cloned().collect(),
+            #[cfg(not(target_family = "wasm"))]
+            provider_sessions: conversation.provider_sessions,
             conversation_token: conversation.server_conversation_token,
             forked_from_conversation_token: conversation.forked_from_conversation_token,
             ambient_agent_task_id: conversation.ambient_agent_task_id,

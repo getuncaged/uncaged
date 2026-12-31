@@ -367,6 +367,13 @@ impl QueuedQueryModel {
             })
     }
 
+    /// Returns whether the row `query_id` is still in `conversation_id`'s queue.
+    pub fn has_row(&self, conversation_id: AIConversationId, query_id: QueuedQueryId) -> bool {
+        self.queue(conversation_id)
+            .iter()
+            .any(|row| row.id() == query_id)
+    }
+
     /// Returns the row currently in edit mode for `conversation_id`, if any.
     pub fn editing_row(&self, conversation_id: AIConversationId) -> Option<QueuedQueryId> {
         self.queues

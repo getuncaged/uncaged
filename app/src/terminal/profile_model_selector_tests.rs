@@ -1,4 +1,11 @@
-use super::ProfileModelSelector;
+use std::sync::Arc;
+
+use uncaged_ui::platform::WindowStyle;
+use uncaged_ui::{App, AppContext};
+
+use super::{MenuPositioning, ProfileModelSelector};
+use crate::terminal::input::MenuPositioningProvider;
+use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
 use crate::uncaged::{ConnectionView, EffortView, Unsent};
 
 fn levels() -> Vec<(String, String)> {
@@ -224,4 +231,46 @@ fn a_level_the_model_cant_take_names_no_level_sent() {
         ProfileModelSelector::uncaged_effort_label(&conn),
         "No effort sent"
     );
+}
+
+struct AboveInputBox;
+
+impl MenuPositioningProvider for AboveInputBox {
+    fn menu_position(&self, _: &AppContext) -> MenuPositioning {
+        MenuPositioning::AboveInputBox
+    }
+}
+
+/// #167 review: its choices are saved to the connection it was opened for.
+#[test]
+fn an_effort_menu_closes_when_its_connection_or_model_is_no_longer_the_active_one() {
+    App::test((), |mut app| async move {
+        initialize_app_for_terminal_view(&mut app);
+        let terminal = add_window_with_terminal(&mut app, None);
+        let (input_model, model, terminal_id) = terminal.read(&app, |view, _| {
+            (view.ai_input_model().clone(), view.model.clone(), view.id())
+        });
+        let (_, selector) = app.add_window(WindowStyle::NotStealFocus, |ctx| {
+            ProfileModelSelector::new(
+                Arc::new(AboveInputBox),
+                terminal_id,
+                input_model,
+                model,
+                None,
+                ctx,
+            )
+        });
+        // No connection is saved, so none is active.
+        let stays_open = |app: &mut App, target: Option<(String, String)>| {
+            selector.update(app, |selector, ctx| {
+                selector.set_effort_menu_visibility(true, ctx);
+                selector.effort_menu_target = target;
+                selector.show_changed_connection(ctx);
+                selector.is_effort_menu_open
+            })
+        };
+        assert!(stays_open(&mut app, None), "nothing changed");
+        let other = ("openai".to_string(), "gpt-5".to_string());
+        assert!(!stays_open(&mut app, Some(other)));
+    });
 }

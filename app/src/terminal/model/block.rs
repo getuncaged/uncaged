@@ -1725,12 +1725,31 @@ impl Block {
         self.was_long_running = was_long_running;
     }
 
+    /// The command as the agent requested it. Everything that reads this block's command as text
+    /// should see this instead of the wrapped form in the grid. Styled text still comes from the
+    /// grid, since it is replayed to restore the block.
+    fn agent_requested_command(&self) -> Option<&str> {
+        self.agent_interaction_metadata()?.requested_command()
+    }
+
     pub fn command_with_secrets_obfuscated(&self, include_escape_sequences: bool) -> String {
+        if !include_escape_sequences {
+            if let Some(command) = self.agent_requested_command() {
+                let mut command = command.to_owned();
+                redact_secrets(&mut command);
+                return command;
+            }
+        }
         self.header_grid
             .command_with_secrets_obfuscated(include_escape_sequences)
     }
 
     pub fn command_with_secrets_unobfuscated(&self, include_escape_sequences: bool) -> String {
+        if !include_escape_sequences {
+            if let Some(command) = self.agent_requested_command() {
+                return command.to_owned();
+            }
+        }
         self.header_grid
             .command_with_secrets_unobfuscated(include_escape_sequences)
     }
@@ -2154,6 +2173,18 @@ impl Block {
     }
 
     pub fn command_to_string(&self) -> String {
+        if let Some(command) = self.agent_requested_command() {
+            let mut command = command.to_owned();
+            // Match the grid, which hides secrets only when they are visually obfuscated.
+            if self
+                .prompt_and_command_grid()
+                .should_scan_for_secrets()
+                .is_visually_obfuscated()
+            {
+                redact_secrets(&mut command);
+            }
+            return command;
+        }
         self.header_grid.command_to_string()
     }
 

@@ -31,6 +31,12 @@ pub enum DirectoryFetcherEvent {
     FetchCompleted { success: bool },
 }
 
+// The chip abbreviates the session's home as ~. Expanding with the app's
+// home would send a local path to a remote shell on every prompt refresh.
+fn directory_for_session(path: &str, home: Option<&str>) -> TypedPathBuf {
+    TypedPathBuf::from(shellexpand::tilde_with_context(path, || home).into_owned())
+}
+
 impl DirectoryFetcher {
     /// Create a new DirectoryFetcher for the given directory
     pub fn new(
@@ -83,13 +89,7 @@ impl DirectoryFetcher {
         session_context: &SessionContext,
         dir_path: &str,
     ) -> Vec<DirectoryItem> {
-        // Convert the directory path to TypedPathBuf, expanding ~ if needed
-        let expanded_path = shellexpand::tilde(dir_path).into_owned();
-        let typed_path = if expanded_path != dir_path {
-            TypedPathBuf::from(expanded_path)
-        } else {
-            TypedPathBuf::from(dir_path)
-        };
+        let typed_path = directory_for_session(dir_path, session_context.session.home_dir());
 
         // Force re-read the directory from disk so the chip reflects its current contents rather
         // than serving the possibly-stale entry from the shared `SessionContext` cache.

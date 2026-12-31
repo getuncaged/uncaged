@@ -12,23 +12,37 @@
 //! before. Nothing here talks to the network; keys stay on the user's machine.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::catalog::{Preset, Wire};
 use crate::config::{AcpEffort, ProviderConfig, UncagedConfig};
-use crate::effort::{Control, EffortInputs, EffortState, ModelControls, Subject};
+use crate::effort::{Control, EffortInputs, EffortState, ModelControls, RequestEffort, Subject};
 use crate::effort_style::EffortStyle;
-use crate::model_cache::DiscoveredEffort;
-use crate::{acp_config, catalog, config, effort, effort_style, model_cache};
+use crate::headers::HeaderEdits;
+use crate::limits::{Limit, LimitSource, ModelLimits, TokenLimits};
+use crate::model_cache::{DiscoveredEffort, ModelCache};
+use crate::{acp_config, catalog, config, effort, effort_style, limits, model_cache};
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Connection(..)")
+    }
+}
+
+impl std::fmt::Debug for ConnectionFields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConnectionFields(..)")
+    }
+}
 
 const DEFAULT_MAX_TOKENS: u32 = 8192;
 
 /// One saved, fully-editable connection. Seeded from a [`Preset`] but the user
 /// can change every field afterwards.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Connection {
     /// Stable per-connection id (also used as the roster key).
     pub id: String,
@@ -44,12 +58,15 @@ pub struct Connection {
     /// API key, if this provider needs one. Stored locally only.
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "crate::StoredHeaders::is_empty")]
+    pub headers: crate::StoredHeaders,
     /// The model id / name.
     #[serde(default)]
     pub model: String,
     /// argv for a CLI agent (empty for HTTP providers).
     #[serde(default)]
     pub cli_command: Vec<String>,
+    /// The output limit of every model without its own in `model_limits`.
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
     /// How hard the model should think: a level name in the provider's own
@@ -87,6 +104,13 @@ pub struct Connection {
         deserialize_with = "effort::deserialize_model_controls"
     )]
     pub model_controls: BTreeMap<String, ModelControls>,
+    /// The user's **Context window** and **Maximum output**, by model ID (#139).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "limits::deserialize_model_limits"
+    )]
+    pub model_limits: BTreeMap<String, ModelLimits>,
     /// Whether this provider requires an API key (drives the "Needs key" badge).
     #[serde(default)]
     pub needs_key: bool,
@@ -117,6 +141,7 @@ impl Connection {
             wire: wire_str(preset.wire).to_string(),
             base_url: preset.base_url.to_string(),
             api_key: None,
+            headers: Default::default(),
             model: preset.model.to_string(),
             cli_command: preset.cli_command.iter().map(|s| s.to_string()).collect(),
             max_tokens: DEFAULT_MAX_TOKENS,
@@ -124,6 +149,7 @@ impl Connection {
             effort_levels: Vec::new(),
             effort_style: None,
             model_controls: BTreeMap::new(),
+            model_limits: BTreeMap::new(),
             needs_key: preset.needs_key,
             local: preset.local,
         }
@@ -199,6 +225,58 @@ impl Connection {
             .unwrap_or_default()
     }
 
+    /// The output limit set for `model`, before its thinking raises it.
+    fn configured_max_output(&self, model: &str) -> Limit {
+        let own = self
+            .model_limits
+            .get(model.trim())
+            .and_then(|limits| limits.max_output);
+        match own {
+            Some(tokens) => Limit {
+                tokens,
+                source: LimitSource::Override,
+            },
+            None => Limit {
+                tokens: self.max_tokens,
+                source: LimitSource::ConnectionDefault,
+            },
+        }
+    }
+
+    /// The token limits in effect for `model` on this connection.
+    pub fn limits_for(&self, model: &str) -> TokenLimits {
+        self.limits_in(&model_cache::load(), model)
+    }
+
+    /// [`Self::limits_for`], with what `cache` knows about the model.
+    pub fn limits_in(&self, cache: &ModelCache, model: &str) -> TokenLimits {
+        let configured = self.configured_max_output(model);
+        let floor = cache.inspect(self, model).output_floor;
+        TokenLimits {
+            context_window: self
+                .model_limits
+                .get(model.trim())
+                .and_then(|limits| limits.context_window)
+                .map(|tokens| Limit {
+                    tokens,
+                    source: LimitSource::Override,
+                })
+                .or_else(|| {
+                    let tokens = cache
+                        .limits_reported(&self.id, &self.wire, &self.base_url, model)
+                        .context_window?;
+                    Some(Limit {
+                        tokens,
+                        source: LimitSource::Discovered,
+                    })
+                }),
+            max_output: Limit {
+                tokens: configured.tokens.max(floor),
+                ..configured
+            },
+        }
+    }
+
     /// Whether this connection's endpoint is a router whose rejections are kept
     /// for this run of the app only: the `openrouter` preset or an OpenRouter
     /// host (GH100 product invariant 12a).
@@ -226,6 +304,8 @@ impl Connection {
         let effort = state.effective;
         let effort_style = self.resolved_effort_style();
         let model_controls = self.controls_for(&self.model);
+        // Each request raises it when the model's thinking needs more room.
+        let max_tokens = self.configured_max_output(&self.model).tokens;
         match self.wire.as_str() {
             "anthropic" => ProviderConfig::Anthropic {
                 api_key: self.api_key.clone().unwrap_or_default(),
@@ -235,7 +315,7 @@ impl Connection {
                 } else {
                     self.base_url.clone()
                 },
-                max_tokens: self.max_tokens,
+                max_tokens,
                 effort_choice: effort_choice.clone(),
                 effort_levels: effort_levels.clone(),
                 effort: effort.clone(),
@@ -262,10 +342,11 @@ impl Connection {
             },
             // openai_compatible and anything else.
             _ => ProviderConfig::OpenAiCompatible {
+                headers: self.headers.clone(),
                 base_url: self.base_url.clone(),
                 api_key: self.api_key.clone().filter(|k| !k.trim().is_empty()),
                 model: self.model.clone(),
-                max_tokens: self.max_tokens,
+                max_tokens,
                 label: Some(self.label.clone()),
                 router: self.is_router(),
                 effort_choice,
@@ -378,7 +459,7 @@ pub fn roster_path() -> PathBuf {
 
 /// Read the roster from disk. A missing file is an empty roster; a file that
 /// can't be read or parsed is an error, so that nothing ever writes over it.
-fn read() -> anyhow::Result<Roster> {
+pub(crate) fn read() -> anyhow::Result<Roster> {
     let path = roster_path();
     let contents = match std::fs::read_to_string(&path) {
         Ok(contents) => contents,
@@ -387,8 +468,10 @@ fn read() -> anyhow::Result<Roster> {
     };
     let mut roster = serde_json::from_str::<Roster>(&contents).map_err(|err| {
         anyhow::anyhow!(
-            "{} couldn't be read ({err}). Fix or remove the file; Uncaged won't overwrite it.",
-            path.display()
+            "{} couldn't be read at {}:{}. Fix or remove the file; Uncaged won't overwrite it.",
+            path.display(),
+            err.line(),
+            err.column()
         )
     })?;
     // A hand-edited style the connection's wire can't send falls back to the
@@ -505,7 +588,7 @@ pub fn add(preset_id: &str) -> anyhow::Result<String> {
 }
 
 /// The fields the connection editor saves.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ConnectionFields {
     pub label: String,
     pub base_url: String,
@@ -522,6 +605,16 @@ pub struct ConnectionFields {
     /// How effort is sent; `None` follows the preset. A style the same as the
     /// preset's is stored as `None`, so the connection keeps following it.
     pub effort_style: Option<EffortStyle>,
+    /// The token limits to change, by model ID: each replaces that model's, and
+    /// an empty one clears them. Other models keep theirs (ignored for CLI
+    /// agents, which send their own requests).
+    pub model_limits: BTreeMap<String, ModelLimits>,
+    /// The output limit of every model without its own. `None` keeps the
+    /// connection's (ignored for CLI agents too).
+    pub max_tokens: Option<u32>,
+    /// The changes to the extra request headers. `None` keeps them (ignored for
+    /// connections that aren't OpenAI-compatible, which have none).
+    pub headers: Option<HeaderEdits>,
 }
 
 /// What [`add_configured`] did.
@@ -611,6 +704,17 @@ fn apply_fields(conn: &mut Connection, fields: ConnectionFields) -> anyhow::Resu
         conn.cli_command = fields.cli_command;
         return Ok(outcome);
     }
+    if let Some(max_tokens) = fields.max_tokens.filter(|tokens| *tokens > 0) {
+        conn.max_tokens = max_tokens;
+    }
+    for (model, limits) in fields.model_limits {
+        let model = model.trim();
+        if limits.is_empty() {
+            conn.model_limits.remove(model);
+        } else if !model.is_empty() {
+            conn.model_limits.insert(model.to_string(), limits);
+        }
+    }
     let base_url = fields.base_url.trim().to_string();
     // A stored key belongs to the server it was entered for. If the URL now
     // points somewhere else, drop it rather than send it there; a key typed
@@ -634,6 +738,11 @@ fn apply_fields(conn: &mut Connection, fields: ConnectionFields) -> anyhow::Resu
         }
         conn.api_key = None;
         outcome.key_cleared = true;
+    }
+    if conn.wire == "openai_compatible" {
+        conn.headers = conn
+            .headers
+            .edited(fields.headers.as_ref(), &conn.base_url, &base_url)?;
     }
     conn.base_url = base_url;
     match fields.api_key {
@@ -755,15 +864,216 @@ fn project(roster: &Roster) -> anyhow::Result<()> {
     }
 }
 
-/// Re-project connection `id` into `engine.json` if it's the active one, after
-/// discovery changed what its model supports. Reads the roster under its lock
+/// Whether two provider configs, as JSON, are the same model on the same backend. A
+/// blank value is no value: a config written by hand can have `"api_key": ""`.
+fn same_backend(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    let set = |value: &&Value| match value {
+        Value::Null => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => true,
+    };
+    ["kind", "base_url", "model", "api_key", "command"]
+        .iter()
+        .all(|key| a.get(*key).filter(set) == b.get(*key).filter(set))
+}
+
+// Compare the typed rules before any conversion to Value can discard duplicate keys.
+fn matching_headers(provider: &ProviderConfig, conn: &Connection) -> bool {
+    match provider {
+        ProviderConfig::OpenAiCompatible {
+            headers, base_url, ..
+        } => {
+            let active = headers.validate(base_url);
+            let saved = conn.headers.validate(&conn.base_url);
+            matches!((active, saved), (Ok(a), Ok(b)) if a == b)
+        }
+        ProviderConfig::Anthropic { .. } | ProviderConfig::Acp { .. } => true,
+    }
+}
+
+/// Whether `config` runs `conn`, rather than a provider set up by hand, by a script
+/// or by `UNCAGED_PROVIDER`.
+fn runs(config: &UncagedConfig, conn: &Connection) -> bool {
+    let json = |provider: &ProviderConfig| serde_json::to_value(provider).ok();
+    config.enabled
+        && matching_headers(&config.provider, conn)
+        && json(&config.provider)
+            .zip(json(&conn.to_provider()))
+            .is_some_and(|(config, conn)| {
+                config
+                    .as_object()
+                    .zip(conn.as_object())
+                    .is_some_and(|(config, conn)| same_backend(config, conn))
+            })
+}
+
+/// The active connection, if it's the one that answers: not when the engine runs a
+/// provider set up by hand, by a script or by `UNCAGED_PROVIDER`. Its output limit and
+/// effort are the ones requests use, which can be set by hand in `engine.json`.
+pub fn answering_connection() -> Option<Connection> {
+    let config = config::active()?;
+    let roster = load_or_seed();
+    let mut conn = roster
+        .active()
+        .filter(|conn| runs(&config, conn))
+        .cloned()?;
+    let model = conn.model.trim().to_string();
+    if let Some(RequestEffort { choice, levels }) = request_effort(&config.provider) {
+        // Without levels nothing is sent; a connection would look for them elsewhere.
+        conn.effort = choice.filter(|_| !levels.is_empty());
+        conn.effort_levels = levels;
+    }
+    match config.provider {
+        ProviderConfig::Anthropic {
+            max_tokens,
+            effort_style,
+            model_controls,
+            ..
+        }
+        | ProviderConfig::OpenAiCompatible {
+            max_tokens,
+            effort_style,
+            model_controls,
+            ..
+        } => {
+            if conn.configured_max_output(&model).tokens != max_tokens {
+                let limits = conn.model_limits.entry(model.clone()).or_default();
+                limits.max_output = Some(max_tokens);
+            }
+            conn.effort_style = effort_style;
+            conn.model_controls.insert(model, model_controls);
+        }
+        ProviderConfig::Acp { .. } => {}
+    }
+    Some(conn)
+}
+
+/// The effort an HTTP provider's requests ask for; `None` for a CLI agent.
+fn request_effort(provider: &ProviderConfig) -> Option<RequestEffort> {
+    match provider {
+        ProviderConfig::Anthropic {
+            effort_choice,
+            effort_levels,
+            effort,
+            ..
+        }
+        | ProviderConfig::OpenAiCompatible {
+            effort_choice,
+            effort_levels,
+            effort,
+            ..
+        } => Some(RequestEffort::from_config(
+            effort_choice.as_deref(),
+            effort.as_deref(),
+            effort_levels.as_deref(),
+        )),
+        ProviderConfig::Acp { .. } => None,
+    }
+}
+
+/// Update the effort levels in `engine.json` after discovery changed what connection
+/// `id`'s model supports, if it's the active one. Nothing else in the file comes from
+/// discovery, which also runs unasked, so nothing else is touched: not a switch made by
+/// hand or by a script, nor an output limit or effort choice set by hand. Nor does it
+/// turn the engine off, which projecting an unusable connection does: one seeded from a
+/// config for a server that takes no key still answers. Reads the roster under its lock
 /// but never writes it.
 pub(crate) fn reproject_if_active(id: &str) -> anyhow::Result<()> {
     let _lock = crate::fsutil::FileLock::acquire(&roster_path())?;
     let roster = read()?;
-    if roster.active_id.as_deref() == Some(id) {
-        project(&roster)?;
+    let path = config::config_path();
+    // Read once: a script can replace the file at any moment, and doesn't take the lock.
+    let Ok(contents) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let Ok(config) = serde_json::from_str::<UncagedConfig>(&contents) else {
+        return Ok(());
+    };
+    let Some(conn) = roster
+        .active()
+        .filter(|conn| conn.id == id && conn.usable() && runs(&config, conn))
+    else {
+        return Ok(());
+    };
+    let mut file: Value = serde_json::from_str(&contents)?;
+    let saved = conn.to_provider();
+    let projected = serde_json::to_value(&saved)?;
+    let (Some(current), Some(wanted), Some(provider), Some(projected)) = (
+        request_effort(&config.provider),
+        request_effort(&saved),
+        file.get_mut("provider").and_then(Value::as_object_mut),
+        projected.as_object(),
+    ) else {
+        return Ok(());
+    };
+    let is_untouched = !has_effort(provider) || current.choice == wanted.choice;
+    if is_untouched && set_effort_fields(provider, projected) {
+        return write_config_file(&path, &file);
     }
+    // The file can have been edited since it was loaded.
+    config::reload();
+    Ok(())
+}
+
+/// The fields of a provider config that say how much effort to ask for. Discovery can
+/// change them, as the levels are the model's.
+const EFFORT_KEYS: [&str; 3] = ["effort_choice", "effort_levels", "effort"];
+
+fn is_http(provider: &Map<String, Value>) -> bool {
+    matches!(
+        provider.get("kind").and_then(Value::as_str),
+        Some("anthropic" | "openai_compatible")
+    )
+}
+
+fn has_effort(provider: &Map<String, Value>) -> bool {
+    EFFORT_KEYS.iter().any(|key| provider.contains_key(*key))
+}
+
+/// Give `provider` the effort fields of `projected`. One without any also gets how the
+/// connection sends effort, or whether it does, unless it says so itself: a level alone
+/// would be sent to a model that's set not to get one. Returns whether that changed it.
+fn set_effort_fields(provider: &mut Map<String, Value>, projected: &Map<String, Value>) -> bool {
+    let mut changed = false;
+    if !has_effort(provider) {
+        for key in ["effort_style", "model_controls"] {
+            let Some(value) = projected.get(key) else {
+                continue;
+            };
+            let Some(own) = provider.get_mut(key) else {
+                provider.insert(key.to_string(), value.clone());
+                changed = true;
+                continue;
+            };
+            // Each control stands alone: setting one says nothing about the other.
+            if let Some((own, controls)) = own.as_object_mut().zip(value.as_object()) {
+                for (control, value) in controls {
+                    if !own.contains_key(control) {
+                        own.insert(control.clone(), value.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    for key in EFFORT_KEYS {
+        if provider.get(key) == projected.get(key) {
+            continue;
+        }
+        changed = true;
+        match projected.get(key) {
+            Some(value) => provider.insert(key.to_string(), value.clone()),
+            None => provider.remove(key),
+        };
+    }
+    changed
+}
+
+/// Write `engine.json` with the keys this version doesn't model, which
+/// [`config::save`] would drop.
+fn write_config_file(path: &Path, file: &Value) -> anyhow::Result<()> {
+    crate::fsutil::write_private_atomic(path, serde_json::to_string_pretty(file)?.as_bytes())?;
+    config::reload();
     Ok(())
 }
 
@@ -777,8 +1087,8 @@ pub(crate) fn reproject_if_active(id: &str) -> anyhow::Result<()> {
 /// Only that case is touched: an enabled HTTP config with the same wire, base
 /// URL, model and key as the roster's active connection, with no `effort`,
 /// `effort_choice` or `effort_levels`, while the roster has a choice. Then only
-/// those three fields are added, to the file as it is, so every other key and
-/// value stays, including keys this version doesn't model (the keys come out
+/// those three fields are added, with `effort_style` and `model_controls` where
+/// they're missing, to the file as it is, so every other key and value stays, including keys this version doesn't model (the keys come out
 /// sorted, as `serde_json` keeps no order). A config with any of them set keeps it, as invariant 23 says: a
 /// level an earlier version wrote, or one written by hand. So does any other
 /// config, such as a provider set up by hand or by a script.
@@ -790,40 +1100,44 @@ pub(crate) fn refresh_projection() -> anyhow::Result<()> {
     let Ok(contents) = std::fs::read_to_string(&path) else {
         return Ok(());
     };
+    let Ok(config) = serde_json::from_str::<UncagedConfig>(&contents) else {
+        return Ok(());
+    };
+    let roster = read()?;
+    let Some(conn) = roster.active().filter(|conn| conn.usable()) else {
+        return Ok(());
+    };
+    if !matching_headers(&config.provider, conn) {
+        if config.enabled
+            && let ProviderConfig::OpenAiCompatible { base_url, .. } = &config.provider
+            && base_url == &conn.base_url
+        {
+            tracing::warn!(
+                "Uncaged: connection headers differ or are invalid. Keeping engine.json unchanged. Save or activate the connection to apply its headers."
+            );
+        }
+        return Ok(());
+    }
     let Ok(mut file) = serde_json::from_str::<Value>(&contents) else {
         return Ok(());
     };
     if file.get("enabled").and_then(Value::as_bool) != Some(true) {
         return Ok(());
     }
-    let roster = read()?;
-    let Some(conn) = roster.active().filter(|conn| conn.usable()) else {
-        return Ok(());
-    };
     let projected = serde_json::to_value(conn.to_provider())?;
     let Some(provider) = file.get_mut("provider").and_then(Value::as_object_mut) else {
         return Ok(());
     };
-    const EFFORT_KEYS: [&str; 3] = ["effort_choice", "effort_levels", "effort"];
-    let http = matches!(
-        provider.get("kind").and_then(Value::as_str),
-        Some("anthropic" | "openai_compatible")
-    );
-    let earlier = EFFORT_KEYS.iter().all(|key| !provider.contains_key(*key));
-    let same = ["kind", "base_url", "model", "api_key"]
-        .iter()
-        .all(|key| provider.get(*key) == projected.get(*key));
-    if !(http && earlier && same && projected.get("effort_choice").is_some()) {
+    let Some(projected) = projected.as_object() else {
+        return Ok(());
+    };
+    let earlier = !has_effort(provider);
+    let same = same_backend(provider, projected);
+    if !(is_http(provider) && earlier && same && projected.contains_key("effort_choice")) {
         return Ok(());
     }
-    for key in EFFORT_KEYS {
-        if let Some(value) = projected.get(key) {
-            provider.insert(key.to_string(), value.clone());
-        }
-    }
-    crate::fsutil::write_private_atomic(&path, serde_json::to_string_pretty(&file)?.as_bytes())?;
-    config::reload();
-    Ok(())
+    set_effort_fields(provider, projected);
+    write_config_file(&path, &file)
 }
 
 /// Best-effort reconstruction of a roster [`Connection`] from an existing
@@ -845,6 +1159,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             label: "Anthropic (Claude)".to_string(),
             wire: "anthropic".to_string(),
             base_url: base_url.clone(),
+            headers: Default::default(),
             api_key: Some(api_key.clone()).filter(|k| !k.trim().is_empty()),
             model: model.clone(),
             cli_command: Vec::new(),
@@ -854,10 +1169,12 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             effort_levels: Vec::new(),
             effort_style: own_style(*effort_style, "anthropic", "anthropic"),
             model_controls: BTreeMap::new(),
+            model_limits: BTreeMap::new(),
             needs_key: true,
             local: false,
         },
         ProviderConfig::OpenAiCompatible {
+            headers,
             base_url,
             api_key,
             model,
@@ -871,6 +1188,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             let preset = match_openai_preset(base_url);
             Connection {
                 id: roster.unique_id(preset.id),
+                headers: headers.clone(),
                 preset: preset.id.to_string(),
                 label: label.clone().unwrap_or_else(|| preset.label.to_string()),
                 wire: "openai_compatible".to_string(),
@@ -883,6 +1201,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
                 effort_levels: Vec::new(),
                 effort_style: own_style(*effort_style, preset.id, "openai_compatible"),
                 model_controls: BTreeMap::new(),
+                model_limits: BTreeMap::new(),
                 needs_key: preset.needs_key,
                 local: preset.local,
             }
@@ -903,6 +1222,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             wire: "cli".to_string(),
             base_url: String::new(),
             api_key: None,
+            headers: Default::default(),
             model: model.clone().unwrap_or_default(),
             cli_command: command.clone(),
             max_tokens: DEFAULT_MAX_TOKENS,
@@ -910,6 +1230,7 @@ fn connection_from_config(cfg: &UncagedConfig, roster: &Roster) -> Connection {
             effort_levels: effort_levels.clone(),
             effort_style: None,
             model_controls: BTreeMap::new(),
+            model_limits: BTreeMap::new(),
             needs_key: false,
             local: true,
         },
@@ -935,15 +1256,33 @@ pub(crate) fn is_openrouter_host(base_url: &str) -> bool {
     host.is_some_and(|host| host == "openrouter.ai" || host.ends_with(".openrouter.ai"))
 }
 
+/// Whether `base_url` is OpenAI's own API, a regional host (`eu.api.openai.com`)
+/// included, whatever the preset. It names the output limit
+/// `max_completion_tokens`; servers that copy it may know only the older
+/// `max_tokens`.
+pub(crate) fn is_openai_host(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| host == "api.openai.com" || host.ends_with(".api.openai.com"))
+}
+
 /// Guess which OpenAI-compatible preset a base URL corresponds to (for icon /
 /// local flag), falling back to `custom`. `127.0.0.1` and `localhost` are
 /// treated as the same host so a hand-written local config still matches.
 pub(crate) fn match_openai_preset(base_url: &str) -> &'static Preset {
     let normalize = |u: &str| u.replace("127.0.0.1", "localhost");
+    if crate::headers::profile(base_url).is_some() {
+        return catalog::preset_by_id("opencode-go");
+    }
     let target = normalize(base_url);
     catalog::PRESETS
         .iter()
-        .filter(|p| matches!(p.wire, Wire::OpenAiCompatible) && !p.base_url.is_empty())
+        .filter(|p| {
+            p.id != "opencode-go"
+                && matches!(p.wire, Wire::OpenAiCompatible)
+                && !p.base_url.is_empty()
+        })
         .find(|p| {
             let preset_url = normalize(p.base_url);
             target.starts_with(preset_url.as_str()) || preset_url.starts_with(target.as_str())

@@ -9,6 +9,7 @@ use uncaged_ui::{AppContext, Entity, ModelContext, SingletonEntity};
 
 use super::model::block::{AgentInteractionMetadata, Block, SerializedAIMetadata, SerializedBlock};
 use super::shell::ShellType;
+use crate::ai::blocklist::unwrap_agent_command;
 use crate::cloud_object::model::persistence::CloudModel;
 use crate::cloud_object::model::view::CloudViewModel;
 use crate::cloud_object::Space;
@@ -635,6 +636,11 @@ impl History {
         host: ShellHost,
         ctx: &mut ModelContext<Self>,
     ) {
+        // The shell records agent commands in their wrapped form. Show the original.
+        let history_file_commands = history_file_commands
+            .into_iter()
+            .map(|command| unwrap_agent_command(&command).unwrap_or(command))
+            .collect();
         let mut deduped_history_file_commands = dedupe_from_last(history_file_commands);
 
         // Uncaged: cap how much of the shell history file we keep resident. With

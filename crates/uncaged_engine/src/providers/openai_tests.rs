@@ -22,6 +22,7 @@ use crate::rejections::{self, Omission, RejectedItem, Rejection, Target};
 fn provider(base_url: &str, model: &str, effort: Option<&str>) -> OpenAiProvider {
     OpenAiProvider {
         base_url: base_url.into(),
+        headers: Ok(Default::default()),
         api_key: None,
         model: model.into(),
         max_tokens: 4096,
@@ -84,6 +85,24 @@ fn with_default_the_body_is_unchanged() {
             "tool_choice": "auto",
         })
     );
+}
+
+#[test]
+fn openai_itself_is_sent_the_output_limit_under_its_current_name() {
+    let limits = |base_url: &str| {
+        let body = provider(base_url, "gpt-5", None).request_body(&simple_conversation(), None);
+        (
+            body.get("max_completion_tokens").cloned(),
+            body.get("max_tokens").cloned(),
+        )
+    };
+    assert_eq!(
+        limits("https://api.openai.com/v1"),
+        (Some(json!(4096)), None)
+    );
+    for base_url in ["https://openrouter.ai/api/v1", "http://localhost:1234/v1"] {
+        assert_eq!(limits(base_url), (None, Some(json!(4096))), "{base_url}");
+    }
 }
 
 #[test]
@@ -445,7 +464,7 @@ fn a_tool_call_cut_off_by_the_output_limit_is_not_run_and_the_reply_fails() {
     for chunk in [sse.len(), 7, 1] {
         let events = parse(deepseek(), &sse, chunk);
         assert!(
-            matches!(&events[..], [ProviderEvent::TextDelta(text), ProviderEvent::Error(message)]
+            matches!(&events[..], [ProviderEvent::TextDelta(text), ProviderEvent::CutOff(message)]
                 if text == "Writing it."
                     && message.contains("output limit")
                     && message.contains("tool call wasn't run")),
@@ -465,7 +484,7 @@ fn a_call_cut_off_before_its_arguments_is_not_run_with_empty_ones() {
     );
     let events = parse(deepseek(), &sse, sse.len());
     assert!(
-        matches!(&events[..], [ProviderEvent::Error(message)]
+        matches!(&events[..], [ProviderEvent::CutOff(message)]
             if message.contains("tool calls weren't run")),
         "{events:?}"
     );
@@ -485,7 +504,7 @@ fn a_reply_cut_off_while_reasoning_fails_after_its_reasoning() {
             ProviderEvent::ReasoningDelta(text),
             // Cut off, so it can't be sent back.
             ProviderEvent::ReasoningEnd(None),
-            ProviderEvent::Error(message),
+            ProviderEvent::CutOff(message),
         ] if text == "Let me think about"
             && message.contains("output limit")
             && !message.contains("wasn't run")),
@@ -508,7 +527,7 @@ data: {"choices":[{"index":0,"delta":{"content":"Here is the long"},"finish_reas
             ProviderEvent::ReasoningDelta(_),
             ProviderEvent::ReasoningEnd(replay),
             ProviderEvent::TextDelta(_),
-            ProviderEvent::Error(message),
+            ProviderEvent::CutOff(message),
         ] if *replay == chat_replay(deepseek(), Some(ChatTextField::ReasoningContent), Vec::new())
             && message.contains("output limit")),
         "{events:?}"
@@ -520,7 +539,7 @@ fn a_cut_off_reply_without_a_done_marker_still_fails() {
     let sse = cut_off_by_the_limit(TEXT_THEN_A_CUT_CALL).replace("data: [DONE]\n\n", "");
     let events = parse(deepseek(), &sse, sse.len());
     assert!(
-        matches!(events.last(), Some(ProviderEvent::Error(message))
+        matches!(events.last(), Some(ProviderEvent::CutOff(message))
             if message.contains("tool call wasn't run")),
         "{events:?}"
     );
@@ -598,6 +617,65 @@ fn reasoning_content_goes_back_on_the_tool_turn() {
         })
     );
     assert_eq!(built[3]["role"], "tool");
+}
+
+#[test]
+fn a_tool_turn_without_tokens_keeps_the_same_origins_reasoning_content_field() {
+    let mut history = conversation(None, vec![]);
+    let plain = build_messages(&history, &deepseek(), &Omissions::default());
+    assert!(plain[2].get("reasoning_content").is_none());
+
+    history.push_reasoning(
+        "Next.",
+        chat_replay(deepseek(), Some(ChatTextField::ReasoningContent), vec![]).unwrap(),
+    );
+    history.push_assistant_text("Done.");
+    let built = build_messages(&history, &deepseek(), &Omissions::default());
+    assert_eq!(built[2]["reasoning_content"], "");
+    assert!(built[3].get("reasoning_content").is_none());
+    assert_eq!(built[4]["reasoning_content"], "Next.");
+
+    let withheld = Omissions {
+        omit_replay: true,
+        ..Default::default()
+    };
+    for messages in [
+        build_messages(&history, &deepseek(), &withheld),
+        build_messages(&history, &openrouter(), &Omissions::default()),
+    ] {
+        assert!(
+            messages
+                .iter()
+                .all(|m| m.get("reasoning_content").is_none())
+        );
+    }
+}
+
+#[test]
+fn restored_tool_turn_replays_reasoning_content_alongside_proxy_details() {
+    let details = json!([{"type": "reasoning.text", "text": "Check files."}]);
+    let replay = chat_replay(
+        deepseek(),
+        Some(ChatTextField::ReasoningContent),
+        details.as_array().unwrap().clone(),
+    )
+    .unwrap();
+    let restored = ReasoningReplay::from_server_data(&replay.to_server_data());
+    let conversation = conversation(None, vec![reasoning("Check files.", restored)]);
+
+    let built = build_messages(&conversation, &deepseek(), &Omissions::default());
+    assert_eq!(built[2]["reasoning_content"], "Check files.");
+    assert_eq!(built[2]["reasoning_details"], details);
+    assert_eq!(built[2]["tool_calls"][0]["id"], built[3]["tool_call_id"]);
+    assert!(built[3].get("reasoning_content").is_none());
+
+    let omissions = Omissions {
+        replay_fields: vec!["messages[].reasoning_content".into()],
+        ..Default::default()
+    };
+    let built = build_messages(&conversation, &deepseek(), &omissions);
+    assert!(built[2].get("reasoning_content").is_none());
+    assert_eq!(built[2]["reasoning_details"], details);
 }
 
 #[test]
@@ -680,6 +758,7 @@ const NO_EFFORT: &str = r#"{"error":{"message":"reasoning_effort is not supporte
 fn fake_provider(server: &FakeServer, model: &str) -> OpenAiProvider {
     OpenAiProvider {
         base_url: server.base_url.clone(),
+        headers: Ok(Default::default()),
         api_key: None,
         model: model.into(),
         max_tokens: 1024,
@@ -809,7 +888,7 @@ async fn a_reply_cut_off_by_the_output_limit_ends_the_turn_and_is_not_sent_again
     let provider = fake_provider(&server, "cut-off-model");
     let events = run(&provider).await;
     assert!(
-        matches!(&events[..], [ProviderEvent::TextDelta(_), ProviderEvent::Error(message)]
+        matches!(&events[..], [ProviderEvent::TextDelta(_), ProviderEvent::CutOff(message)]
             if message.contains("tool call wasn't run")),
         "{events:?}"
     );
@@ -1413,6 +1492,9 @@ async fn rejected_details_send_back_the_fields_own_text_after_a_details_only_chu
 
     assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
     let requests = server.requests();
+    // LiteLLM can return both fields. DeepSeek needs the original text
+    // on the first tool follow-up, even when the details are accepted.
+    assert_eq!(requests[0]["messages"][2]["reasoning_content"], "Genuine.");
     assert!(
         requests[0]["messages"][2]
             .get("reasoning_details")
@@ -1438,7 +1520,7 @@ async fn effort_sent_by(fields: Value) -> Option<String> {
         .extend(fields.as_object().unwrap().clone());
     let config: UncagedConfig =
         serde_json::from_value(json!({"enabled": true, "provider": provider})).unwrap();
-    let events: Vec<_> = providers::build(&config, "c", None)
+    let events: Vec<_> = providers::build(&config, "c", None, &Default::default())
         .stream(conversation(None, Vec::new()))
         .collect()
         .await;
@@ -1524,7 +1606,7 @@ async fn a_saved_rejection_leaves_its_item_out_at_its_own_endpoint_until_forgott
         .unwrap()
     };
     let send = |base_url: String| async move {
-        let events: Vec<_> = providers::build(&config(&base_url), "c", None)
+        let events: Vec<_> = providers::build(&config(&base_url), "c", None, &Default::default())
             .stream(conversation(None, Vec::new()))
             .collect()
             .await;
@@ -1572,12 +1654,54 @@ async fn each_dont_send_control_leaves_out_only_its_own_item() {
     assert_eq!(reasoning_content(&requests[1]), None);
 }
 
+#[tokio::test]
+async fn the_replay_filter_agrees_with_the_request() {
+    use crate::effort::{Control, ModelControls};
+    let server = FakeServer::start(vec![(200, SAYS_DONE); 3]).await;
+    let provider = fake_provider(&server, "gh139-replay");
+    let history = replaying_conversation(&provider);
+    let blocks: Vec<Reasoning> = history
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            NeutralMsg::Assistant(turn) => Some(&turn.parts),
+            NeutralMsg::User(_) | NeutralMsg::ToolResults(_) => None,
+        })
+        .flatten()
+        .filter_map(|part| match part {
+            AssistantPart::Reasoning(block) => Some(block.clone()),
+            AssistantPart::Text(_) | AssistantPart::ToolUse(_) => None,
+        })
+        .collect();
+    assert!(!blocks.is_empty());
+    let another_model = fake_provider(&server, "gh139-replay-other");
+    let dont_send = OpenAiProvider {
+        controls: ModelControls {
+            effort: Control::Auto,
+            replay: Control::DontSend,
+        },
+        ..provider.clone()
+    };
+    for (index, (provider, sent)) in [(provider, true), (another_model, false), (dont_send, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let sends_back = provider.replay_filter();
+        assert!(blocks.iter().all(|block| sends_back(block) == sent));
+        let _: Vec<_> = provider.stream(history.clone()).collect().await;
+        let request = &server.requests()[index];
+        let said = reasoning_content(request).is_some_and(|text| !text.is_empty());
+        assert_eq!(said, sent, "{index}");
+    }
+}
+
 /// A provider built from `conn` as a request would be: its saved choice, the
 /// current model's levels and its send style, with nothing discovered.
 fn from_connection(conn: &Connection) -> OpenAiProvider {
     let state = conn.effort_state(&Default::default());
     OpenAiProvider {
         base_url: conn.base_url.clone(),
+        headers: Ok(Default::default()),
         api_key: None,
         model: conn.model.clone(),
         max_tokens: 1024,
@@ -1639,4 +1763,377 @@ async fn renaming_a_model_changes_nothing() {
             "{preset}"
         );
     }
+}
+
+#[test]
+fn split_summary_and_content_replay_only_original_content() {
+    let summary = json!({"reasoning":"Summary", "reasoning_details":openrouter_details()});
+    let content = json!({"reasoning_content":"Original"});
+    for deltas in [[&summary, &content], [&content, &summary]] {
+        let mut stream = String::new();
+        for delta in deltas {
+            let payload = json!({"choices":[{"index":0,"delta":delta}]});
+            stream.push_str(&format!("data: {payload}\n\n"));
+        }
+        stream.push_str(STOPS);
+        let (_, payload) = reasoning_block(&parse(deepseek(), &stream, 7));
+        assert!(matches!(payload, ReasoningPayload::ChatCompletions {
+            text_field: Some(ChatTextField::ReasoningContent),
+            field_text: Some(ref text), ref details,
+        } if text == "Original" && !details.is_empty()));
+    }
+}
+
+#[test]
+fn tool_history_fills_serialized_gaps_without_copying_foreign_text() {
+    for replay in [
+        chat_replay(openrouter(), Some(ChatTextField::ReasoningContent), vec![]),
+        chat_replay(deepseek(), None, openrouter_details()),
+    ] {
+        let mut history = conversation(None, vec![reasoning("Do not copy.", replay)]);
+        history.tools = simple_conversation().tools;
+        history.push_assistant_text("Final.");
+        history.messages.push(NeutralMsg::User("Next?".into()));
+        history.push_reasoning(
+            "Genuine.",
+            chat_replay(deepseek(), Some(ChatTextField::ReasoningContent), vec![]).unwrap(),
+        );
+        history.push_assistant_text("Next.");
+        let messages = build_messages(&history, &deepseek(), &Omissions::default());
+        assert_eq!(messages[2]["reasoning_content"], "");
+        assert_eq!(messages[4]["reasoning_content"], "");
+        assert_eq!(messages[6]["reasoning_content"], "Genuine.");
+        assert!(
+            !serde_json::to_string(&messages)
+                .unwrap()
+                .contains("Do not copy.")
+        );
+        history.messages.push(NeutralMsg::User("Again?".into()));
+        history.push_assistant_text("Done.");
+        let longer = build_messages(&history, &deepseek(), &Omissions::default());
+        assert_eq!(
+            serde_json::to_vec(&messages).unwrap(),
+            serde_json::to_vec(&longer[..messages.len()]).unwrap()
+        );
+        assert_eq!(longer[8]["reasoning_content"], "");
+    }
+}
+
+#[tokio::test]
+async fn first_tool_followup_repairs_explicit_content_requirement_once() {
+    let required = r#"{"error":{"message":"The reasoning_content in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}"#;
+    for effort in [None, Some("high")] {
+        let server = FakeServer::start(vec![(400, required), (200, SAYS_DONE)]).await;
+        let mut provider = fake_provider(&server, "first-followup");
+        provider.effort = RequestEffort::exactly(effort);
+        let events: Vec<_> = provider.stream(conversation(None, vec![])).collect().await;
+        assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0]["messages"][2]
+                .get("reasoning_content")
+                .is_none()
+        );
+        let mut expected = requests[0].clone();
+        expected["messages"][2]["reasoning_content"] = json!("");
+        assert_eq!(requests[1], expected);
+        assert!(records(&server, "reasoning_effort", "first-followup").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn failed_repair_stops_with_history_note() {
+    let server = FakeServer::start(vec![(400, MISSING_REASONING), (400, MISSING_REASONING)]).await;
+    let provider = fake_provider(&server, "repair-failure");
+    let events: Vec<_> = provider.stream(conversation(None, vec![])).collect().await;
+    assert!(
+        matches!(&events[..], [ProviderEvent::Error(message)] if message.contains(MISSING_REASONING_NOTE))
+    );
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn missing_history_never_reintroduces_a_rejected_field() {
+    let server = FakeServer::start(vec![
+        (400, UNKNOWN_FIELD),
+        (400, MISSING_REASONING),
+        (200, SAYS_DONE),
+    ])
+    .await;
+    let provider = fake_provider(&server, "rejected-before-required");
+    let events = run(&provider).await;
+    assert_eq!(events.last(), Some(&ProviderEvent::Done), "{events:?}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(reasoning_content(&requests[0]).is_some());
+    for request in &requests[1..] {
+        assert!(request["messages"][2].get("reasoning_content").is_none());
+    }
+}
+
+// ---- the request's size (#139) ----
+
+#[test]
+fn a_size_sent_unasked_is_read_with_or_without_choices() {
+    let text = r#"data: {"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}],"usage":null}
+
+"#;
+    let stop = |usage: &str| {
+        format!(
+            "{text}data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]{usage}}}\n\n"
+        )
+    };
+    let usage = r#","usage":{"prompt_tokens":1234,"completion_tokens":2}"#;
+    let own_chunk = format!(
+        "{}data: {{\"choices\":[]{usage}}}\n\ndata: [DONE]\n\n",
+        stop("")
+    );
+    let hi = ProviderEvent::TextDelta("Hi".into());
+    let size = ProviderEvent::Usage { input_tokens: 1234 };
+    for sse in [stop(usage), own_chunk] {
+        for chunk in [sse.len(), 3] {
+            assert_eq!(
+                parse(deepseek(), &sse, chunk),
+                [hi.clone(), size.clone(), ProviderEvent::Done],
+                "{sse}"
+            );
+        }
+    }
+    let unsaid = stop("");
+    assert_eq!(
+        parse(deepseek(), &unsaid, unsaid.len()),
+        [hi, ProviderEvent::Done]
+    );
+}
+
+#[test]
+fn a_cut_off_reply_still_has_its_size() {
+    let sse = format!(
+        "{TEXT_THEN_A_CUT_CALL}data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"length\"}}],\"usage\":{{\"prompt_tokens\":7}}}}\n\ndata: [DONE]\n\n"
+    );
+    let events = parse(deepseek(), &sse, sse.len());
+    assert!(
+        matches!(
+            &events[..],
+            [
+                ProviderEvent::TextDelta(_),
+                ProviderEvent::Usage { input_tokens: 7 },
+                ProviderEvent::CutOff(_)
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn go_request_has_one_managed_session_and_client_identity() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let base = crate::headers::GO_BASE;
+    let mut client = provider(base, "glm-5.3-flash", None);
+    let rules: crate::StoredHeaders =
+        serde_json::from_str(r#"{"X-OpenCode-Session":"${SESSION_UUID}"}"#).unwrap();
+    client.headers = rules.resolve(base, crate::headers::profile(base), &Default::default());
+    let req = client.request(&json!({})).unwrap().build().unwrap();
+    assert_eq!(req.url().as_str(), format!("{base}/chat/completions"));
+    assert_eq!(
+        req.headers().get_all("x-opencode-session").iter().count(),
+        1
+    );
+    assert!(
+        req.headers()["user-agent"]
+            .to_str()
+            .unwrap()
+            .starts_with("Uncaged-Engine/")
+    );
+}
+
+#[tokio::test]
+async fn configured_session_survives_retry_and_redacts_echoed_headers() {
+    let server = FakeServer::start(vec![(400, NO_EFFORT), (200, SAYS_DONE)]).await;
+    let mut client = fake_provider(&server, "gh136");
+    let rules: crate::StoredHeaders =
+        serde_json::from_str(r#"{"x-test":"${SESSION_UUID}"}"#).unwrap();
+    client.headers = rules.resolve(&server.base_url, None, &Default::default());
+    client.api_key = Some("secret-sentinel".into());
+    assert!(matches!(
+        run(&client).await.last(),
+        Some(ProviderEvent::Done)
+    ));
+    let requests = server.headers();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["x-test"], requests[1]["x-test"]);
+    assert_eq!(requests[0]["authorization"], "Bearer secret-sentinel");
+    let session = requests[0]["x-test"].to_str().unwrap();
+    let echo = format!("reset in 10 minutes, secret-sentinel {session}");
+    let sse = format!("data: {{\"error\":{{\"message\":\"{echo}\"}}}}\n\n");
+    let after_output = format!(
+        "data: {}\n\n{sse}",
+        json!({"choices":[{"index":0,"delta":{"content":"Hello"}}]})
+    );
+    for (status, body) in [
+        (429, echo.as_str()),
+        (200, sse.as_str()),
+        (200, after_output.as_str()),
+    ] {
+        let failure = FakeServer::start(vec![(status, body)]).await;
+        client.base_url = failure.base_url.clone();
+        let events = run(&client).await;
+        let Some(ProviderEvent::Error(message)) = events.last() else {
+            panic!("{events:?}")
+        };
+        assert!(message.contains("reset in 10 minutes"));
+        assert!(!message.contains("secret-sentinel") && !message.contains(session));
+    }
+}
+
+/// #173: a secret header goes out as saved, isn't sent on by a redirect, and never shows
+/// in an error that repeats it.
+#[tokio::test]
+async fn a_secret_header_is_sent_and_never_shown_or_redirected() {
+    let echo = r#"bad team te\u0061m-sentinel, or team-sentinel. retry later"#;
+    let sse = "data: {\"error\":{\"message\":\"no team-sentinel here\"}}\n\n";
+    for (status, body) in [
+        (200, SAYS_DONE),
+        (403, echo),
+        (200, sse),
+        (307, "/redirected"),
+    ] {
+        let server = FakeServer::start(vec![(status, body), (200, SAYS_DONE)]).await;
+        let mut client = fake_provider(&server, "gh173");
+        let rules: crate::StoredHeaders = serde_json::from_value(json!({
+            "X-Team":{"secret":"team-sentinel","destination":server.base_url}
+        }))
+        .unwrap();
+        client.headers = rules.resolve(&server.base_url, None, &Default::default());
+        let events = run(&client).await;
+        let sent = server.headers();
+        assert_eq!(sent.len(), 1, "{status}");
+        assert_eq!(sent[0]["x-team"], "team-sentinel");
+        if body == SAYS_DONE {
+            assert!(matches!(events.last(), Some(ProviderEvent::Done)));
+        } else {
+            assert!(matches!(events.last(), Some(ProviderEvent::Error(_))));
+        }
+        assert!(!format!("{events:?}").contains("team-sentinel"));
+    }
+}
+
+/// #173 review: a URL edited by hand can have more than one spelling. The request goes to
+/// the one its headers were checked for.
+#[test]
+fn a_request_with_headers_goes_to_the_checked_url() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut client = provider("", "chat", None);
+    let rules: crate::StoredHeaders = serde_json::from_value(json!({
+        "X-Team":{"secret":"sentinel","destination":"https://example.org/v1"}
+    }))
+    .unwrap();
+    for base in [
+        "https://example.org/v1",
+        "https://example.org/v1 ",
+        " https://EXAMPLE.org:443/v1//",
+        r"https://example.org/v1\",
+        "https://example.org/other/../v1",
+    ] {
+        client.base_url = base.into();
+        client.headers = rules.resolve(base, None, &Default::default());
+        let request = client.request(&json!({})).unwrap().build().unwrap();
+        assert_eq!(
+            request.url().as_str(),
+            "https://example.org/v1/chat/completions"
+        );
+        assert_eq!(request.headers()["x-team"], "sentinel");
+    }
+}
+
+#[tokio::test]
+async fn invalid_headers_stop_before_network_and_redirects_are_not_followed() {
+    let server = FakeServer::start(vec![(307, "/redirected"), (200, SAYS_DONE)]).await;
+    let mut client = fake_provider(&server, "gh136-redirect");
+    let invalid: crate::StoredHeaders = serde_json::from_str(r#"{"x":"private-value"}"#).unwrap();
+    client.headers = invalid.resolve(&server.base_url, None, &Default::default());
+    assert!(
+        matches!(run(&client).await.as_slice(), [ProviderEvent::Error(e)] if e.contains("headers[0]") && !e.contains("private-value"))
+    );
+    assert!(server.requests().is_empty());
+    client.headers = crate::StoredHeaders::default().resolve(
+        &server.base_url,
+        crate::headers::profile(crate::headers::GO_BASE),
+        &Default::default(),
+    );
+    assert!(matches!(
+        run(&client).await.as_slice(),
+        [ProviderEvent::Error(_)]
+    ));
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn custom_session_from_config_is_stable_across_engine_turns_and_header_errors_are_terminal() {
+    use crate::proto::api;
+    let server = FakeServer::start(vec![(200, SAYS_DONE), (200, SAYS_DONE)]).await;
+    let config = |value: &str| {
+        serde_json::from_value::<UncagedConfig>(json!({
+            "enabled":true, "provider":{
+                "kind":"openai_compatible","base_url":server.base_url,"model":"chat",
+                "headers":{"X-Conversation-ID":value}
+            }
+        }))
+        .unwrap()
+    };
+    let options = crate::RunOptions::default();
+    let request = api::Request {
+        metadata: Some(api::request::Metadata {
+            conversation_id: "copyable-debug-id".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        let stream = crate::run_turn(&config("${SESSION_UUID}"), &request, &options);
+        assert_eq!(options.sessions.snapshot().len(), 1);
+        let events: Vec<_> = stream.collect().await;
+        assert!(events.iter().all(Result::is_ok));
+    }
+    let sent = server.headers();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["x-conversation-id"], sent[1]["x-conversation-id"]);
+    assert_ne!(sent[0]["x-conversation-id"], "copyable-debug-id");
+    assert!(!sent[0].contains_key("x-opencode-session"));
+
+    let events: Vec<_> = crate::run_turn(&config("private-sentinel"), &request, &options)
+        .collect()
+        .await;
+    assert!(events.iter().all(Result::is_ok));
+    let finished = events.last().unwrap().as_ref().unwrap();
+    assert_eq!(
+        finished,
+        &crate::wire::finished_error("Connection headers[0]: unsupported header source", None)
+    );
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn local_placeholder_key_keeps_recovery_instructions_readable() {
+    let server = FakeServer::start(vec![(404, "model not found, try ollama pull llama3")]).await;
+    let mut client = fake_provider(&server, "gh136-placeholder");
+    client.api_key = Some("ollama".into());
+    let events = run(&client).await;
+    assert!(
+        matches!(events.last(), Some(ProviderEvent::Error(message)) if message.contains("ollama pull llama3"))
+    );
+}
+
+#[tokio::test]
+async fn a_moved_chat_endpoint_stops_even_without_extra_headers() {
+    let server = FakeServer::start(vec![(308, "/private?token=hidden"), (200, SAYS_DONE)]).await;
+    let mut client = fake_provider(&server, "moved-chat");
+    client.api_key = Some("test-key".into());
+    assert!(
+        matches!(run(&client).await.as_slice(), [ProviderEvent::Error(message)]
+        if message.contains("308") && message.contains(&server.base_url)
+        && !message.contains("private") && !message.contains("hidden"))
+    );
+    assert_eq!(server.requests().len(), 1);
 }

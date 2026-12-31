@@ -14,9 +14,11 @@ use futures::channel::mpsc;
 use futures::stream::{self, BoxStream};
 
 use crate::config::UncagedConfig;
+use crate::estimate::ContextEstimate;
 use crate::model::{Conversation, NeutralMsg};
 use crate::proto::api;
 use crate::providers::ProviderEvent;
+use crate::reasoning::Reasoning;
 use crate::tools::{
     ANSWERED_WAIT_ID_PREFIX, BUILTIN_TRANSFER_TO_USER, CommandState, SKIPPED_WAIT_ID_PREFIX,
     SkippedCall, ToolRegistry, called_name_data, command_state, decode_input_result,
@@ -29,9 +31,18 @@ use crate::{providers, request_parse, system_prompt, wire};
 pub type EngineStream = BoxStream<'static, Result<api::ResponseEvent, anyhow::Error>>;
 
 /// Run a single Agent Mode turn against the configured local backend.
-pub fn run_turn(config: &UncagedConfig, request: &api::Request) -> EngineStream {
+pub fn run_turn(
+    config: &UncagedConfig,
+    request: &api::Request,
+    options: &crate::RunOptions,
+) -> EngineStream {
     run_turn_with(request, |conversation_id, working_directory| {
-        providers::build(config, conversation_id, working_directory)
+        providers::build(
+            config,
+            conversation_id,
+            working_directory,
+            &options.sessions,
+        )
     })
 }
 
@@ -66,7 +77,7 @@ pub(crate) fn run_turn_with(
                 &request_id,
                 &run_id,
             )),
-            Ok(wire::finished_done()),
+            Ok(wire::finished_done(None)),
         ])
         .boxed();
     }
@@ -113,6 +124,7 @@ pub(crate) fn run_turn_with(
     let conversation_id = parsed.conversation_id.clone();
     let call_tasks = parsed.call_tasks;
     let new_tool_results = parsed.new_tool_results;
+    let moved_to_shell = parsed.moved_to_shell;
     let directory = parsed.working_directory.clone();
 
     tokio::spawn(async move {
@@ -124,6 +136,7 @@ pub(crate) fn run_turn_with(
             target_task_id,
             TurnTasks {
                 new_tool_results,
+                moved_to_shell,
                 directory,
                 call_tasks,
                 echo_queries,
@@ -141,6 +154,9 @@ pub(crate) fn run_turn_with(
 /// Which tasks a turn's messages go to.
 struct TurnTasks {
     new_tool_results: Vec<api::request::input::ToolCallResult>,
+    /// The shell saved with the last of them, if that result says it moved to
+    /// another host or back.
+    moved_to_shell: Option<api::input_context::Shell>,
     /// The terminal's working directory, saved with the results.
     directory: Option<String>,
     /// The task each tool call is in, by tool-call id.
@@ -375,6 +391,7 @@ async fn drive(
     let run_id = request_parse::new_id();
     let TurnTasks {
         new_tool_results,
+        moved_to_shell,
         directory,
         call_tasks,
         echo_queries,
@@ -401,8 +418,12 @@ async fn drive(
     //     can't be left open by a stream cut off in between.
     let mut actions: Vec<_> = new_tool_results
         .iter()
-        .map(|result| {
+        .enumerate()
+        .map(|(at, result)| {
             let message_id = request_parse::new_id();
+            let shell = moved_to_shell
+                .clone()
+                .filter(|_| at + 1 == new_tool_results.len());
             let task_id = call_tasks
                 .get(&result.tool_call_id)
                 .unwrap_or(&root_task_id);
@@ -412,6 +433,7 @@ async fn drive(
                     &message_id,
                     result,
                     directory.as_deref(),
+                    shell,
                     &request_id,
                 ),
             )
@@ -523,7 +545,7 @@ async fn drive(
             &request_id,
         ));
         let _ = tx.unbounded_send(Ok(wire::client_actions(actions)));
-        let _ = tx.unbounded_send(Ok(wire::finished_done()));
+        let _ = tx.unbounded_send(Ok(wire::finished_done(None)));
         return;
     }
     if !actions.is_empty() {
@@ -546,6 +568,19 @@ async fn drive(
     // The reasoning block streaming now, if any: its message and when it began.
     let mut open_reasoning: Option<(String, SystemTime)> = None;
 
+    // How large the conversation is with this turn (#139). An agent that keeps
+    // its own context, and a passive suggestion, which has its own prompt and
+    // tools, say nothing about it.
+    let mut estimate =
+        (provider.sends_conversation() && !conversation.passive_suggestion).then(|| {
+            let sends_back = provider.replay_filter();
+            let estimate = ContextEstimate::of(&conversation, &sends_back);
+            (estimate, sends_back)
+        });
+    let mut reported_input: Option<u32> = None;
+    // Reasoning counts only once it's known whether it's sent back.
+    let mut reasoning_text = String::new();
+
     let mut events = provider.stream(conversation);
     while let Some(event) = events.next().await {
         match event {
@@ -553,6 +588,7 @@ async fn drive(
                 if delta.is_empty() {
                     continue;
                 }
+                reasoning_text.push_str(&delta);
                 let action = match &open_reasoning {
                     Some((message_id, _)) => wire::append_reasoning(&task_id, message_id, &delta),
                     None => {
@@ -567,6 +603,18 @@ async fn drive(
                 let _ = tx.unbounded_send(Ok(wire::client_actions(vec![action])));
             }
             ProviderEvent::ReasoningEnd(replay) => {
+                let text = std::mem::take(&mut reasoning_text);
+                if let Some((estimate, sends_back)) = &mut estimate
+                    && let Some(replay) = &replay
+                {
+                    let block = Reasoning {
+                        text,
+                        replay: replay.clone(),
+                    };
+                    if sends_back(&block) {
+                        estimate.add_reasoning(&block.text);
+                    }
+                }
                 // A block with no text (omitted or redacted) still gets a
                 // message: it carries what's needed to send the block back.
                 let mut actions = Vec::new();
@@ -596,10 +644,16 @@ async fn drive(
                     continue;
                 }
                 reply_text.push_str(&delta);
+                if let Some((estimate, _)) = &mut estimate {
+                    estimate.add_reply(&delta);
+                }
                 let action = text_action(&mut open_text, &task_id, &delta, &request_id);
                 let _ = tx.unbounded_send(Ok(wire::client_actions(vec![action])));
             }
             ProviderEvent::ToolCall { id, name, input } => {
+                if let Some((estimate, _)) = &mut estimate {
+                    estimate.add_call(&name, &input);
+                }
                 let tool = registry.encode(&name, &input);
                 // A subagent's calls leave the history once it ends, so an id
                 // reused from one could collide in the client; give them fresh
@@ -668,9 +722,16 @@ async fn drive(
                     }
                 }
             }
+            ProviderEvent::Usage { input_tokens } => reported_input = Some(input_tokens),
             ProviderEvent::Done => break,
+            ProviderEvent::CutOff(message) => {
+                // The request itself went through, so its size is known.
+                let usage = estimate.map(|(estimate, _)| estimate.usage(reported_input));
+                let _ = tx.unbounded_send(Ok(wire::finished_error(message, usage)));
+                return;
+            }
             ProviderEvent::Error(message) => {
-                let _ = tx.unbounded_send(Ok(wire::finished_error(message)));
+                let _ = tx.unbounded_send(Ok(wire::finished_error(message, None)));
                 return;
             }
         }
@@ -727,7 +788,9 @@ async fn drive(
     }
 
     // 6. Finish.
-    let _ = tx.unbounded_send(Ok(wire::finished_done()));
+    let _ = tx.unbounded_send(Ok(wire::finished_done(
+        estimate.map(|(estimate, _)| estimate.usage(reported_input)),
+    )));
 }
 
 /// Adds `text` to the text message streaming now, or starts one.

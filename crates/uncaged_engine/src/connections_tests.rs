@@ -8,10 +8,13 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use serde_json::{Value, json};
+
 use crate::catalog::{self, CUSTOM_PRESET_ID};
 use crate::config::{AcpEffort, ProviderConfig, UncagedConfig};
 use crate::connections::Connection;
 use crate::effort_style::EffortStyle;
+use crate::limits::ModelLimits;
 use crate::{config, connections};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -81,6 +84,7 @@ fn usable_rules() {
         label: "Claude Code".into(),
         wire: "cli".into(),
         base_url: String::new(),
+        headers: Default::default(),
         api_key: None,
         model: "sonnet".into(),
         cli_command: vec!["claude-code-acp".into()],
@@ -89,6 +93,7 @@ fn usable_rules() {
         effort_levels: vec![],
         effort_style: None,
         model_controls: Default::default(),
+        model_limits: Default::default(),
         needs_key: false,
         local: true,
     };
@@ -104,6 +109,7 @@ fn usable_rules() {
         label: "OpenAI".into(),
         wire: "openai_compatible".into(),
         base_url: "https://api.openai.com/v1".into(),
+        headers: Default::default(),
         api_key: None,
         model: "gpt-4o".into(),
         cli_command: vec![],
@@ -112,6 +118,7 @@ fn usable_rules() {
         effort_levels: vec![],
         effort_style: None,
         model_controls: Default::default(),
+        model_limits: Default::default(),
         needs_key: true,
         local: false,
     };
@@ -132,6 +139,7 @@ fn to_provider_maps_each_wire() {
         label: "Anthropic".into(),
         wire: "anthropic".into(),
         base_url: String::new(),
+        headers: Default::default(),
         api_key: Some("sk-ant".into()),
         model: "claude-sonnet-4-5".into(),
         cli_command: vec![],
@@ -140,6 +148,7 @@ fn to_provider_maps_each_wire() {
         effort_levels: vec![],
         effort_style: None,
         model_controls: Default::default(),
+        model_limits: Default::default(),
         needs_key: true,
         local: false,
     };
@@ -164,6 +173,7 @@ fn to_provider_maps_each_wire() {
         label: "Gemini".into(),
         wire: "cli".into(),
         base_url: String::new(),
+        headers: Default::default(),
         api_key: None,
         model: String::new(),
         cli_command: vec!["gemini".into(), "--experimental-acp".into()],
@@ -172,6 +182,7 @@ fn to_provider_maps_each_wire() {
         effort_levels: vec![],
         effort_style: None,
         model_controls: Default::default(),
+        model_limits: Default::default(),
         needs_key: false,
         local: true,
     };
@@ -191,6 +202,7 @@ fn cli_connection(preset: &str, command: &str, effort: Option<&str>) -> connecti
         label: preset.into(),
         wire: "cli".into(),
         base_url: String::new(),
+        headers: Default::default(),
         api_key: None,
         model: "sonnet".into(),
         cli_command: vec![command.into()],
@@ -199,6 +211,7 @@ fn cli_connection(preset: &str, command: &str, effort: Option<&str>) -> connecti
         effort_levels: vec![],
         effort_style: None,
         model_controls: Default::default(),
+        model_limits: Default::default(),
         needs_key: false,
         local: true,
     }
@@ -397,6 +410,7 @@ fn seeds_roster_from_existing_engine_json() {
         enabled: true,
         provider: ProviderConfig::OpenAiCompatible {
             base_url: "http://127.0.0.1:1234/v1".into(),
+            headers: Default::default(),
             api_key: None,
             model: "local-model".into(),
             max_tokens: 8192,
@@ -785,6 +799,9 @@ fn fields(
         effort: None,
         effort_style: None,
         effort_levels: Vec::new(),
+        model_limits: Default::default(),
+        max_tokens: None,
+        headers: None,
     }
 }
 
@@ -1208,6 +1225,7 @@ fn a_seeding_engine_json_keeps_a_style_that_differs_from_the_presets() {
         enabled: true,
         provider: ProviderConfig::OpenAiCompatible {
             base_url: "https://openrouter.ai/api/v1".into(),
+            headers: Default::default(),
             api_key: Some("sk-test".into()),
             model: "openai/gpt-5".into(),
             max_tokens: 8192,
@@ -1259,6 +1277,7 @@ fn discovered_levels_are_projected_without_rewriting_the_roster() {
                     levels: Some(vec!["low".into(), "medium".into(), "high".into()]),
                     ..Default::default()
                 }),
+                ..Default::default()
             }],
             1,
         )
@@ -1282,12 +1301,92 @@ fn discovered_levels_are_projected_without_rewriting_the_roster() {
     );
 }
 
+/// #139 review: a window is looked up after a reply, unasked. That mustn't undo a switch
+/// made with `script/uncaged-setup`, which leaves the roster as it was, nor pass the
+/// saved connection's window off as the other model's.
+#[test]
+fn a_provider_set_up_by_a_script_is_not_replaced_by_the_saved_connection() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let edit = fields(
+        "OpenAI".into(),
+        "https://api.openai.com/v1".into(),
+        "gpt-4o".into(),
+        Some("sk-test".into()),
+        vec![],
+    );
+    let added = connections::add_configured("openai", edit).unwrap();
+    assert_eq!(connections::answering_connection().unwrap().id, added.id);
+
+    let engine = dir.join("engine.json");
+    let own = std::fs::read_to_string(&engine).unwrap();
+    for other in [
+        r#"{"enabled":true,"provider":{"kind":"openai_compatible","base_url":"http://localhost:11434/v1","model":"llama3.1:8b"}}"#.to_string(),
+        own.replace("gpt-4o", "gpt-4o-mini"),
+        own.replace("sk-test", "sk-other"),
+        own.replace(r#""enabled": true"#, r#""enabled": false"#),
+    ] {
+        assert_ne!(other, own);
+        std::fs::write(&engine, &other).unwrap();
+        config::reload();
+        connections::reproject_if_active(&added.id).unwrap();
+        assert_eq!(std::fs::read_to_string(&engine).unwrap(), other);
+        assert!(connections::answering_connection().is_none(), "{other}");
+    }
+    // Nor is an engine that was turned off turned on again.
+    std::fs::remove_file(&engine).unwrap();
+    config::reload();
+    connections::reproject_if_active(&added.id).unwrap();
+    assert!(!engine.exists());
+    assert!(connections::answering_connection().is_none());
+}
+
+#[test]
+fn a_connection_seeded_from_a_hand_made_config_is_the_one_that_answers() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    for key in [
+        "",
+        r#""api_key":"","#,
+        r#""api_key":null,"#,
+        r#""api_key":"sk","#,
+    ] {
+        let _ = std::fs::remove_file(dir.join("connections.json"));
+        let config = format!(
+            r#"{{"enabled":true,"provider":{{"kind":"openai_compatible",{key}"base_url":"http://localhost:11434/v1","model":"llama3.1:8b"}}}}"#
+        );
+        std::fs::write(dir.join("engine.json"), config).unwrap();
+        config::reload();
+        let conn = connections::answering_connection();
+        assert_eq!(conn.expect(key).preset, "ollama");
+    }
+}
+
+/// #139 review: the Anthropic preset needs a key, so a connection seeded from a config
+/// without one can't be used as it is, though its server answers.
+#[test]
+fn discovery_leaves_a_working_config_without_a_key_on() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let engine = dir.join("engine.json");
+    let config = r#"{"enabled":true,"provider":{"kind":"anthropic","api_key":"","base_url":"http://localhost:8000","model":"m"}}"#;
+    std::fs::write(&engine, config).unwrap();
+    config::reload();
+    let conn = connections::answering_connection().unwrap();
+    assert!(!conn.usable());
+
+    connections::reproject_if_active(&conn.id).unwrap();
+    assert_eq!(std::fs::read_to_string(&engine).unwrap(), config);
+    assert!(config::active().is_some());
+}
+
 #[test]
 fn an_http_connection_projects_its_choice_its_levels_and_the_level_for_earlier_versions() {
     let _guard = ENV_LOCK.lock().unwrap();
     let conn = connections::Connection {
         id: "openai-conn".into(),
         preset: "openai".into(),
+        headers: Default::default(),
         api_key: None,
         label: "OpenAI".into(),
         wire: "openai_compatible".into(),
@@ -1299,6 +1398,7 @@ fn an_http_connection_projects_its_choice_its_levels_and_the_level_for_earlier_v
         effort_levels: vec!["high".into(), "low".into()],
         effort_style: None,
         model_controls: Default::default(),
+        model_limits: Default::default(),
         needs_key: true,
         local: false,
     };
@@ -1394,4 +1494,542 @@ fn model_controls_round_trip_and_reach_the_provider_for_the_current_model() {
             .get("model_controls")
             .is_none()
     );
+}
+
+#[test]
+fn saving_limits_changes_only_the_models_given_and_applies_to_the_next_request() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let _dir = isolate();
+    let edit = |limits: &[(&str, Option<u32>, Option<u32>)]| connections::ConnectionFields {
+        model_limits: limits
+            .iter()
+            .map(|(model, context_window, max_output)| {
+                (
+                    model.to_string(),
+                    ModelLimits {
+                        context_window: *context_window,
+                        max_output: *max_output,
+                    },
+                )
+            })
+            .collect(),
+        ..custom_fields("GPU", "http://gpu:8000/v1", "")
+    };
+    let sent = || match config::active().unwrap().provider {
+        ProviderConfig::OpenAiCompatible { max_tokens, .. } => max_tokens,
+        other => panic!("expected an OpenAI-compatible provider, got {other:?}"),
+    };
+    // A new connection takes them with its first save.
+    let id = connections::add_configured(
+        "custom",
+        edit(&[
+            (" qwen ", Some(32_768), Some(4096)),
+            ("llama", None, Some(2048)),
+        ]),
+    )
+    .unwrap()
+    .id;
+    assert_eq!(sent(), 4096);
+    connections::set_model(&id, "llama").unwrap();
+    assert_eq!(sent(), 2048, "from the next message after a model switch");
+
+    // Resetting one of a model's limits keeps its other, and the other models'.
+    connections::update(&id, edit(&[("qwen", Some(32_768), None)])).unwrap();
+    assert_eq!(sent(), 8192);
+    let saved = || connections::load().get(&id).unwrap().clone();
+    assert_eq!(
+        serde_json::to_value(saved().model_limits).unwrap(),
+        serde_json::json!({
+            "llama": {"max_output": 2048},
+            "qwen": {"context_window": 32768},
+        })
+    );
+    // Clearing both drops the entry; a save that edits none keeps the rest.
+    connections::update(&id, edit(&[("qwen", None, None)])).unwrap();
+    connections::update(&id, edit(&[])).unwrap();
+    assert_eq!(
+        saved().model_limits.into_keys().collect::<Vec<_>>(),
+        ["llama"]
+    );
+}
+
+#[test]
+fn only_openais_own_host_is_openai() {
+    for (base_url, openai) in [
+        ("https://api.openai.com/v1", true),
+        (" https://API.OpenAI.com/v1/ ", true),
+        ("https://eu.api.openai.com/v1", true),
+        ("https://notapi.openai.com/v1", false),
+        ("https://eu.api.openai.com.example.com/v1", false),
+        ("https://api.openai.com.example.com/v1", false),
+        ("https://my-resource.openai.azure.com/openai/v1", false),
+        ("https://openrouter.ai/api/v1", false),
+        ("http://localhost:1234/v1", false),
+        ("", false),
+    ] {
+        assert_eq!(connections::is_openai_host(base_url), openai, "{base_url}");
+    }
+}
+
+#[test]
+fn the_editor_can_change_the_default_output_limit_and_leaves_it_when_it_says_nothing() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    isolate();
+    let save = |id: Option<&str>, max_tokens| {
+        let fields = connections::ConnectionFields {
+            max_tokens,
+            ..fields(
+                "Local".into(),
+                "http://localhost:1/v1".into(),
+                "qwen".into(),
+                None,
+                Vec::new(),
+            )
+        };
+        match id {
+            Some(id) => connections::update(id, fields).map(|_| id.to_string()),
+            None => connections::add_configured("custom", fields).map(|added| added.id),
+        }
+        .unwrap()
+    };
+    let max_tokens = |id: &str| connections::load().get(id).unwrap().max_tokens;
+
+    let id = save(None, None);
+    assert_eq!(max_tokens(&id), 8192);
+    save(Some(&id), Some(20_000));
+    assert_eq!(max_tokens(&id), 20_000);
+    save(Some(&id), None);
+    assert_eq!(max_tokens(&id), 20_000);
+    save(Some(&id), Some(0));
+    assert_eq!(max_tokens(&id), 20_000, "0 isn't a limit");
+}
+
+#[test]
+fn session_headers_survive_seeding_and_guard_standalone_config_edits() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let engine = dir.join("engine.json");
+    let initial = r#"{"enabled":true,"provider":{"kind":"openai_compatible","model":"chat","api_key":"sentinel","base_url":"https://example.org/v1","headers":{"X-Test":"${SESSION_UUID}"}}}"#;
+    std::fs::write(&engine, initial).unwrap();
+    let roster = connections::load_or_seed();
+    let conn = roster.active().unwrap();
+    connections::set_active(&conn.id).unwrap();
+    let projected: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&engine).unwrap()).unwrap();
+    assert_eq!(
+        projected["provider"]["headers"]["X-Test"],
+        "${SESSION_UUID}"
+    );
+    for edit in [
+        initial.replace("X-Test", "X-Other"),
+        initial.replace("X-Test", r#"X-Test":"bad","X-Test"#),
+    ] {
+        std::fs::write(&engine, &edit).unwrap();
+        connections::refresh_projection().unwrap();
+        connections::reproject_if_active(&conn.id).unwrap();
+        assert_eq!(std::fs::read_to_string(&engine).unwrap(), edit);
+    }
+}
+
+/// #173: the editor's headers are saved with the connection, reach `engine.json`, and a
+/// rejected edit says which row is wrong and changes nothing.
+#[test]
+fn edited_headers_are_saved_and_projected_and_a_rejected_edit_changes_nothing() {
+    use crate::headers::{HeaderEdit, HeaderEditValue, HeaderEdits, HeaderError, HeaderField};
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let base = "https://example.org/v1";
+    let secret = |name: &str, value: &str| HeaderEdit {
+        name: name.into(),
+        value: HeaderEditValue::Secret(value.into()),
+    };
+    let save = |id: Option<&str>, url: &str, headers| {
+        let fields = connections::ConnectionFields {
+            headers,
+            ..custom_fields("Gateway", url, "")
+        };
+        match id {
+            Some(id) => connections::update(id, fields).map(|_| id.to_string()),
+            None => connections::add_configured("custom", fields).map(|added| added.id),
+        }
+    };
+    let new = |rows| {
+        Some(HeaderEdits {
+            before: Vec::new(),
+            rows,
+        })
+    };
+    // Nothing is added when a header is wrong.
+    let error = save(None, base, new(vec![secret("Host", "sentinel")])).unwrap_err();
+    let error = error.downcast_ref::<HeaderError>().unwrap();
+    assert_eq!((error.row, error.field), (Some(0), HeaderField::Name));
+    assert!(connections::load().connections.is_empty());
+
+    let id = save(None, base, new(vec![secret("X-Team", "sentinel")])).unwrap();
+    let files = || {
+        ["connections.json", "engine.json"]
+            .map(|file| std::fs::read_to_string(dir.join(file)).unwrap())
+    };
+    let saved = files();
+    for file in &saved {
+        let value: serde_json::Value = serde_json::from_str(file).unwrap();
+        let headers = value
+            .pointer("/provider/headers")
+            .or_else(|| value.pointer("/connections/0/headers"))
+            .unwrap();
+        assert_eq!(
+            headers,
+            &serde_json::json!({"X-Team":{"secret":"sentinel","destination":base}})
+        );
+    }
+    // Saving other fields keeps them. The same host at another path needs the secret again.
+    save(Some(&id), base, None).unwrap();
+    assert_eq!(files(), saved);
+    let error = save(Some(&id), "https://example.org/v2", None).unwrap_err();
+    let error = error.downcast_ref::<HeaderError>().unwrap();
+    assert_eq!((error.row, error.field), (Some(0), HeaderField::Value));
+    assert_eq!(files(), saved);
+}
+
+#[test]
+fn unsupported_secret_does_not_hide_or_break_other_connections() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let mut invalid = Connection::from_preset(catalog::preset_by_id("custom"), "broken".into());
+    invalid.headers = serde_json::from_str(
+        r#"{"X-Secret":{"secret":"private-value","destination":"https://example.org"}}"#,
+    )
+    .unwrap();
+    let valid = Connection::from_preset(catalog::preset_by_id("ollama"), "local".into());
+    let roster = connections::Roster {
+        active_id: Some("local".into()),
+        connections: vec![invalid, valid],
+    };
+    std::fs::write(
+        dir.join("connections.json"),
+        serde_json::to_string(&roster).unwrap(),
+    )
+    .unwrap();
+    connections::set_active("local").unwrap();
+    let read = connections::load();
+    assert_eq!(read.connections.len(), 2);
+    assert!(read.active().unwrap().usable());
+    assert!(!format!("{read:?}").contains("private-value"));
+    assert!(
+        serde_json::to_string(&read)
+            .unwrap()
+            .contains("private-value")
+    );
+}
+
+#[test]
+fn go_setup_seeds_the_preset_and_key_changes_supersede_in_flight_discovery() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let cache = dir.join("test-models.json");
+    std::fs::write(
+        dir.join("engine.json"),
+        r#"{"enabled":true,"provider":{"kind":"openai_compatible","base_url":"https://opencode.ai/inference/go/openai/v1","api_key":"first","model":"glm-5.3-flash","max_tokens":8192,"label":"OpenCode Go"}}"#,
+    )
+    .unwrap();
+    let mut roster = connections::load_or_seed();
+    assert_eq!(roster.active().unwrap().preset, "opencode-go");
+    for (key, outcome) in [
+        (Some("second".into()), Ok(crate::models::Found::default())),
+        (None, Err(anyhow::anyhow!("old workspace error"))),
+    ] {
+        let before = roster.active().unwrap().clone();
+        let result = crate::models::refresh_using(&before, &cache, || {
+            roster.connections[0].api_key = key;
+            std::fs::write(
+                dir.join("connections.json"),
+                serde_json::to_vec(&roster).unwrap(),
+            )
+            .unwrap();
+            outcome
+        });
+        assert_eq!(result.unwrap(), crate::models::RefreshOutcome::Superseded);
+        assert_eq!(
+            crate::models::refresh_and_clear(&before, &cache).unwrap(),
+            crate::models::RefreshOutcome::Superseded
+        );
+        assert!(!cache.exists());
+    }
+    crate::models::refresh_using(roster.active().unwrap(), &cache, || Ok(Default::default()))
+        .unwrap();
+    assert!(cache.exists());
+}
+
+/// #159 review: discovery runs after a reply, unasked. In a config that's otherwise the
+/// connection's, it only brings the levels up to date.
+#[test]
+fn discovery_keeps_what_was_set_by_hand_in_the_engine_config() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let mut edit = fields(
+        "Claude".into(),
+        String::new(),
+        "claude-new".into(),
+        Some("sk-test".into()),
+        vec![],
+    );
+    edit.effort = Some("max".into());
+    let added = connections::add_configured("anthropic", edit).unwrap();
+    let engine = dir.join("engine.json");
+    let own: Value = serde_json::from_slice(&std::fs::read(&engine).unwrap()).unwrap();
+    let own_tokens = own["provider"]["max_tokens"].as_u64().unwrap();
+
+    let server = crate::model_cache::server_key("anthropic", "");
+    crate::model_cache::modify_at(&crate::model_cache::cache_path(), |cache| {
+        cache.record_success(
+            &added.id,
+            &server,
+            vec![crate::model_cache::ModelInfo {
+                id: "claude-new".into(),
+                effort: Some(crate::model_cache::EffortSpec {
+                    levels: Some(vec!["low".into(), "high".into()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            1,
+        )
+    })
+    .unwrap();
+    let discover = |change: &dyn Fn(&mut Value)| -> (Value, Value) {
+        let mut before = own.clone();
+        change(&mut before["provider"]);
+        std::fs::write(&engine, before.to_string()).unwrap();
+        config::reload();
+        connections::reproject_if_active(&added.id).unwrap();
+        let after = serde_json::from_slice(&std::fs::read(&engine).unwrap()).unwrap();
+        (before, after)
+    };
+
+    // A limit of the user's own, and a key this version doesn't know.
+    let (_, after) = discover(&|provider| {
+        provider["max_tokens"] = json!(20_000);
+        provider["note"] = json!("mine");
+    });
+    assert_eq!(after["provider"]["max_tokens"], 20_000);
+    assert_eq!(after["provider"]["note"], "mine");
+    assert_eq!(after["provider"]["effort_levels"], json!(["low", "high"]));
+    assert_eq!(after["provider"]["effort_choice"], "max");
+    assert_eq!(after["provider"]["effort"], "high");
+    // It's the limit that requests use, so it's the one to count with.
+    let conn = connections::answering_connection().unwrap();
+    assert_eq!(conn.limits_for("claude-new").max_output.tokens, 20_000);
+
+    // An effort of the user's own, in each way it can be written.
+    for change in [
+        (|provider| provider["effort_choice"] = json!("low")) as fn(&mut Value),
+        |provider| {
+            let provider = provider.as_object_mut().unwrap();
+            provider.remove("effort_choice");
+            provider.insert("effort".into(), json!("medium"));
+        },
+        // No effort at all.
+        |provider| {
+            let provider = provider.as_object_mut().unwrap();
+            provider.insert("effort_choice".into(), json!(""));
+            provider.remove("effort");
+        },
+    ] {
+        let (before, after) = discover(&change);
+        assert_eq!(after, before);
+    }
+
+    // A config without any effort takes the connection's.
+    let (_, after) = discover(&|provider| {
+        let provider = provider.as_object_mut().unwrap();
+        for key in ["effort_choice", "effort_levels", "effort"] {
+            provider.remove(key);
+        }
+    });
+    assert_eq!(after["provider"]["effort_choice"], "max");
+    assert_eq!(after["provider"]["effort"], "high");
+    let conn = connections::answering_connection().unwrap();
+    let limit = conn.limits_for("claude-new").max_output;
+    assert_eq!(u64::from(limit.tokens), own_tokens);
+    assert!(conn.model_limits.is_empty());
+}
+
+/// A connection to Claude, whose model was reported to decide how much it thinks, at
+/// `effort`. Returns its id with its `engine.json`, as written and parsed.
+fn adaptive_claude(dir: &std::path::Path, effort: Option<&str>) -> (String, PathBuf, Value) {
+    let mut edit = fields(
+        "Claude".into(),
+        String::new(),
+        "claude-new".into(),
+        Some("sk-test".into()),
+        vec![],
+    );
+    edit.effort = effort.map(str::to_string);
+    let added = connections::add_configured("anthropic", edit).unwrap();
+    let server = crate::model_cache::server_key("anthropic", "");
+    crate::model_cache::modify_at(&crate::model_cache::cache_path(), |cache| {
+        cache.record_success(
+            &added.id,
+            &server,
+            vec![crate::model_cache::ModelInfo {
+                id: "claude-new".into(),
+                effort: Some(crate::model_cache::EffortSpec {
+                    levels: Some(vec!["low".into(), "high".into()]),
+                    thinking: Some(crate::claude_thinking::ThinkingCaps {
+                        types: vec!["adaptive".into()],
+                        takes_effort: true,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            1,
+        )
+    })
+    .unwrap();
+    connections::reproject_if_active(&added.id).unwrap();
+    let engine = dir.join("engine.json");
+    let config = serde_json::from_slice(&std::fs::read(&engine).unwrap()).unwrap();
+    (added.id, engine, config)
+}
+
+/// #165 review: thinking raises the output limit, so the space the ring reserves has to
+/// follow the effort requests use, not the saved one.
+#[test]
+fn the_answering_connection_reserves_output_for_the_effort_in_the_engine_config() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    for (saved, change, reserved) in [
+        (Some("high"), (|_| {}) as fn(&mut Value), 32_000),
+        (None, |_| {}, 8192),
+        (
+            None,
+            |provider| provider["effort_choice"] = json!("high"),
+            32_000,
+        ),
+        (
+            Some("high"),
+            |provider| {
+                provider["effort_choice"] = json!("");
+                provider.as_object_mut().unwrap().remove("effort");
+            },
+            8192,
+        ),
+        (
+            Some("high"),
+            |provider| provider["effort_levels"] = json!([]),
+            8192,
+        ),
+        (
+            Some("high"),
+            |provider| provider["effort_style"] = json!("never"),
+            8192,
+        ),
+        (
+            Some("high"),
+            |provider| provider["model_controls"] = json!({"effort": "dont_send"}),
+            8192,
+        ),
+    ] {
+        let dir = isolate();
+        let (_, engine, mut config) = adaptive_claude(&dir, saved);
+        change(&mut config["provider"]);
+        std::fs::write(&engine, config.to_string()).unwrap();
+        config::reload();
+        let conn = connections::answering_connection().unwrap();
+        let limits = conn.limits_for("claude-new");
+        assert_eq!(limits.max_output.tokens, reserved, "{config}");
+    }
+}
+
+/// #165 review: `""` is no choice, so the level next to it is the one that's sent.
+#[test]
+fn discovery_keeps_a_level_next_to_an_empty_choice() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let (id, engine, mut config) = adaptive_claude(&dir, None);
+    config["provider"]["effort_choice"] = json!(" ");
+    config["provider"]["effort"] = json!("high");
+    config["provider"]["effort_levels"] = json!(["low", "medium", "high"]);
+    let edited = config.to_string();
+    std::fs::write(&engine, &edited).unwrap();
+    connections::reproject_if_active(&id).unwrap();
+    assert_eq!(std::fs::read_to_string(&engine).unwrap(), edited);
+}
+
+/// #165 review: an edit made while the app runs applies after discovery, also when
+/// discovery has nothing to write.
+#[test]
+fn discovery_loads_an_edited_engine_config() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let (id, engine, mut config) = adaptive_claude(&dir, None);
+    config["provider"]["max_tokens"] = json!(20_000);
+    let edited = config.to_string();
+    std::fs::write(&engine, &edited).unwrap();
+    connections::reproject_if_active(&id).unwrap();
+    assert_eq!(std::fs::read_to_string(&engine).unwrap(), edited);
+    let Some(ProviderConfig::Anthropic { max_tokens, .. }) =
+        config::active().map(|config| config.provider)
+    else {
+        panic!("not an Anthropic config");
+    };
+    assert_eq!(max_tokens, 20_000);
+}
+
+/// #165 review: the setup script writes no effort. Taking the connection's level without
+/// its **Don't send** or **Never send** would send what the user turned off.
+#[test]
+fn a_config_that_takes_the_connections_effort_also_takes_how_its_sent() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let script = |more: &str| {
+        format!(
+            r#"{{"enabled":true,"provider":{{"kind":"openai_compatible","base_url":"https://api.openai.com/v1","api_key":"sk-test","model":"gpt-4o"{more}}}}}"#
+        )
+    };
+    let refreshes: [fn(&str); 2] = [
+        |id| connections::reproject_if_active(id).unwrap(),
+        |_| connections::refresh_projection().unwrap(),
+    ];
+    for refresh in refreshes {
+        let dir = isolate();
+        let engine = dir.join("engine.json");
+        let mut edit = fields(
+            "OpenAI".into(),
+            "https://api.openai.com/v1".into(),
+            "gpt-4o".into(),
+            Some("sk-test".into()),
+            vec![],
+        );
+        edit.effort = Some("high".into());
+        edit.effort_style = Some(EffortStyle::Never);
+        let added = connections::add_configured("openai", edit).unwrap();
+        connections::set_model_control(
+            &added.id,
+            "gpt-4o",
+            crate::effort::Subject::Effort,
+            crate::effort::Control::DontSend,
+        )
+        .unwrap();
+        let after = |config: String| -> Value {
+            std::fs::write(&engine, config).unwrap();
+            refresh(&added.id);
+            serde_json::from_slice(&std::fs::read(&engine).unwrap()).unwrap()
+        };
+
+        let filled = after(script(""));
+        assert_eq!(filled["provider"]["effort_choice"], "high");
+        assert_eq!(filled["provider"]["effort_style"], "never");
+        assert_eq!(filled["provider"]["model_controls"]["effort"], "dont_send");
+        // What the file says itself is kept, each control on its own.
+        let own = after(script(
+            r#","effort_style":"reasoning","model_controls":{"replay":"dont_send"}"#,
+        ));
+        assert_eq!(own["provider"]["effort_style"], "reasoning");
+        assert_eq!(
+            own["provider"]["model_controls"],
+            json!({"effort": "dont_send", "replay": "dont_send"})
+        );
+        let own = after(script(r#","model_controls":{"effort":"auto"}"#));
+        assert_eq!(own["provider"]["model_controls"], json!({"effort": "auto"}));
+    }
 }

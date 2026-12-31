@@ -1,6 +1,6 @@
 //! These types are named after the database tables, and are used to represent specific queries.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::NaiveDateTime;
 use diesel::prelude::*;
@@ -912,7 +912,7 @@ pub struct NewActiveMCPServer {
 }
 
 // Queryable structs for reading from the database
-#[derive(Debug, PartialEq, Default, Queryable, Selectable, Clone)]
+#[derive(PartialEq, Default, Queryable, Selectable, Clone)]
 #[diesel(table_name = agent_conversations)]
 #[diesel(primary_key(id))]
 pub struct AgentConversationRecord {
@@ -920,6 +920,17 @@ pub struct AgentConversationRecord {
     pub conversation_id: String,
     pub conversation_data: String,
     pub last_modified_at: NaiveDateTime,
+}
+
+impl std::fmt::Debug for AgentConversationRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // conversation_data includes private routing IDs in serialized form.
+        f.debug_struct("AgentConversationRecord")
+            .field("id", &self.id)
+            .field("conversation_id", &self.conversation_id)
+            .field("last_modified_at", &self.last_modified_at)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, PartialEq, Queryable, Selectable)]
@@ -1034,9 +1045,28 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Local provider routing IDs. Never include endpoint names or IDs in diagnostics.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(transparent)]
+pub struct ProviderSessions(pub BTreeMap<String, String>);
+
+impl std::fmt::Debug for ProviderSessions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProviderSessions(..)")
+    }
+}
+
+impl ProviderSessions {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 // Serializes to `conversation_data` column in `agent_conversations`.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AgentConversationData {
+    #[serde(default, skip_serializing_if = "ProviderSessions::is_empty")]
+    pub provider_sessions: ProviderSessions,
     pub server_conversation_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_usage_metadata: Option<ConversationUsageMetadata>,
@@ -1493,6 +1523,10 @@ pub struct ConversationUsageMetadata {
     pub tool_usage_metadata: ToolUsageMetadata,
     #[serde(default)]
     pub context_window_segments: Vec<ContextWindowSegment>,
+    /// The size of the last request, as its provider counted it. `None` when it didn't
+    /// say, and for conversations saved before it was kept (#139).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_input_tokens: Option<u32>,
 }
 
 impl ConversationUsageMetadata {

@@ -299,17 +299,21 @@ pub(crate) fn is_own_tool_permission(params: &Value) -> bool {
     let Some(tool_call) = params.get("toolCall") else {
         return false;
     };
-    // Look at how the agent names the tool, not at its input, which the agent wrote.
-    let mut names = String::new();
-    if let Some(title) = tool_call.get("title").and_then(Value::as_str) {
-        names.push_str(title);
+    // A shell command is never this tool, whatever it's called.
+    if tool_call.get("kind").and_then(Value::as_str) == Some("execute") {
+        return false;
     }
-    if let Some(meta) = tool_call.get("_meta") {
-        names.push(' ');
-        names.push_str(&meta.to_string());
+    // Only a whole name counts: the title of a shell command is the command itself, so
+    // the agent can write this tool's name inside it.
+    let claude_name = format!("mcp__{SERVER_NAME}__{TOOL_NAME}");
+    if let Some(name) = tool_call.pointer("/_meta/claudeCode/toolName") {
+        return name.as_str() == Some(claude_name.as_str());
     }
-    names.contains(&format!("mcp__{SERVER_NAME}__{TOOL_NAME}"))
-        || (names.contains(TOOL_NAME) && names.contains(SERVER_NAME))
+    let gemini_name = format!("{TOOL_NAME} ({SERVER_NAME} MCP Server)");
+    tool_call
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|title| title == claude_name || title == gemini_name)
 }
 
 #[cfg(test)]

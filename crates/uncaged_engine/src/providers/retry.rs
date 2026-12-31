@@ -206,6 +206,23 @@ fn parse_error(body: &str) -> ErrorDoc {
     }
 }
 
+/// For a missing-reasoning error, only repair the exact Chat field the
+/// server named. Prefer validation paths over incidental text in the error.
+pub(crate) fn requires_reasoning_content(body: &str) -> bool {
+    let doc = parse_error(body);
+    let is_content =
+        |path: &str| matches!(path, "reasoning_content" | "messages[].reasoning_content");
+    if let Some(detail) = doc.details.iter().find(|detail| detail.kind == "missing") {
+        return detail.path.as_deref().is_some_and(is_content);
+    }
+    if let Some(param) = doc.param.as_deref().filter(|param| !param.is_empty()) {
+        return is_content(param);
+    }
+    identifier_tokens(&doc.text)
+        .iter()
+        .any(|token| is_content(token))
+}
+
 /// A validation entry's `loc` as a canonical path: without the leading
 /// `body`, and with array indices as `[]`.
 fn loc_path(loc: &[Value]) -> Option<String> {
@@ -578,6 +595,7 @@ pub(crate) fn classify(wire: Wire, body: &str, sent: &SentRequest, model: &str) 
             " are required",
             "field required",
             "required field",
+            "must be passed back to the api",
         ],
     );
     if missing_detail.is_some() || missing_text {
@@ -1019,6 +1037,17 @@ impl Retrier {
         self.trial = trial;
     }
 
+    /// Reserve the single missing-history retry for a repaired Chat request.
+    /// Keep the original effort and never credit an omission for this trial.
+    pub(crate) fn try_history_repair(&mut self, body: &Value) -> bool {
+        if self.missing_tried || self.sent.len() > MAX_RETRIES || self.was_sent(body) {
+            return false;
+        }
+        self.missing_tried = true;
+        self.trial = Trial::None;
+        true
+    }
+
     /// Decide what follows a classified failure. `routed`: the error came
     /// from behind a router.
     pub(crate) fn on_failure(
@@ -1030,7 +1059,7 @@ impl Retrier {
         // The trial for missing reasoning is the only one it gets: whatever
         // its failure says, it's shown with the history note (product
         // invariant 6), not tried again some other way.
-        if matches!(self.trial, Trial::MissingReasoning) {
+        if self.missing_tried {
             return Next::Stop {
                 note: Some(MISSING_REASONING_NOTE),
             };
@@ -1070,9 +1099,7 @@ impl Retrier {
                 }
                 Next::Retry(vec![Trial::None])
             }
-            Classified::MissingRequired { reasoning: true }
-                if sent.effort.is_some() && !self.missing_tried =>
-            {
+            Classified::MissingRequired { reasoning: true } if sent.effort.is_some() => {
                 self.missing_tried = true;
                 Next::Retry(vec![Trial::MissingReasoning])
             }

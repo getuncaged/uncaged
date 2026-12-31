@@ -37,7 +37,10 @@ mod connections;
 mod effort;
 mod effort_style;
 mod engine;
+mod estimate;
 mod fsutil;
+mod headers;
+mod limits;
 mod model;
 mod model_cache;
 mod models;
@@ -73,10 +76,10 @@ pub use config::{
 };
 pub use connections::{
     Added, Connection, ConnectionFields, Roster, UpdateOutcome, add as add_connection,
-    add_configured as add_configured_connection, connect_or_focus, load as load_roster,
-    load_or_seed as roster, remove as remove_connection, set_active as set_active_connection,
-    set_effort as set_connection_effort, set_model as set_connection_model, set_model_control,
-    update as update_connection,
+    add_configured as add_configured_connection, answering_connection, connect_or_focus,
+    load as load_roster, load_or_seed as roster, remove as remove_connection,
+    set_active as set_active_connection, set_effort as set_connection_effort,
+    set_model as set_connection_model, set_model_control, update as update_connection,
 };
 pub use effort::{
     Control, EffortInputs, EffortState, LevelSource, ModelControls, Subject, Withheld,
@@ -85,12 +88,27 @@ pub use effort::{
 };
 pub use effort_style::EffortStyle;
 pub use engine::{EngineStream, run_turn};
+pub use estimate::message_tokens;
+pub use limits::{Limit, LimitSource, ModelLimits, TokenLimits};
 pub use model_cache::{
     DiscoveredEffort, DiscoveryStatus, ModelCache, ModelEffort, ModelQuery,
     load as load_model_cache, merged_models,
 };
-pub use models::{discover as discover_models, refresh_models};
+pub use models::{
+    discover as discover_models, refresh_models, refresh_windows, windows_need_loading,
+};
 pub use rejections::{Omission, RejectedItem, Rejection, forget_rejection};
+
+/// Local state shared across this conversation's requests, outside agent metadata.
+#[derive(Clone, Debug, Default)]
+pub struct RunOptions {
+    pub sessions: SessionIds,
+}
+
+pub use headers::{
+    HeaderEdit, HeaderEditValue, HeaderEdits, HeaderError, HeaderField, HeaderKind, HeaderRow,
+    SessionIds, StoredHeaders, managed_headers, secret_is_for, set_client_user_agent,
+};
 
 /// Whether the local engine is currently active (enabled with a valid backend).
 /// When `false`, callers should fall back to Warp's normal server path.
@@ -101,7 +119,10 @@ pub fn is_active() -> bool {
 /// Convenience used at the seam: if the local engine is active, run the turn
 /// locally and return its event stream; otherwise return `None` so the caller
 /// uses Warp's server.
-pub fn run_if_active(request: &uncaged_agent_api::Request) -> Option<EngineStream> {
+pub fn run_if_active(
+    request: &uncaged_agent_api::Request,
+    options: &RunOptions,
+) -> Option<EngineStream> {
     static REFRESHED: Once = Once::new();
     REFRESHED.call_once(|| {
         if let Err(err) = connections::refresh_projection() {
@@ -109,5 +130,5 @@ pub fn run_if_active(request: &uncaged_agent_api::Request) -> Option<EngineStrea
         }
     });
     let config = config::active()?;
-    Some(engine::run_turn(&config, request))
+    Some(engine::run_turn(&config, request, options))
 }

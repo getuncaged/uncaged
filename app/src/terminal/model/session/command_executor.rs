@@ -14,6 +14,7 @@ mod shared;
 use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use async_channel::{Receiver, Sender};
@@ -47,12 +48,29 @@ pub struct ExecuteCommandOptions {
     /// ## Platform Support
     /// This field is currently only respected on Windows.
     pub run_command_in_same_shell_as_session: bool,
+    /// How long a background SSH command may run. Commands for one SSH session run one at a time,
+    /// so this also bounds how long the next one waits.
+    ///
+    /// This field is only respected by [`RemoteCommandExecutor`].
+    pub ssh_timeout: Duration,
+}
+
+impl ExecuteCommandOptions {
+    /// Options for an agent's file and content searches, which can take a while in a large remote
+    /// directory.
+    pub fn for_agent_search() -> Self {
+        Self {
+            ssh_timeout: Duration::from_secs(60),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for ExecuteCommandOptions {
     fn default() -> Self {
         Self {
             run_command_in_same_shell_as_session: true,
+            ssh_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -78,6 +96,15 @@ pub trait CommandExecutor: Send + Sync + Debug {
     /// Some implementations may not need to explicitly cancel command execution, so a default
     /// implementation is given.
     fn cancel_active_commands(&self) {}
+
+    fn uses_in_band(&self) -> bool {
+        false
+    }
+
+    /// A channel error can arrive before a probe or a later request reports refusal.
+    fn has_in_band_fallback(&self) -> bool {
+        false
+    }
 
     /// Allows us to downcast an executor to check what command execution method is used by a
     /// session.
@@ -159,6 +186,29 @@ fn new_command_executor_for_local_tty_session(
         || launch_data_needs_in_band_executor
         || *are_in_band_generators_for_all_sessions_enabled_debug_setting;
 
+    let make_in_band = |ctx: &mut ModelContext<Sessions>| {
+        let (in_band_command_cancelled_tx, in_band_command_cancelled_rx) =
+            async_channel::unbounded();
+        let executor = Arc::new(InBandCommandExecutor::new(
+            session_info.session_id,
+            executor_command_tx.clone(),
+            in_band_command_cancelled_tx.clone(),
+        ));
+        let executor_clone = executor.clone();
+        ctx.spawn_stream_local(
+            in_band_command_output_rx,
+            move |_, event, _| executor_clone.handle_executed_command_event(event),
+            |_, _| {}, /* on_done */
+        );
+        let executor_clone = executor.clone();
+        ctx.spawn_stream_local(
+            in_band_command_cancelled_rx,
+            move |_, event, _| executor_clone.handle_cancelled_in_band_command_event(event),
+            |_, _| {}, /* on_done */
+        );
+        executor
+    };
+
     match &session_info.session_type {
         BootstrapSessionType::Local if !force_use_in_band_generators => {
             let shell_type = session_info.shell.shell_type();
@@ -236,7 +286,13 @@ fn new_command_executor_for_local_tty_session(
                     .and_then(|session| session.wsl_name())
                     .map(ToOwned::to_owned);
                 log::info!("creating a ControlMaster-based ssh executor!");
-                Arc::new(RemoteCommandExecutor::new(socket_path.clone(), wsl_distro))
+                let fallback =
+                    (!*should_force_disable_in_band_generators).then(|| make_in_band(ctx));
+                Arc::new(RemoteCommandExecutor::new(
+                    socket_path.clone(),
+                    wsl_distro,
+                    fallback,
+                ))
             } else {
                 unreachable!("Unreachable because of match! above. Unfortunately if let guards in rust are still experimental.")
             }
@@ -256,25 +312,7 @@ fn new_command_executor_for_local_tty_session(
                 Arc::new(NoOpCommandExecutor::new())
             } else {
                 log::info!("creating an in-band command executor!");
-                let (in_band_command_cancelled_tx, in_band_command_cancelled_rx) =
-                    async_channel::unbounded();
-                let executor = Arc::new(InBandCommandExecutor::new(
-                    executor_command_tx.clone(),
-                    in_band_command_cancelled_tx.clone(),
-                ));
-                let executor_clone = executor.clone();
-                ctx.spawn_stream_local(
-                    in_band_command_output_rx,
-                    move |_, event, _| executor_clone.handle_executed_command_event(event),
-                    |_, _| {}, /* on_done */
-                );
-                let executor_clone = executor.clone();
-                ctx.spawn_stream_local(
-                    in_band_command_cancelled_rx,
-                    move |_, event, _| executor_clone.handle_cancelled_in_band_command_event(event),
-                    |_, _| {}, /* on_done */
-                );
-                executor
+                make_in_band(ctx)
             }
         }
     }

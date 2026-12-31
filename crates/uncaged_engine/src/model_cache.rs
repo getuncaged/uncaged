@@ -24,6 +24,7 @@ use crate::effort::{
     self, EffortInputs, EffortState, ModelControls, RequestEffort, Withheld, WithheldInputs,
 };
 use crate::effort_style::EffortStyle;
+use crate::limits::ModelLimits;
 use crate::rejections::{self, Omission, RejectedItem, Rejection, Target};
 use crate::{config, connections, fsutil};
 
@@ -82,6 +83,14 @@ pub struct ModelInfo {
     /// lists ids; the built-in table then applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<EffortSpec>,
+    /// The context window the server runs it with (#139). `None` when the
+    /// server doesn't say, or gives only the most the model could take: a
+    /// window that's too large is worse than none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    /// The most the provider lets it answer with, when it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output: Option<u32>,
 }
 
 /// A model's effort, as its provider reports it.
@@ -238,6 +247,9 @@ pub struct ModelEffort {
     /// hand-added Off for a model that can't disable thinking
     /// ([`claude_thinking::not_taken`]).
     pub level_not_taken: bool,
+    /// The least output limit its requests carry, for its thinking to leave
+    /// room for the reply ([`ClaudeEffort::output_floor`]); 0 for none.
+    pub output_floor: u32,
 }
 
 /// What a model's saved effort rejections rule out.
@@ -394,6 +406,60 @@ impl ModelCache {
         }
     }
 
+    /// The token limits the server reported for `model` on connection `id` (or a
+    /// draft with no id yet) over `wire` to `base_url`. Where a listing repeats
+    /// the ID with different limits, the smaller one. A name without a tag is
+    /// Ollama's `:latest`, unless the server lists it as it is.
+    pub fn limits_reported(
+        &self,
+        id: &str,
+        wire: &str,
+        base_url: &str,
+        model: &str,
+    ) -> ModelLimits {
+        let server = server_key(wire, base_url);
+        let model = model.trim();
+        let latest = format!("{model}:latest");
+        let named = |name: &str| {
+            self.entry(id, &server)
+                .into_iter()
+                .flat_map(|entry| entry.models.iter())
+                .filter(|info| info.id == name)
+                .collect::<Vec<_>>()
+        };
+        let mut rows = named(model);
+        if rows.is_empty() {
+            rows = named(&latest);
+        }
+        ModelLimits {
+            context_window: rows.iter().filter_map(|info| info.context_window).min(),
+            max_output: rows.iter().filter_map(|info| info.max_output).min(),
+        }
+    }
+
+    /// Record the windows connection `id`'s server on `server` runs its loaded
+    /// models with, the smallest where `windows` repeats a model. Returns whether
+    /// any changed.
+    pub(crate) fn record_windows(
+        &mut self,
+        id: &str,
+        server: &str,
+        windows: &[(String, u32)],
+    ) -> bool {
+        let Some(entry) = self.connections.get_mut(id).filter(|e| e.server == server) else {
+            return false;
+        };
+        let mut changed = false;
+        for info in &mut entry.models {
+            let window = smallest_window(windows, &info.id);
+            if window.is_some() && info.context_window != window {
+                info.context_window = window;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// How `model` on `server` thinks, as the last discovery that reported it
     /// said (#77). `None` when no discovery for that server did. Connections
     /// on one server can hold reports of different ages, a partial one among
@@ -528,6 +594,20 @@ impl ModelCache {
             && effective
                 .as_deref()
                 .is_some_and(|level| claude_thinking::not_taken(level, mode));
+        // What the request builder sends for the level, as `providers::claude_effort`.
+        let output_floor = effective
+            .as_deref()
+            .filter(|_| shaped && query.controls.effort.is_auto())
+            .and_then(|level| {
+                claude_thinking::to_send(
+                    level,
+                    mode,
+                    thinking_shapes,
+                    &ruled_out.shapes,
+                    &ruled_out.fields,
+                )
+            })
+            .map_or(0, |sent| sent.output_floor(mode));
         let mut suggestions = Vec::new();
         if query.wire != "cli" {
             let effort =
@@ -554,6 +634,7 @@ impl ModelCache {
             held_by_switch,
             level_rejected,
             level_not_taken,
+            output_floor,
         }
     }
 
@@ -640,6 +721,15 @@ impl ModelCache {
         }
         entry.error = Some(DiscoveryError { at, message });
     }
+}
+
+/// The smallest window `windows` gives `model`, as a server can run it more than once.
+pub(crate) fn smallest_window(windows: &[(String, u32)], model: &str) -> Option<u32> {
+    windows
+        .iter()
+        .filter(|(id, _)| id == model)
+        .map(|(_, window)| *window)
+        .min()
 }
 
 /// The picker's model list: `preset` models, then `discovered` ones not already

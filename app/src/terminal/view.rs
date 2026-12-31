@@ -208,6 +208,7 @@ use crate::ai::blocklist::orchestration_topology::OrchestrationNavigationDirecti
 use crate::ai::blocklist::suggested_agent_mode_workflow_modal::SuggestedAgentModeWorkflowAndId;
 use crate::ai::blocklist::suggested_rule_modal::SuggestedRuleAndId;
 use crate::ai::blocklist::summarization_cancel_dialog::SummarizationCancelDialog;
+use crate::ai::blocklist::usage::context::ContextUsage;
 use crate::ai::blocklist::usage::conversation_usage_view::{
     ConversationUsageInfo, ConversationUsageView, TimingInfo,
 };
@@ -1375,6 +1376,21 @@ pub struct ExecuteCommandEvent {
     pub should_add_command_to_history: bool,
 
     pub source: CommandExecutionSource,
+}
+
+impl ExecuteCommandEvent {
+    /// The command to record in history. Agent commands may be wrapped for the shell, but recalling
+    /// one should give back the command the user approved.
+    pub fn history_command(&self) -> &str {
+        match &self.source {
+            CommandExecutionSource::AI { metadata } => {
+                metadata.requested_command().unwrap_or(&self.command)
+            }
+            CommandExecutionSource::User
+            | CommandExecutionSource::QueuedCommand
+            | CommandExecutionSource::EnvVarCollection { .. } => &self.command,
+        }
+    }
 }
 
 /// Controls how existing block/text selections influence focus when redetermining
@@ -4299,12 +4315,16 @@ impl TerminalView {
                 let action = QueuedQueryModel::as_ref(ctx).peek_autofire(conversation_id);
                 match action {
                     Some(AutofireAction::Submit { query_id, text }) => {
-                        self.input.update(ctx, |input, ctx| {
-                            input.submit_queued_prompt(text, conversation_id, query_id, ctx);
+                        let submitted = self.input.update(ctx, |input, ctx| {
+                            input.submit_queued_prompt(text, conversation_id, query_id, ctx)
                         });
-                        QueuedQueryModel::handle(ctx).update(ctx, |model, ctx| {
-                            model.remove_fired_row(conversation_id, query_id, ctx);
-                        });
+                        if submitted {
+                            QueuedQueryModel::handle(ctx).update(ctx, |model, ctx| {
+                                model.remove_fired_row(conversation_id, query_id, ctx);
+                            });
+                        } else {
+                            self.focus_held_message(conversation_id, query_id, ctx);
+                        }
                     }
                     Some(AutofireAction::ExecuteCommand { query_id, command }) => {
                         let started = self.input.update(ctx, |input, ctx| {
@@ -4377,8 +4397,7 @@ impl TerminalView {
                     return;
                 }
 
-                let input_is_empty = self.input.as_ref(ctx).buffer_text(ctx).is_empty();
-                if !input_is_empty {
+                if self.input.as_ref(ctx).is_input_in_use(ctx) {
                     return;
                 }
 
@@ -4401,9 +4420,26 @@ impl TerminalView {
                             context_model
                                 .append_pending_attachments(query.attachments().to_vec(), ctx);
                         });
+                        // It isn't being sent, but it may have been held back already.
+                        self.input.update(ctx, |input, ctx| {
+                            input.holds_back_input(ctx);
+                        });
                     }
                 }
             }
+        }
+    }
+
+    /// Call after a queued message was held back: if it went from the queue to the input,
+    /// focuses that, unless the user is somewhere else.
+    fn focus_held_message(
+        &mut self,
+        conversation_id: AIConversationId,
+        query_id: QueuedQueryId,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        if !QueuedQueryModel::as_ref(ctx).has_row(conversation_id, query_id) {
+            self.redetermine_terminal_focus(ctx);
         }
     }
 
@@ -4443,9 +4479,14 @@ impl TerminalView {
             .map(|row| (row.id(), row.text().to_owned()))
             .collect();
         for (query_id, text) in rows {
-            self.input.update(ctx, |input, ctx| {
-                input.submit_queued_prompt(text, conversation_id, query_id, ctx);
+            let submitted = self.input.update(ctx, |input, ctx| {
+                input.submit_queued_prompt(text, conversation_id, query_id, ctx)
             });
+            // The rows after it go after it.
+            if !submitted {
+                self.focus_held_message(conversation_id, query_id, ctx);
+                break;
+            }
             QueuedQueryModel::handle(ctx).update(ctx, |model, ctx| {
                 model.remove_fired_row(conversation_id, query_id, ctx);
             });
@@ -5442,7 +5483,9 @@ impl TerminalView {
             credits_spent_for_last_block: conversation.credits_spent_for_last_block(),
             tool_calls: tool_usage.total_tool_calls(),
             models: conversation.token_usage().to_vec(),
-            context_window_usage: conversation.context_window_usage(),
+            context_window_usage: crate::uncaged::active_context()
+                .and_then(|context| ContextUsage::of(conversation, &context)?.used())
+                .unwrap_or_else(|| conversation.context_window_usage()),
             files_changed: tool_usage.apply_file_diff_stats.files_changed,
             lines_added: tool_usage.apply_file_diff_stats.lines_added,
             lines_removed: tool_usage.apply_file_diff_stats.lines_removed,
@@ -5971,7 +6014,11 @@ impl TerminalView {
         ctx: &mut ViewContext<Self>,
     ) {
         match event {
-            ShellCommandExecutorEvent::ExecuteCommand { command, action_id } => {
+            ShellCommandExecutorEvent::ExecuteCommand {
+                command,
+                requested_command,
+                action_id,
+            } => {
                 let Some(session_id) = self.active_block_session_id() else {
                     return;
                 };
@@ -6030,7 +6077,8 @@ impl TerminalView {
                 };
 
                 let agent_metadata =
-                    AgentInteractionMetadata::new_hidden(action_id.clone(), conversation.id());
+                    AgentInteractionMetadata::new_hidden(action_id.clone(), conversation.id())
+                        .with_requested_command(Some(requested_command.clone()));
 
                 // We use the basic AI source when this is a non-shared
                 // command originating from the agent.
@@ -7531,6 +7579,14 @@ impl TerminalView {
     /// in which case completions will not work as expected.
     fn handle_control_master_error(&mut self, ctx: &mut ViewContext<Self>) {
         let active_session_id = self.active_block_session_id();
+        // Background SSH output can also come from an unrelated forwarded
+        // channel. In-band completions don't rely on ControlMaster channels.
+        if active_session_id
+            .and_then(|id| self.sessions.as_ref(ctx).get(id))
+            .is_some_and(|session| session.can_complete_without_control_master())
+        {
+            return;
+        }
         // We don't want to display the error banner a second time in a given session
         // if the user has already closed it.  When we open the banner initially, we
         // store the session ID in here, so if the stored value matches the current

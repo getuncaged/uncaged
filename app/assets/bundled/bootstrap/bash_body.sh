@@ -413,6 +413,25 @@ if [ -z "$WARP_BOOTSTRAPPED" ]; then
         cmd="$fg_command_name"
       fi
 
+      # Agent commands are wrapped to run in a subshell. Show the original command in the title.
+      # Keep this in sync with `prepare_agent_command` in shell_command.rs.
+      local script="${cmd# }"
+      local wrapper_start="builtin : && (builtin eval '" wrapper_end="')"
+      local pager_wrapper_start="builtin : && ( (builtin eval '" pager_wrapper_end="') | command cat; builtin set"
+      local quote="'" escaped_quote="'\"'\"'"
+      case "$script" in
+        "$wrapper_start"*"$wrapper_end")
+          script="${script#"$wrapper_start"}"
+          script="${script%"$wrapper_end"}"
+          cmd="${script//$escaped_quote/$quote}"
+          ;;
+        "$pager_wrapper_start"*"$pager_wrapper_end"*)
+          script="${script#"$pager_wrapper_start"}"
+          script="${script%"$pager_wrapper_end"*}"
+          cmd="${script//$escaped_quote/$quote}"
+          ;;
+      esac
+
       warp_title "$cmd"
     }
 

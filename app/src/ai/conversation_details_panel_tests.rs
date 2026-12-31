@@ -26,6 +26,7 @@ fn test_from_conversation_prefers_server_creator_profile() {
             "root-task",
             "/tmp/server-creator-profile",
             AgentConversationData {
+                provider_sessions: Default::default(),
                 server_conversation_token: None,
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
@@ -152,6 +153,7 @@ fn create_test_server_metadata(
             token_usage: vec![],
             tool_usage_metadata: Default::default(),
             context_window_segments: Vec::new(),
+            reported_input_tokens: None,
         },
         metadata: ServerMetadata {
             uid: ServerId::default(),
@@ -218,6 +220,7 @@ fn test_from_conversation_populates_local_conversation_fields() {
             "root-task",
             directory,
             AgentConversationData {
+                provider_sessions: Default::default(),
                 server_conversation_token: None,
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,

@@ -84,6 +84,7 @@ fn config_serializes_with_expected_tag() {
             effort_style: None,
             model_controls: Default::default(),
             label: Some("lmstudio".into()),
+            headers: Default::default(),
             router: false,
         },
     };
@@ -124,6 +125,48 @@ fn encode_run_shell_command() {
     match tool {
         api::message::tool_call::Tool::RunShellCommand(c) => assert_eq!(c.command, "ls -la"),
         other => panic!("wrong tool: {other:?}"),
+    }
+}
+
+/// The client asks before running anything not labelled read-only, so the label
+/// has to reach it, and one that's missing or made up must not look safe.
+#[test]
+fn shell_command_risk_reaches_the_client_and_replays() {
+    use api::RiskCategory as Risk;
+
+    let registry = ToolRegistry::build(&api::Request::default(), false);
+    let spec = registry
+        .specs
+        .iter()
+        .find(|spec| spec.name == "run_shell_command")
+        .expect("offered");
+    assert_eq!(spec.schema["required"], json!(["command", "risk"]));
+
+    for (label, expected) in [
+        (Some("read_only"), Risk::ReadOnly),
+        (Some("local_change"), Risk::NontrivialLocalChange),
+        (Some("external_change"), Risk::ExternalChange),
+        (Some("destructive"), Risk::Risky),
+        (Some("harmless"), Risk::Unspecified),
+        (None, Risk::Unspecified),
+    ] {
+        let mut input = json!({ "command": "git push --force" });
+        if let Some(label) = label {
+            input["risk"] = json!(label);
+        }
+        let tool = registry.encode("run_shell_command", &input);
+        let Some(api::message::tool_call::Tool::RunShellCommand(command)) = &tool else {
+            panic!("wrong tool: {tool:?}");
+        };
+        assert_eq!(command.risk_category(), expected, "{label:?}");
+
+        let replayed = crate::tools::decode_tool_call(&api::message::ToolCall {
+            tool_call_id: "call".into(),
+            tool,
+        });
+        let replayed_label = replayed.input.get("risk").and_then(|risk| risk.as_str());
+        let expected_label = label.filter(|_| expected != Risk::Unspecified);
+        assert_eq!(replayed_label, expected_label);
     }
 }
 
@@ -913,7 +956,7 @@ fn wire_init_and_finished_have_expected_variants() {
         init.r#type,
         Some(api::response_event::Type::Init(_))
     ));
-    let finished = wire::finished_done();
+    let finished = wire::finished_done(None);
     match finished.r#type {
         Some(api::response_event::Type::Finished(f)) => assert!(matches!(
             f.reason,
@@ -965,6 +1008,7 @@ fn effort_serializes_as_lowercase_and_is_omitted_when_unset() {
         model: "qwen".into(),
         max_tokens: 8192,
         label: None,
+        headers: Default::default(),
         router: false,
         effort_choice: None,
         effort_levels: None,
@@ -1001,8 +1045,11 @@ fn effort_serializes_as_lowercase_and_is_omitted_when_unset() {
 fn model_ids_parse_from_a_models_list() {
     let body = json!({ "data": [{ "id": "claude-opus-5-5", "display_name": "Claude Opus 5.5" }, { "id": "qwen" }, { "name": "no id" }] });
     assert_eq!(
-        crate::models::parse_model_ids(&body),
-        vec!["claude-opus-5-5".to_string(), "qwen".to_string()]
+        crate::models::parse_model_ids(&body)
+            .into_iter()
+            .map(|model| model.id)
+            .collect::<Vec<_>>(),
+        ["claude-opus-5-5", "qwen"]
     );
     assert!(crate::models::parse_model_ids(&json!({})).is_empty());
 }
@@ -1149,6 +1196,182 @@ fn a_note_names_only_what_changed_and_none_when_nothing_did() {
         crate::system_prompt::environment_note(&a, &no_rules).as_deref(),
         Some("[No project rules apply now; earlier ones no longer apply]")
     );
+}
+
+/// [`context_in`], in a shell that is or isn't on a remote host.
+fn context_in_shell(pwd: &str, is_remote: bool) -> api::InputContext {
+    api::InputContext {
+        shell: Some(api::input_context::Shell {
+            name: "bash".into(),
+            is_remote,
+            ..Default::default()
+        }),
+        ..context_in(pwd, "main", "", "")
+    }
+}
+
+const REMOTE_SESSION: &str = "- Remote session: the terminal's shell is already on another host";
+const LEFT_REMOTE: &str = "- The terminal's shell is on the user's own machine";
+const UNKNOWN_HOST: &str = "- It isn't known which host the terminal's shell is on now";
+
+#[tokio::test]
+async fn a_conversation_started_over_ssh_says_so_from_the_first_request() {
+    // #147: the model has to know its commands already run on the host.
+    let mut request = follow_up_request(Vec::new(), "list the tracked files");
+    request.input.as_mut().unwrap().context = Some(context_in_shell("/srv/app", true));
+    let (_, remote) = run_fake_turn(&request, says_done()).await;
+    assert!(
+        remote.system_prompt.contains(REMOTE_SESSION),
+        "{}",
+        remote.system_prompt
+    );
+
+    // Neither a local shell nor an unknown one is described as remote.
+    for context in [
+        context_in_shell("/work/a", false),
+        context_in("/work/a", "main", "", ""),
+    ] {
+        request.input.as_mut().unwrap().context = Some(context);
+        let (_, local) = run_fake_turn(&request, says_done()).await;
+        assert!(
+            !local.system_prompt.contains("- Remote session"),
+            "{}",
+            local.system_prompt
+        );
+    }
+}
+
+#[tokio::test]
+async fn entering_and_leaving_ssh_is_said_in_the_turn_where_it_happens() {
+    let mut history = Vec::new();
+    let mut prompts = Vec::new();
+    let mut turns = Vec::new();
+    // Local, into a host, on to a second one from there, then back.
+    for (pwd, is_remote) in [
+        ("/work/a", false),
+        ("/srv/one", true),
+        ("/srv/two", true),
+        ("/work/a", false),
+    ] {
+        let mut request = follow_up_request(history.clone(), pwd);
+        request.input.as_mut().unwrap().context = Some(context_in_shell(pwd, is_remote));
+        let (actions, sent) = run_fake_turn(&request, says_done()).await;
+        apply_actions(&actions, &mut history);
+        let Some(NeutralMsg::User(turn)) = sent.messages.last() else {
+            panic!("{:#?}", sent.messages);
+        };
+        turns.push(turn.clone());
+        prompts.push(sent.system_prompt);
+    }
+
+    assert!(prompts.iter().all(|prompt| *prompt == prompts[0]));
+    assert!(!prompts[0].contains(REMOTE_SESSION), "{}", prompts[0]);
+    let said = turns
+        .iter()
+        .map(|turn| (turn.contains(REMOTE_SESSION), turn.contains(LEFT_REMOTE)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        said,
+        [(false, false), (true, false), (true, false), (false, true)],
+        "{turns:#?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_host_takes_back_the_remote_session_and_so_does_the_next_local_turn() {
+    let mut history = Vec::new();
+    let mut turns = Vec::new();
+    let unknown = api::InputContext::default();
+    for context in [
+        context_in_shell("/srv/one", true),
+        unknown,
+        context_in_shell("/work/a", false),
+    ] {
+        let mut request = follow_up_request(history.clone(), "go on");
+        request.input.as_mut().unwrap().context = Some(context);
+        let (actions, sent) = run_fake_turn(&request, says_done()).await;
+        apply_actions(&actions, &mut history);
+        assert!(sent.system_prompt.contains(REMOTE_SESSION));
+        let Some(NeutralMsg::User(turn)) = sent.messages.last() else {
+            panic!("{:#?}", sent.messages);
+        };
+        turns.push((turn.contains(UNKNOWN_HOST), turn.contains(LEFT_REMOTE)));
+    }
+    assert_eq!(turns, [(false, false), (true, false), (false, true)]);
+}
+
+#[tokio::test]
+async fn a_result_says_when_the_shell_moved_to_another_host_and_later_requests_repeat_it() {
+    for started_remote in [true, false] {
+        let said = if started_remote {
+            LEFT_REMOTE
+        } else {
+            REMOTE_SESSION
+        };
+        // The user asks, and the agent runs a command.
+        let mut first = follow_up_request(Vec::new(), "run the build");
+        first.input.as_mut().unwrap().context = Some(context_in_shell("/a", started_remote));
+        let call = vec![crate::providers::ProviderEvent::ToolCall {
+            id: "call-1".into(),
+            name: "run_shell_command".into(),
+            input: json!({ "command": "make" }),
+        }];
+        let mut history = Vec::new();
+        let (actions, _) = run_fake_turn(&first, call).await;
+        apply_actions(&actions, &mut history);
+        let call_id = history
+            .iter()
+            .find_map(|message| match &message.message {
+                Some(api::message::Message::ToolCall(call)) => Some(call.tool_call_id.clone()),
+                _ => None,
+            })
+            .expect("the call was recorded");
+
+        // SSH dropped, or connected, before the result came back.
+        let mut second =
+            tool_results_request(history.clone(), vec![shell_result(&call_id, "built")]);
+        second.input.as_mut().unwrap().context = Some(context_in_shell("/a", !started_remote));
+        let (actions, two) = run_fake_turn(&second, says_done()).await;
+        apply_actions(&actions, &mut history);
+        let Some(NeutralMsg::ToolResults(results)) = two.messages.last() else {
+            panic!("{:#?}", two.messages);
+        };
+        assert!(
+            results[0].content.contains("built\n\n[Environment now]"),
+            "{results:#?}"
+        );
+        assert!(results[0].content.contains(said), "{results:#?}");
+
+        // The next turn repeats it word for word, and doesn't say it again.
+        let mut third = follow_up_request(history, "and now?");
+        third.input.as_mut().unwrap().context = Some(context_in_shell("/a", !started_remote));
+        let (_, three) = run_fake_turn(&third, says_done()).await;
+        assert_eq!(three.system_prompt, two.system_prompt);
+        assert_eq!(
+            format!("{:?}", &three.messages[..two.messages.len()]),
+            format!("{:?}", two.messages)
+        );
+        let Some(NeutralMsg::User(turn)) = three.messages.last() else {
+            panic!("{:#?}", three.messages);
+        };
+        assert_eq!(turn, "and now?");
+    }
+}
+
+#[test]
+fn a_result_from_the_same_host_says_nothing_about_it() {
+    let call = [user_query("list files"), shell_call("tc-1", "ls")];
+    for is_remote in [false, true] {
+        let mut history = call.to_vec();
+        if let Some(api::message::Message::UserQuery(query)) = &mut history[0].message {
+            query.context = Some(context_in_shell("/a", is_remote));
+        }
+        let mut request = tool_results_request(history, vec![shell_result("tc-1", "a.txt")]);
+        request.input.as_mut().unwrap().context = Some(context_in_shell("/a", is_remote));
+        let parsed = request_parse::parse(&request);
+        assert_eq!(parsed.moved_to_shell, None);
+        assert!(!format!("{:?}", parsed.messages).contains("[Environment now]"));
+    }
 }
 
 #[test]
@@ -1536,6 +1759,7 @@ fn a_new_tool_result_is_reported_for_recording_once() {
         "m-1",
         &shell_result("tc-1", "a.txt"),
         None,
+        None,
         "req-1",
     ));
     let parsed = request_parse::parse(&tool_results_request(
@@ -1549,7 +1773,7 @@ fn a_new_tool_result_is_reported_for_recording_once() {
 #[test]
 fn a_recorded_tool_result_reads_back_the_same() {
     let input = shell_result("tc-1", "a.txt");
-    let message = wire::tool_call_result_message("m-1", &input, Some("/work"), "req-1");
+    let message = wire::tool_call_result_message("m-1", &input, Some("/work"), None, "req-1");
     let Some(api::message::Message::ToolCallResult(recorded)) = &message.message else {
         panic!("expected a tool call result message: {message:?}");
     };
@@ -1703,6 +1927,7 @@ async fn a_reused_tool_call_id_is_replaced_so_both_results_survive() {
         wire::tool_call_result_message(
             "m-1",
             &shell_result("run_shell_command:1", "a.txt"),
+            None,
             None,
             "req-1",
         ),
@@ -5639,4 +5864,129 @@ fn calling_one_mcp_installation_renames_no_other() {
     let names = McpToolNames::from_request(&after);
     assert_eq!(names.offered_name("a", "get.issue").unwrap(), first);
     assert_eq!(names.offered_name("b", "get.issue").unwrap(), second);
+}
+
+// ---- how large the conversation is (#139) ----
+
+/// A provider that streams `reply`; `keeps_context` as a CLI agent does.
+struct SizedProvider {
+    reply: Vec<crate::providers::ProviderEvent>,
+    keeps_context: bool,
+}
+
+impl crate::providers::Provider for SizedProvider {
+    fn stream(
+        &self,
+        _: crate::model::Conversation,
+    ) -> futures::stream::BoxStream<'static, crate::providers::ProviderEvent> {
+        use futures::StreamExt as _;
+        futures::stream::iter(self.reply.clone()).boxed()
+    }
+
+    fn sends_conversation(&self) -> bool {
+        !self.keeps_context
+    }
+}
+
+/// The usage a turn finishes with: (the estimate, the provider's count).
+async fn finished_usage(
+    request: &api::Request,
+    reply: Vec<crate::providers::ProviderEvent>,
+    keeps_context: bool,
+) -> Option<(u32, u32)> {
+    use futures::StreamExt as _;
+    let provider = SizedProvider {
+        reply,
+        keeps_context,
+    };
+    let events: Vec<_> = crate::engine::run_turn_with(request, |_, _| Box::new(provider))
+        .collect()
+        .await;
+    let Some(api::response_event::Type::Finished(finished)) =
+        events.into_iter().last().unwrap().unwrap().r#type
+    else {
+        panic!("the turn didn't finish");
+    };
+    finished.conversation_usage_metadata.map(|usage| {
+        let segments = &usage.context_window_segments;
+        (
+            segments.iter().map(|segment| segment.token_count).sum(),
+            usage.total_input_tokens,
+        )
+    })
+}
+
+#[tokio::test]
+async fn a_finished_turn_says_how_large_the_conversation_is() {
+    use crate::providers::ProviderEvent;
+    let request = follow_up_request(vec![user_query("list files")], "and hidden ones?");
+    let reply = |text: usize, mut end: Vec<ProviderEvent>| {
+        end.insert(0, ProviderEvent::TextDelta("a".repeat(text)));
+        end
+    };
+    let (short, reported) = finished_usage(&request, reply(0, vec![ProviderEvent::Done]), false)
+        .await
+        .unwrap();
+    assert_eq!(reported, 0, "nothing reported");
+    let (long, _) = finished_usage(&request, reply(3500, vec![ProviderEvent::Done]), false)
+        .await
+        .unwrap();
+    assert!((999..=1001).contains(&(long - short)), "the reply counts");
+
+    // The provider's count, with the estimate scaled to it.
+    let count = |input_tokens| ProviderEvent::Usage { input_tokens };
+    let end = vec![count(short * 3 / 2), ProviderEvent::Done];
+    let (scaled, reported) = finished_usage(&request, reply(0, end), false)
+        .await
+        .unwrap();
+    assert_eq!(reported, short * 3 / 2);
+    assert!(scaled.abs_diff(reported) <= 3, "{scaled} of {reported}");
+
+    // A reply cut off counts too, whether or not the provider counted it; a request
+    // that failed changes nothing.
+    let cut_off = ProviderEvent::CutOff("cut off".into());
+    let uncounted = reply(3500, vec![cut_off.clone()]);
+    assert_eq!(
+        finished_usage(&request, uncounted, false).await,
+        Some((long, 0))
+    );
+    let counted = reply(0, vec![count(short), cut_off]);
+    assert_eq!(
+        finished_usage(&request, counted, false).await.unwrap().1,
+        short
+    );
+    let failed = ProviderEvent::Error("no".into());
+    assert_eq!(finished_usage(&request, vec![failed], false).await, None);
+}
+
+#[tokio::test]
+async fn reasoning_counts_only_when_its_sent_back() {
+    use crate::providers::ProviderEvent;
+    use crate::reasoning::{ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire};
+    let request = follow_up_request(vec![user_query("hi")], "again");
+    let size = async |replay| {
+        let reply = vec![
+            ProviderEvent::ReasoningDelta("a".repeat(3500)),
+            ProviderEvent::ReasoningEnd(replay),
+            ProviderEvent::TextDelta("hello".into()),
+            ProviderEvent::Done,
+        ];
+        finished_usage(&request, reply, false).await.unwrap().0
+    };
+    let replay = ReasoningReplay {
+        origin: ReasoningOrigin::new(ReasoningWire::Anthropic, "", "m"),
+        payload: ReasoningPayload::AnthropicThinking {
+            signature: "s".into(),
+        },
+    };
+    let (kept, dropped) = (size(Some(replay)).await, size(None).await);
+    assert!((999..=1001).contains(&(kept - dropped)), "{kept} {dropped}");
+}
+
+#[tokio::test]
+async fn an_agent_with_its_own_context_and_a_passive_suggestion_say_nothing() {
+    let request = follow_up_request(vec![user_query("hi")], "again");
+    assert_eq!(finished_usage(&request, says_done(), true).await, None);
+    let passive = passive_suggestion_request(vec![api::ToolType::SuggestPrompt.into()]);
+    assert_eq!(finished_usage(&passive, says_done(), false).await, None);
 }

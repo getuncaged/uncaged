@@ -57,7 +57,7 @@ In the app, open **Settings → AI Models** and pick a platform from the gallery
 
 - **Run a model locally** — Ollama, LM Studio (one click).
 - **Use a CLI agent** — Claude Code, Gemini, Codex CLI, over ACP (experimental).
-- **Connect with an API key** — Anthropic, OpenAI, OpenRouter, Google, Groq, DeepSeek, Mistral, xAI, Together, or any OpenAI-compatible endpoint.
+- **Connect with an API key** — Anthropic, OpenAI, OpenRouter, OpenCode Go, Google, Groq, DeepSeek, Mistral, xAI, Together, or any OpenAI-compatible endpoint.
 
 Or set it up from a terminal — same result, no rebuild needed:
 
@@ -124,8 +124,8 @@ cargo run                                        # builds & launches Uncaged
 
 Uses the toolchain pinned in `rust-toolchain.toml`. To add an AI provider,
 rebrand, or reskin, see [MODIFYING.md](MODIFYING.md). To produce a distributable
-`.app` + `.dmg`, see [RELEASING.md](RELEASING.md). Full engineering guide (style,
-tests, platform notes) is in [AGENTS.md](AGENTS.md).
+`.app` + `.dmg`, see [RELEASING.md](RELEASING.md). Setup, tests
+and checks are in [CONTRIBUTING.md](CONTRIBUTING.md#development-setup).
 
 ## Licensing & attribution
 

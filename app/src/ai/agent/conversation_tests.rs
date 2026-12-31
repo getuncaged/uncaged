@@ -302,6 +302,50 @@ fn update_cost_and_usage_resolves_custom_endpoint_alias_for_footer_usage() {
     });
 }
 
+/// #139: a connected model's reply says only how large the conversation is.
+#[test]
+fn a_reply_without_totals_keeps_those_from_before() {
+    use api::response_event::stream_finished::{ContextWindowSegment, ConversationUsageMetadata};
+    App::test((), |mut app| async move {
+        initialize_custom_endpoint_usage_test_app(&mut app);
+        app.add_singleton_model(LLMPreferences::new);
+        let mut conversation = AIConversation::new(false, false);
+        let mut update = |usage| {
+            app.read(|ctx| {
+                conversation
+                    .update_cost_and_usage_for_request(None, vec![], Some(usage), false, ctx)
+                    .unwrap()
+            });
+            conversation.usage_metadata()
+        };
+        let before = update(ConversationUsageMetadata {
+            credits_spent: 3.,
+            platform_credits_spent: 1.,
+            context_window_usage: 0.5,
+            tool_usage_metadata: Some(Default::default()),
+            ..custom_endpoint_usage_metadata("config-key", 6)
+        });
+        let after = update(ConversationUsageMetadata {
+            context_window_segments: vec![ContextWindowSegment {
+                token_count: 700,
+                ..Default::default()
+            }],
+            total_input_tokens: 650,
+            ..Default::default()
+        });
+        assert_eq!(after.credits_spent, 3.);
+        assert_eq!(after.platform_credits_spent, 1.);
+        assert_eq!(after.token_usage.len(), 1);
+        assert_eq!(
+            after.token_usage[0].custom_endpoint_tokens,
+            before.token_usage[0].custom_endpoint_tokens
+        );
+        assert_eq!(after.context_window_usage, 0., "that was the server's");
+        assert_eq!(conversation.estimated_tokens(), Some(700));
+        assert_eq!(conversation.reported_input_tokens(), Some(650));
+    });
+}
+
 #[test]
 fn update_cost_and_usage_uses_fallback_label_for_unknown_custom_endpoint() {
     App::test((), |mut app| async move {
@@ -825,4 +869,60 @@ fn an_ended_subtasks_directories_still_count() {
             .collect::<Vec<_>>(),
         ["/work/a", "/work/b"]
     );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn restored_conversation_keeps_private_provider_sessions_separate_from_the_server_token() {
+    let data: AgentConversationData = serde_json::from_str(
+        r#"{
+        "server_conversation_token":"debug-id",
+        "provider_sessions":{"https://example.org/v1":"b27a1568-60ed-4386-b27f-b1b8307f2dac"}
+    }"#,
+    )
+    .unwrap();
+    assert!(!format!("{data:?}").contains("b27a1568"));
+    let restored = restored_conversation(Some(data));
+    assert_eq!(
+        restored.provider_sessions.snapshot()["https://example.org/v1"],
+        "b27a1568-60ed-4386-b27f-b1b8307f2dac"
+    );
+    assert!(restored_conversation(None)
+        .provider_sessions
+        .snapshot()
+        .is_empty());
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn partial_rewind_keeps_provider_sessions_and_fork_at_exchange_starts_fresh() {
+    use crate::{BlocklistAIHistoryModel, GlobalResourceHandles, GlobalResourceHandlesProvider};
+
+    App::test((), |mut app| async move {
+        initialize_settings_for_tests(&mut app);
+        let (sender, _receiver) = std::sync::mpsc::sync_channel(8);
+        let mut handles = GlobalResourceHandles::mock(&mut app);
+        handles.model_event_sender = Some(sender);
+        app.add_singleton_model(|_| GlobalResourceHandlesProvider::new(handles));
+        let history = app.add_singleton_model(|_| BlocklistAIHistoryModel::new_for_test());
+        let mut source = restored_conversation_with_queries(&["keep", "remove"]);
+        let saved = [(
+            "https://example.org/v1".into(),
+            uuid::Uuid::new_v4().to_string(),
+        )]
+        .into();
+        source.provider_sessions = uncaged_engine::SessionIds::restore(&saved);
+        let first = source.root_task_exchanges().next().unwrap().id;
+        let last = source.root_task_exchanges().last().unwrap().id;
+        assert_ne!(first, last);
+        history.update(&mut app, |model, ctx| {
+            source.truncate_from_exchange(last, ctx).unwrap();
+            assert_eq!(source.provider_sessions.snapshot(), saved);
+            let fork = model
+                .fork_conversation_at_exchange(&source, first, true, "[Fork] ", None, ctx)
+                .unwrap();
+            assert!(fork.provider_sessions.snapshot().is_empty());
+            assert_eq!(source.provider_sessions.snapshot(), saved);
+        });
+    });
 }

@@ -12,7 +12,9 @@ use uncaged_ui::App;
 
 use crate::completer::SessionContext;
 use crate::terminal::model::session::command_executor::testing::TestCommandExecutor;
-use crate::terminal::model::session::{Session, SessionInfo};
+use crate::terminal::model::session::{
+    BootstrapSessionType, InBandCommandExecutor, Session, SessionInfo,
+};
 use crate::test_util::{Stub, VirtualFS};
 
 fn test_session_context(session: Session, cwd: TypedPathBuf, app: &App) -> SessionContext {
@@ -432,5 +434,67 @@ pub fn test_session_context_refresh_directory_entries_bypasses_cache() {
                 );
             },
         );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_listing_caches_empty_directories_and_clears_stale_entries_on_failure() {
+    App::test((), |app| async move {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("remote");
+        let dir = TypedPathBuf::from(path.to_string_lossy().as_bytes());
+        let ctx = test_session_context(Session::test_remote(), dir.clone(), &app);
+
+        assert!(ctx.list_directory_entries(dir.clone()).await.is_empty());
+        assert!(ctx.cached_directory_entries.contains_key(&dir));
+
+        std::fs::create_dir(&path).unwrap();
+        assert!(ctx.refresh_directory_entries(dir.clone()).await.is_empty());
+        assert!(ctx.cached_directory_entries.contains_key(&dir));
+
+        std::fs::write(path.join("entry"), "").unwrap();
+        let entries = ctx.refresh_directory_entries(dir.clone()).await;
+        assert_eq!(entries.as_slice(), &[EngineDirEntry::test_file("entry")]);
+
+        std::fs::rename(&path, root.path().join("moved")).unwrap();
+        let after = ctx.refresh_directory_entries(dir).await;
+        assert!(after.is_empty());
+    });
+}
+
+#[test]
+fn cancelled_remote_listing_keeps_the_previous_result_and_retries_a_miss() {
+    App::test((), |app| async move {
+        let info =
+            SessionInfo::new_for_test().with_session_type(BootstrapSessionType::WarpifiedRemote);
+        let (tx, _requests) = async_channel::unbounded();
+        let executor = Arc::new(InBandCommandExecutor::new(
+            info.session_id,
+            tx,
+            async_channel::unbounded().0,
+        ));
+        let session = Session::new(info, executor);
+        let dir = TypedPathBuf::from("/project");
+        let ctx = test_session_context(session, dir.clone(), &app);
+        let mut listing = ctx.list_directory_entries(dir.clone());
+        assert!(futures::poll!(&mut listing).is_pending());
+        ctx.session.cancel_active_commands();
+        assert!(listing.await.is_empty());
+        assert!(!ctx.cached_directory_entries.contains_key(&dir));
+
+        let original = Arc::new(vec![EngineDirEntry::test_file("known")]);
+        ctx.cached_directory_entries
+            .insert(dir.clone(), original.clone());
+        let mut refresh = Box::pin(ctx.refresh_directory_entries(dir.clone()));
+        assert!(futures::poll!(&mut refresh).is_pending());
+        ctx.session.cancel_completion_commands();
+        assert!(futures::poll!(&mut refresh).is_pending());
+        ctx.session.cancel_active_commands();
+        assert!(Arc::ptr_eq(&refresh.await, &original));
+        assert!(Arc::ptr_eq(
+            &ctx.list_directory_entries(dir).await,
+            &original
+        ));
     });
 }

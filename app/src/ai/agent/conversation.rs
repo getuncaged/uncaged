@@ -225,6 +225,10 @@ pub struct AIConversation {
     /// This must be roundtripped to the server when sending follow-ups within a given conversation.
     server_conversation_token: Option<ServerConversationToken>,
 
+    // Local to this conversation and shared with active requests, never sent as metadata.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) provider_sessions: uncaged_engine::SessionIds,
+
     /// The server-assigned task/run identifier (`ai_tasks.id`) for this
     /// conversation, used for v2 orchestration.
     ///
@@ -351,6 +355,8 @@ impl AIConversation {
             status_error_message: None,
             has_opened_code_review: false,
             conversation_usage_metadata: ConversationUsageMetadata::default(),
+            #[cfg(not(target_family = "wasm"))]
+            provider_sessions: Default::default(),
             server_conversation_token: None,
             task_id: None,
             forked_from_server_conversation_token: None,
@@ -498,6 +504,11 @@ impl AIConversation {
             (task_store, todo_lists, status)
         };
 
+        #[cfg(not(target_family = "wasm"))]
+        let provider_sessions = conversation_data
+            .as_ref()
+            .map(|data| uncaged_engine::SessionIds::restore(&data.provider_sessions.0))
+            .unwrap_or_default();
         let (
             server_conversation_token,
             forked_from_server_conversation_token,
@@ -592,6 +603,8 @@ impl AIConversation {
             code_review: None,
             has_opened_code_review: false,
             conversation_usage_metadata,
+            #[cfg(not(target_family = "wasm"))]
+            provider_sessions,
             server_conversation_token,
             task_id: run_id.as_deref().and_then(|id| id.parse().ok()),
             forked_from_server_conversation_token,
@@ -670,8 +683,26 @@ impl AIConversation {
         })
     }
 
+    /// The share of the context window the conversation takes, as Warp's server gave it.
+    /// `0.` for a reply from a connected model: that has [`Self::estimated_tokens`].
     pub fn context_window_usage(&self) -> f32 {
         self.conversation_usage_metadata.context_window_usage
+    }
+
+    /// About how many tokens the conversation takes, as of the last reply. `None` before
+    /// the first one, and when the agent keeps its own context.
+    pub fn estimated_tokens(&self) -> Option<u32> {
+        self.conversation_usage_metadata
+            .context_window_segments
+            .iter()
+            .map(|segment| segment.token_count)
+            .reduce(u32::saturating_add)
+            .filter(|tokens| *tokens > 0)
+    }
+
+    /// The size of the last request, as its provider counted it, if it did.
+    pub fn reported_input_tokens(&self) -> Option<u32> {
+        self.conversation_usage_metadata.reported_input_tokens
     }
 
     /// Total credits spent in the conversation, including both LLM inference
@@ -1909,24 +1940,30 @@ impl AIConversation {
         if let Some(usage_metadata) = usage_metadata {
             self.conversation_usage_metadata.context_window_usage =
                 usage_metadata.context_window_usage;
-            self.conversation_usage_metadata.credits_spent = usage_metadata.credits_spent;
-            self.conversation_usage_metadata.platform_credits_spent =
-                usage_metadata.platform_credits_spent;
-            let llm_preferences = LLMPreferences::as_ref(ctx);
-            self.conversation_usage_metadata.token_usage =
-                footer_model_token_usage(&usage_metadata, llm_preferences);
+            // A connected model's reply says only how large the conversation is. The totals
+            // only grow, so a report without any must not clear those from before.
+            if has_totals(&usage_metadata) {
+                self.conversation_usage_metadata.credits_spent = usage_metadata.credits_spent;
+                self.conversation_usage_metadata.platform_credits_spent =
+                    usage_metadata.platform_credits_spent;
+                let llm_preferences = LLMPreferences::as_ref(ctx);
+                self.conversation_usage_metadata.token_usage =
+                    footer_model_token_usage(&usage_metadata, llm_preferences);
 
-            self.conversation_usage_metadata.tool_usage_metadata = usage_metadata
-                .tool_usage_metadata
-                .as_ref()
-                .map(Into::into)
-                .unwrap_or_default();
+                self.conversation_usage_metadata.tool_usage_metadata = usage_metadata
+                    .tool_usage_metadata
+                    .as_ref()
+                    .map(Into::into)
+                    .unwrap_or_default();
+            }
 
             self.conversation_usage_metadata.context_window_segments = usage_metadata
                 .context_window_segments
                 .iter()
                 .map(Into::into)
                 .collect();
+            self.conversation_usage_metadata.reported_input_tokens =
+                Some(usage_metadata.total_input_tokens).filter(|tokens| *tokens > 0);
 
             // A conversation can never go from summarized to un-summarized,
             // so we only update the summarized flag if it's going from false to true.
@@ -3182,6 +3219,12 @@ impl AIConversation {
                 .filter_map(|task| task.source_for_persistence())
                 .collect(),
             conversation_data: AgentConversationData {
+                #[cfg(not(target_family = "wasm"))]
+                provider_sessions: crate::persistence::model::ProviderSessions(
+                    self.provider_sessions.snapshot(),
+                ),
+                #[cfg(target_family = "wasm")]
+                provider_sessions: Default::default(),
                 server_conversation_token: self
                     .server_conversation_token
                     .clone()
@@ -3772,6 +3815,12 @@ impl AIConversation {
         // Make sure we don't have stale code review comment state
         self.code_review = None;
 
+        // The size was of the whole conversation. The next reply says the new one.
+        let usage = &mut self.conversation_usage_metadata;
+        usage.context_window_usage = 0.;
+        usage.context_window_segments.clear();
+        usage.reported_input_tokens = None;
+
         self.added_exchanges_by_response
             .retain(|_, added_exchanges| {
                 if added_exchanges
@@ -3807,12 +3856,28 @@ impl AIConversation {
             let new_root_task = Task::new_optimistic_root();
             self.task_store.set_root_task(new_root_task);
             self.server_conversation_token = None;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                self.provider_sessions = Default::default();
+            }
         }
 
         self.write_updated_conversation_state(ctx);
 
         Ok(exchanges_to_remove)
     }
+}
+
+/// Whether `usage` reports what the conversation has spent and run so far.
+#[allow(deprecated)]
+fn has_totals(usage: &stream_finished::ConversationUsageMetadata) -> bool {
+    usage.credits_spent > 0.
+        || usage.platform_credits_spent > 0.
+        || usage.tool_usage_metadata.is_some()
+        || !usage.token_usage.is_empty()
+        || !usage.warp_token_usage.is_empty()
+        || !usage.byok_token_usage.is_empty()
+        || !usage.custom_endpoint_token_usage.is_empty()
 }
 
 fn parse_orchestration_harness_type(value: &str) -> Harness {

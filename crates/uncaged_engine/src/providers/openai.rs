@@ -2,34 +2,36 @@
 //!
 //! One implementation covers a lot of ground: hosted OpenAI, OpenRouter, and —
 //! because they all speak the same Chat Completions dialect — local servers
-//! like Ollama (`/v1`), LM Studio, llama.cpp's server, and vLLM. The only
-//! difference is the base URL and whether an API key is needed.
+//! like Ollama (`/v1`), LM Studio, llama.cpp's server, and vLLM. Connection
+//! headers are resolved before the first attempt and reused for retries.
 
 use std::collections::BTreeMap;
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use futures::stream::BoxStream;
+use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 
 use super::retry::{self, Next, Omissions, Retrier, SentEffort, SentRequest, Wire};
 use super::sse::SseDecoder;
 use super::{
-    Provider, ProviderEvent, StreamEnd, cut_off_message, error_kind, next_turn, request_effort,
-    with_note,
+    Provider, ProviderEvent, ReplayFilter, StreamEnd, cut_off_message, error_kind, next_turn,
+    request_effort, token_count, usage_event, with_note,
 };
 use crate::effort::{self, ModelControls, RequestEffort, WithheldInputs};
 use crate::effort_style::EffortStyle;
 use crate::model::{Conversation, NeutralMsg};
-use crate::model_cache;
 use crate::reasoning::{
     ChatTextField, Reasoning, ReasoningOrigin, ReasoningPayload, ReasoningReplay, ReasoningWire,
     details_text, merge_reasoning_detail,
 };
 use crate::rejections::{self, Target};
+use crate::{connections, model_cache};
 
 #[derive(Clone)]
 pub struct OpenAiProvider {
+    pub headers: Result<HeaderMap, String>,
     pub base_url: String,
     pub api_key: Option<String>,
     pub model: String,
@@ -52,10 +54,23 @@ impl Provider for OpenAiProvider {
         let provider = self.clone();
         tokio::spawn(async move {
             if let Err(err) = provider.run(conversation, &tx).await {
-                let _ = tx.unbounded_send(ProviderEvent::Error(err.to_string()));
+                let _ = tx.unbounded_send(ProviderEvent::Error(
+                    provider.safe_message(&err.to_string()),
+                ));
             }
         });
         rx.boxed()
+    }
+
+    fn replay_filter(&self) -> ReplayFilter {
+        let origin = self.origin();
+        let endpoint = self.endpoint();
+        let omissions = self.saved_omissions(self.target(&endpoint));
+        Box::new(move |block| {
+            let mut message = json!({});
+            add_reasoning(&mut message, [block], &origin, &omissions);
+            message != json!({})
+        })
     }
 }
 
@@ -78,8 +93,14 @@ impl OpenAiProvider {
             "model": self.model,
             "messages": build_messages(conversation, &self.origin(), omissions),
             "stream": true,
-            "max_tokens": self.max_tokens,
         });
+        // OpenAI's reasoning models refuse `max_tokens`, its older name for this.
+        let output_limit = if connections::is_openai_host(&self.base_url) {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        body[output_limit] = json!(self.max_tokens);
         if let Some(effort) = effort {
             self.effort_style.insert(&mut body, effort);
         }
@@ -115,36 +136,22 @@ impl OpenAiProvider {
         ReasoningOrigin::new(ReasoningWire::ChatCompletions, &self.base_url, &self.model)
     }
 
-    async fn send(&self, body: &Value) -> anyhow::Result<reqwest::Response> {
-        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let mut builder = reqwest::Client::new()
-            .post(url)
-            .header("content-type", "application/json")
-            .json(body);
-        if let Some(key) = &self.api_key
-            && !key.is_empty()
-        {
-            builder = builder.bearer_auth(key);
-        }
-        Ok(builder.send().await?)
+    fn endpoint(&self) -> String {
+        rejections::endpoint_key(Wire::ChatCompletions.key(), &self.base_url)
     }
 
-    async fn run(
-        &self,
-        conversation: Conversation,
-        tx: &mpsc::UnboundedSender<ProviderEvent>,
-    ) -> anyhow::Result<()> {
-        let wire = Wire::ChatCompletions;
-        let endpoint = rejections::endpoint_key(wire.key(), &self.base_url);
-        let style = self.effort_style.key();
-        let target = Target {
-            endpoint: &endpoint,
-            wire: wire.key(),
-            style: Some(style),
+    /// Who rejections are recorded for, at [`Self::endpoint`].
+    fn target<'a>(&'a self, endpoint: &'a str) -> Target<'a> {
+        Target {
+            endpoint,
+            wire: Wire::ChatCompletions.key(),
+            style: Some(self.effort_style.key()),
             model: &self.model,
-        };
-        let discovered_router =
-            model_cache::load().is_router(&model_cache::server_key(wire.key(), &self.base_url));
+        }
+    }
+
+    /// What a request to `target` leaves out before any retry.
+    fn saved_omissions(&self, target: Target) -> Omissions {
         // Chat Completions has no signed blocks for a conversation to drop.
         let withheld = effort::withheld(&WithheldInputs {
             style: Some(self.effort_style),
@@ -152,7 +159,59 @@ impl OpenAiProvider {
             rejections: &rejections::lookup(target),
             conversation_dropped: false,
         });
-        let mut retrier = Retrier::new(Omissions::from_withheld(&withheld, Default::default()));
+        Omissions::from_withheld(&withheld, Default::default())
+    }
+
+    fn safe_message(&self, text: &str) -> String {
+        let values = self
+            .headers
+            .iter()
+            .flat_map(HeaderMap::values)
+            .filter(|v| v.is_sensitive())
+            .filter_map(|v| v.to_str().ok());
+        let key = crate::headers::credential(&self.base_url, self.api_key.as_deref());
+        crate::headers::scrub(text, key.into_iter().chain(values))
+    }
+
+    fn request(&self, body: &Value) -> anyhow::Result<reqwest::RequestBuilder> {
+        let headers = self.headers.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let client = super::inference_client()?;
+        let base_url = if headers.is_empty() {
+            self.base_url.trim_end_matches('/').to_owned()
+        } else {
+            // Exactly the URL the headers were checked for.
+            crate::headers::endpoint(&self.base_url)
+                .ok_or_else(|| anyhow::anyhow!("Invalid URL for connection headers"))?
+        };
+        let url = format!("{base_url}/chat/completions");
+        let mut builder = client
+            .post(url)
+            .headers(headers.clone())
+            .header("content-type", "application/json")
+            .json(body);
+        if let Some(key) = &self.api_key
+            && !key.is_empty()
+        {
+            builder = builder.bearer_auth(key);
+        }
+        Ok(builder)
+    }
+
+    async fn run(
+        &self,
+        conversation: Conversation,
+        tx: &mpsc::UnboundedSender<ProviderEvent>,
+    ) -> anyhow::Result<()> {
+        if let Err(reason) = &self.headers {
+            anyhow::bail!("{reason}");
+        }
+        let wire = Wire::ChatCompletions;
+        let endpoint = self.endpoint();
+        let style = self.effort_style.key();
+        let target = self.target(&endpoint);
+        let discovered_router =
+            model_cache::load().is_router(&model_cache::server_key(wire.key(), &self.base_url));
+        let mut retrier = Retrier::new(self.saved_omissions(target));
         let turn = next_turn();
         let (mut body, mut sent) = self.build(&conversation, &retrier.omissions());
         loop {
@@ -175,6 +234,43 @@ impl OpenAiProvider {
                 anyhow::bail!("{message}");
             }
             let classified = retry::classify(wire, &error_body, &sent, &self.model);
+            if matches!(
+                classified,
+                retry::Classified::MissingRequired { reasoning: true }
+            ) {
+                // Diagnose replay gaps without logging prompts, reasoning, or tool data.
+                let mut assistant_turns = 0;
+                let mut missing = 0;
+                let mut empty = 0;
+                for msg in body["messages"].as_array().into_iter().flatten() {
+                    if msg["role"] == "assistant" {
+                        assistant_turns += 1;
+                        match msg["reasoning_content"].as_str() {
+                            None => missing += 1,
+                            Some("") => empty += 1,
+                            Some(_) => {}
+                        }
+                    }
+                }
+                tracing::warn!(
+                    "Provider requires reasoning history: {assistant_turns} assistant turns, \
+                     {missing} missing reasoning_content, {empty} empty"
+                );
+                // On the first follow-up there may be no replayable field yet.
+                // Only an explicit requirement can establish it in that case.
+                if missing > 0
+                    && retry::requires_reasoning_content(&error_body)
+                    && !retrier
+                        .omissions()
+                        .replay_field_out("messages[].reasoning_content")
+                    && let Some(messages) = body["messages"].as_array_mut()
+                    && fill_missing_content(messages, true)
+                    && retrier.try_history_repair(&body)
+                {
+                    sent.replay_fields = replay_fields_in(&body);
+                    continue;
+                }
+            }
             let routed = rejections::routed(
                 self.router,
                 discovered_router,
@@ -202,13 +298,16 @@ impl OpenAiProvider {
         body: &Value,
         tx: &mpsc::UnboundedSender<ProviderEvent>,
     ) -> anyhow::Result<StreamEnd> {
-        let response = self.send(body).await?;
+        let response = self.request(body)?.send().await?;
+        super::check_response(&response)?;
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
             return Ok(StreamEnd::Rejected {
                 status: Some(status.as_u16()),
                 kind: error_kind(&text),
+                // The event boundary scrubs the final diagnostic once, including
+                // errors returned after streaming has already started.
                 message: format!("OpenAI-compatible API error {status}: {text}"),
                 body: text,
             });
@@ -298,6 +397,9 @@ struct StreamState {
     /// has partial arguments. The turn ends with an error, not
     /// [`ProviderEvent::Done`] (#124).
     cut_off: Option<usize>,
+    /// The request's size by the server's count (`usage.prompt_tokens`), from
+    /// the last chunk that had one.
+    input_tokens: Option<u64>,
     /// An error arrived inside the stream: an `error` payload, or a
     /// `finish_reason` of `"error"`.
     error: Option<StreamError>,
@@ -309,9 +411,8 @@ struct ReasoningAccum {
     /// What the text field carried, as received.
     field_text: String,
     details: Vec<Value>,
-    /// Text derived from `details` was shown as part of the block, so its text
-    /// isn't only what the text field carried.
-    derived_shown: bool,
+    /// Display text includes details or another field that must stay out of replay.
+    has_other_text: bool,
 }
 
 impl StreamState {
@@ -323,6 +424,7 @@ impl StreamState {
             reasoning: None,
             finished_normally: false,
             cut_off: None,
+            input_tokens: None,
             error: None,
         }
     }
@@ -340,6 +442,10 @@ impl StreamState {
         if let Some(error) = event.get("error").filter(|error| error.is_object()) {
             self.error = Some(StreamError::from_value(error));
             return true;
+        }
+        // Some servers send it unasked, in a last chunk without choices.
+        if let Some(input_tokens) = token_count(&event["usage"]["prompt_tokens"]) {
+            self.input_tokens = Some(input_tokens);
         }
         let Some(choice) = event.get("choices").and_then(|c| c.get(0)) else {
             return false;
@@ -402,8 +508,9 @@ impl StreamState {
         if !self.flushed {
             flush_tool_calls(&mut self.tools, out);
         }
+        out.extend(self.input_tokens.take().map(usage_event));
         out.push(match self.cut_off {
-            Some(dropped) => ProviderEvent::Error(cut_off_message(dropped)),
+            Some(dropped) => ProviderEvent::CutOff(cut_off_message(dropped)),
             None => ProviderEvent::Done,
         });
     }
@@ -435,15 +542,25 @@ impl StreamState {
         let block = self.reasoning.get_or_insert_default();
         match text {
             Some((field, text)) => {
-                block.text_field.get_or_insert(field);
-                block.field_text.push_str(text);
+                // A proxy may stream a summary separately before or after the
+                // original content. Keep only the latter for exact replay.
+                if block.text_field.is_some_and(|previous| previous != field) {
+                    block.has_other_text = true;
+                    if field == ChatTextField::ReasoningContent {
+                        block.field_text.clear();
+                        block.text_field = Some(field);
+                    }
+                }
+                if *block.text_field.get_or_insert(field) == field {
+                    block.field_text.push_str(text);
+                }
                 out.push(ProviderEvent::ReasoningDelta(text.to_string()));
             }
             None => {
                 // Only the structured form: show its readable parts.
                 let shown = details.map(|d| details_text(d)).unwrap_or_default();
                 if !shown.is_empty() {
-                    block.derived_shown = true;
+                    block.has_other_text = true;
                     out.push(ProviderEvent::ReasoningDelta(shown));
                 }
             }
@@ -462,7 +579,7 @@ impl StreamState {
                     // The text goes back in its field only as that field's
                     // text exactly as received (GH100 invariant 11): when
                     // some shown text came from details, it's kept apart.
-                    field_text: (block.text_field.is_some() && block.derived_shown)
+                    field_text: (block.text_field.is_some() && block.has_other_text)
                         .then_some(block.field_text),
                     details: block.details,
                 },
@@ -538,13 +655,10 @@ fn build_tools(conversation: &Conversation) -> Vec<Value> {
         .collect()
 }
 
-/// Adds the reasoning `origin` (this connection's model) produced for this
-/// turn to its assistant message, in the field it arrived in: OpenRouter's
-/// `reasoning_details` as they came, otherwise the text as `reasoning_content`
-/// or `reasoning`. Reasoning from another model is dropped, and so is a field
-/// `omissions` leaves out. When `reasoning_details` is left out, a block that
-/// also arrived with a text field goes back in that field, with the text as
-/// received (GH100 product invariant 11).
+/// Replays this origin's reasoning on its assistant message, respecting
+/// omissions for each field. OpenRouter's details replace its `reasoning`
+/// summary, but DeepSeek requires `reasoning_content` even when a proxy
+/// also supplied structured details.
 fn add_reasoning<'a>(
     message: &mut Value,
     reasoning: impl IntoIterator<Item = &'a Reasoning>,
@@ -563,7 +677,11 @@ fn add_reasoning<'a>(
             }) => {
                 if !block_details.is_empty() && !details_out {
                     details.extend(block_details.iter().cloned());
-                } else if let Some(field) = text_field
+                    if matches!(text_field, Some(ChatTextField::Reasoning)) {
+                        continue;
+                    }
+                }
+                if let Some(field) = text_field
                     && !omissions.replay_field_out(&replay_path(field.key()))
                 {
                     // The field's text exactly as received: the block's
@@ -622,6 +740,7 @@ fn build_messages(
 ) -> Vec<Value> {
     let mut out = Vec::new();
     out.push(json!({ "role": "system", "content": conversation.system_prompt }));
+    let mut uses_reasoning_content = false;
 
     for message in &conversation.messages {
         match message {
@@ -649,6 +768,7 @@ fn build_messages(
                     msg["tool_calls"] = Value::Array(tool_calls);
                 }
                 add_reasoning(&mut msg, turn.reasoning(), origin, omissions);
+                uses_reasoning_content |= msg.get("reasoning_content").is_some();
                 out.push(msg);
             }
             NeutralMsg::ToolResults(results) => {
@@ -662,7 +782,27 @@ fn build_messages(
             }
         }
     }
+    if uses_reasoning_content {
+        fill_missing_content(&mut out, !conversation.tools.is_empty());
+    }
     out
+}
+
+/// Inspect serialized messages after origin filtering. A tool-enabled request
+/// can require this field even on a previous final answer. Never borrow text
+/// from details or another model to fill a gap.
+fn fill_missing_content(messages: &mut [Value], all_assistants: bool) -> bool {
+    let mut changed = false;
+    for message in messages {
+        if message["role"] == "assistant"
+            && (all_assistants || message.get("tool_calls").is_some())
+            && message.get("reasoning_content").is_none()
+        {
+            message["reasoning_content"] = json!("");
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]

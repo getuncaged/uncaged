@@ -75,3 +75,11 @@ fn command_injection_via_embedded_quotes_is_neutralized() {
     let ps = shell_escape_single_quotes(malicious, ShellType::PowerShell);
     assert_eq!(ps.matches("''").count(), 2);
 }
+
+#[test]
+fn fish_preserves_backslashes_next_to_quotes_and_at_the_end() {
+    assert_eq!(
+        shell_escape_single_quotes(r"a\'b\\c\", ShellType::Fish),
+        r"a\\\'b\\\\c\\"
+    );
+}

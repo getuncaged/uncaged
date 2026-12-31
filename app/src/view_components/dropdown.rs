@@ -540,10 +540,15 @@ where
         self.close(ctx);
     }
 
-    fn close(&mut self, ctx: &mut ViewContext<Self>) {
+    pub fn close(&mut self, ctx: &mut ViewContext<Self>) {
         self.is_expanded = false;
         ctx.emit(DropdownEvent::Close);
         ctx.notify();
+    }
+
+    /// Whether the menu is open.
+    pub fn is_expanded(&self) -> bool {
+        self.is_expanded
     }
 
     pub fn toggle_expanded(&mut self, ctx: &mut ViewContext<Self>) {

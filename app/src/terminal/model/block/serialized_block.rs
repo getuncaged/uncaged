@@ -113,6 +113,10 @@ pub struct SerializedAIMetadata {
     /// commands, for example).
     #[serde(default = "default_as_true", skip)]
     should_hide_block: bool,
+
+    /// The command as the agent requested it, before any wrapping for the shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_command: Option<String>,
 }
 
 impl From<AgentInteractionMetadata> for SerializedAIMetadata {
@@ -124,6 +128,7 @@ impl From<AgentInteractionMetadata> for SerializedAIMetadata {
             long_running_control_state: value.long_running_control_state().cloned(),
             has_agent_written_to_block: value.has_agent_written_to_block(),
             should_hide_block: value.should_hide_block(),
+            requested_command: value.requested_command().map(str::to_owned),
         }
     }
 }
@@ -138,6 +143,7 @@ impl From<SerializedAIMetadata> for AgentInteractionMetadata {
             value.has_agent_written_to_block,
             value.should_hide_block,
         )
+        .with_requested_command(value.requested_command)
     }
 }
 

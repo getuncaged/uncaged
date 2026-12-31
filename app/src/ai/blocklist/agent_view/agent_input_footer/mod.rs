@@ -18,10 +18,10 @@ use uncaged_core::ui::theme::color::internal_colors;
 use uncaged_core::ui::theme::Fill;
 use uncaged_ui::elements::{
     Border, ChildAnchor, ChildView, Clipped, ConstrainedBox, Container, CornerRadius,
-    CrossAxisAlignment, DispatchEventResult, Element, EventHandler, Expanded, Flex,
-    MainAxisAlignment, MainAxisSize, OffsetPositioning, ParentElement, PositionedElementAnchor,
-    PositionedElementOffsetBounds, Radius, Shrinkable, Stack, Text, Wrap, WrapFill,
-    WrapFillEntireRun, DEFAULT_UI_LINE_HEIGHT_RATIO,
+    CrossAxisAlignment, Dismiss, DispatchEventResult, Element, EventHandler, Expanded, Flex,
+    MainAxisAlignment, MainAxisSize, OffsetPositioning, ParentAnchor, ParentElement,
+    ParentOffsetBounds, PositionedElementAnchor, PositionedElementOffsetBounds, Radius, Shrinkable,
+    Stack, Text, Wrap, WrapFill, WrapFillEntireRun, DEFAULT_UI_LINE_HEIGHT_RATIO,
 };
 use uncaged_ui::ui_components::segmented_control::SegmentedControl;
 use uncaged_ui::{
@@ -32,6 +32,7 @@ use uncaged_ui::{
 use crate::ai::blocklist::agent_view::is_in_cloud_context;
 use crate::ai::blocklist::history_model::{BlocklistAIHistoryEvent, BlocklistAIHistoryModel};
 use crate::ai::blocklist::prompt::prompt_alert::PromptAlertView;
+use crate::ai::blocklist::usage::context::ContextUsage;
 use crate::ai::blocklist::usage::icon_for_context_window_usage;
 use crate::ai::blocklist::{BlocklistAIInputModel, InputType};
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
@@ -62,8 +63,10 @@ use crate::terminal::view::init::OPEN_CLI_AGENT_RICH_INPUT_KEYBINDING;
 use crate::terminal::view::TerminalAction;
 use crate::terminal::{CLIAgent, TerminalModel};
 use crate::ui_components::icons::Icon;
+use crate::uncaged::ActiveContext;
 use crate::view_components::action_button::{
-    ActionButton, ActionButtonTheme, ButtonSize, KeystrokeSource, NakedTheme, TooltipAlignment,
+    ActionButton, ActionButtonTheme, ButtonSize, KeystrokeSource, NakedTheme, SecondaryTheme,
+    TooltipAlignment,
 };
 use crate::view_components::DismissibleToast;
 use crate::workspace::view::TOGGLE_PROJECT_EXPLORER_BINDING_NAME;
@@ -93,6 +96,12 @@ pub struct AgentInputFooter {
     nld_button: ViewHandle<ActionButton>,
     file_button: ViewHandle<ActionButton>,
     context_window_button: ViewHandle<ActionButton>,
+    /// The space the model in use has for the conversation, kept here because rendering and
+    /// streaming happen far more often than it changes.
+    active_context: Option<ActiveContext>,
+    /// The ring's details are open.
+    context_details_open: bool,
+    set_context_window_button: ViewHandle<ActionButton>,
     model_selector: ViewHandle<ProfileModelSelector>,
     ftu_callout_close_button: ViewHandle<ActionButton>,
     prompt_alert: ViewHandle<PromptAlertView>,
@@ -295,12 +304,30 @@ impl AgentInputFooter {
         );
 
         let context_window_button = ctx.add_typed_action_view(|_ctx| {
-            ActionButton::new("", AgentInputButtonTheme)
+            ActionButton::new("", ContextWindowButtonTheme { is_low: false })
                 .with_icon(Icon::ConversationContext0)
-                .with_tooltip("Context window usage")
                 .with_size(button_size)
                 .with_tooltip_alignment(TooltipAlignment::Left)
+                .on_click(|ctx| {
+                    ctx.dispatch_typed_action(AgentInputFooterAction::ToggleContextDetails);
+                })
         });
+        let set_context_window_button = ctx.add_typed_action_view(|_ctx| {
+            ActionButton::new("Set context window", SecondaryTheme)
+                .with_size(ButtonSize::Small)
+                .on_click(|ctx| {
+                    ctx.dispatch_typed_action(AgentInputFooterAction::SetContextWindow);
+                })
+        });
+        // Another model, connection or limit changes the space there is.
+        let _ = ctx.spawn_stream_local(
+            crate::uncaged::watch_connections(),
+            |me, (), ctx| {
+                me.refresh_active_context(ctx);
+                ctx.emit(AgentInputFooterEvent::ModelOrLimitsChanged);
+            },
+            |_, _| {},
+        );
 
         let profile_model_selector_full = ctx.add_typed_action_view(|ctx| {
             let mut selector = ProfileModelSelector::new(
@@ -396,17 +423,36 @@ impl AgentInputFooter {
                     | BlocklistAIHistoryEvent::RemoveConversation { .. }
                     | BlocklistAIHistoryEvent::UpdatedAutoexecuteOverride { .. } => {
                         me.sync_fast_forward_button(ctx);
+                        me.close_context_details(ctx);
                         me.update_context_window_button(ctx);
                         me.model_selector.update(ctx, |_, ctx| ctx.notify());
                         ctx.notify();
                     }
                     BlocklistAIHistoryEvent::UpdatedTodoList { .. }
                     | BlocklistAIHistoryEvent::UpdatedConversationStatus { .. }
-                    | BlocklistAIHistoryEvent::AppendedExchange { .. }
-                    | BlocklistAIHistoryEvent::UpdatedStreamingExchange { .. } => {
+                    | BlocklistAIHistoryEvent::AppendedExchange { .. } => {
                         me.update_context_window_button(ctx);
                         me.model_selector.update(ctx, |_, ctx| ctx.notify());
                         ctx.notify();
+                    }
+                    // The conversation's size is only counted when the reply is done.
+                    BlocklistAIHistoryEvent::UpdatedStreamingExchange { .. } => {
+                        me.model_selector.update(ctx, |_, ctx| ctx.notify());
+                        ctx.notify();
+                    }
+                    BlocklistAIHistoryEvent::ConversationUsageMetadataUpdated {
+                        conversation_id,
+                    } => {
+                        let is_shown = BlocklistAIHistoryModel::as_ref(ctx)
+                            .active_conversation(me.terminal_view_id)
+                            .is_some_and(|conversation| conversation.id() == *conversation_id);
+                        if is_shown {
+                            // The turn may have taught the engine what the model takes.
+                            me.refresh_active_context(ctx);
+                            if let Some(context) = &me.active_context {
+                                crate::uncaged::check_window(context);
+                            }
+                        }
                     }
                     _ => (),
                 }
@@ -418,7 +464,10 @@ impl AgentInputFooter {
         });
 
         // The row's contents follow the input mode, so redraw whenever it changes.
-        ctx.subscribe_to_model(&ai_input_model, |_, _, _, ctx| ctx.notify());
+        ctx.subscribe_to_model(&ai_input_model, |me, _, _, ctx| {
+            me.close_context_details(ctx);
+            ctx.notify();
+        });
 
         let mut me = Self {
             terminal_view_id,
@@ -428,6 +477,9 @@ impl AgentInputFooter {
             rich_input_button,
             settings_button,
             context_window_button,
+            active_context: crate::uncaged::active_context(),
+            context_details_open: false,
+            set_context_window_button,
             model_selector: profile_model_selector_full,
             prompt_alert,
             terminal_model,
@@ -793,20 +845,106 @@ impl AgentInputFooter {
         });
     }
 
-    fn update_context_window_button(&mut self, ctx: &mut ViewContext<Self>) {
-        if let Some(conversation) =
-            BlocklistAIHistoryModel::as_ref(ctx).active_conversation(self.terminal_view_id)
-        {
-            let usage = conversation.context_window_usage();
-            let icon = icon_for_context_window_usage(usage);
-            let remaining_pct = ((1.0 - usage) * 100.0).round() as i32;
-            let tooltip = format!("{remaining_pct}% context remaining");
+    /// How much of its context window the active conversation takes. `None` when that isn't
+    /// known: before its first reply, and for an agent that keeps its own context.
+    fn context_usage(&self, app: &AppContext) -> Option<ContextUsage> {
+        let conversation =
+            BlocklistAIHistoryModel::as_ref(app).active_conversation(self.terminal_view_id)?;
+        ContextUsage::of(conversation, self.active_context.as_ref()?)
+    }
 
-            self.context_window_button.update(ctx, |button, ctx| {
-                button.set_icon(Some(icon), ctx);
-                button.set_tooltip(Some(tooltip), ctx);
-            });
+    /// The most a conversation can take. `None` while the model's context window isn't
+    /// known, and for an agent that keeps its own context.
+    pub fn usable_input(&self) -> Option<u32> {
+        FeatureFlag::ContextWindowUsageV2
+            .is_enabled()
+            .then(|| self.active_context.as_ref()?.usable_input)
+            .flatten()
+    }
+
+    #[cfg(test)]
+    pub fn set_active_context_for_test(
+        &mut self,
+        active_context: Option<ActiveContext>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        self.active_context = active_context;
+        self.update_context_window_button(ctx);
+        ctx.emit(AgentInputFooterEvent::ModelOrLimitsChanged);
+    }
+
+    fn refresh_active_context(&mut self, ctx: &mut ViewContext<Self>) {
+        self.active_context = crate::uncaged::active_context();
+        self.update_context_window_button(ctx);
+        ctx.notify();
+    }
+
+    fn update_context_window_button(&mut self, ctx: &mut ViewContext<Self>) {
+        ctx.emit(AgentInputFooterEvent::ContextUsageChanged);
+        let Some(usage) = self.context_usage(ctx) else {
+            return;
+        };
+        let icon = icon_for_context_window_usage(usage.used().unwrap_or_default());
+        let is_low = usage.is_low();
+        let label = usage.ring_label();
+        // The open details say it already, and are where the tooltip would be.
+        let tooltip = (!self.context_details_open).then(|| match usage.space_left() {
+            Some(left) => format!("Context: {left}"),
+            None => "Context window unknown".to_string(),
+        });
+        self.context_window_button.update(ctx, |button, ctx| {
+            button.set_icon(Some(icon), ctx);
+            button.set_label(label, ctx);
+            button.set_theme(ContextWindowButtonTheme { is_low }, ctx);
+            button.set_tooltip(tooltip, ctx);
+        });
+    }
+
+    fn set_context_details_open(&mut self, open: bool, ctx: &mut ViewContext<Self>) {
+        self.context_details_open = open;
+        self.context_window_button
+            .update(ctx, |button, ctx| button.set_active(open, ctx));
+        self.update_context_window_button(ctx);
+        ctx.notify();
+    }
+
+    /// Closes the ring's details. Returns whether they were open.
+    pub fn close_context_details(&mut self, ctx: &mut ViewContext<Self>) -> bool {
+        let was_open = self.context_details_open;
+        if was_open {
+            self.set_context_details_open(false, ctx);
         }
+        was_open
+    }
+
+    /// The ring, with its details above it while they're open.
+    fn render_context_window_usage(&self, app: &AppContext) -> Option<Box<dyn Element>> {
+        let usage = FeatureFlag::ContextWindowUsageV2
+            .is_enabled()
+            .then(|| self.context_usage(app))
+            .flatten()?;
+        let button = ChildView::new(&self.context_window_button).finish();
+        if !self.context_details_open {
+            return Some(button);
+        }
+        let details = Dismiss::new(usage.render_details(&self.set_context_window_button, app))
+            // So a click on the ring only closes them, rather than opening them again.
+            .prevent_interaction_with_other_elements()
+            .on_dismiss(|ctx, _| {
+                ctx.dispatch_typed_action(AgentInputFooterAction::CloseContextDetails);
+            })
+            .finish();
+        let mut stack = Stack::new().with_child(button);
+        stack.add_positioned_overlay_child(
+            details,
+            OffsetPositioning::offset_from_parent(
+                vec2f(0., -8.),
+                ParentOffsetBounds::WindowByPosition,
+                ParentAnchor::TopRight,
+                ChildAnchor::BottomRight,
+            ),
+        );
+        Some(stack.finish())
     }
 
     fn render_toolbar_item(
@@ -841,13 +979,7 @@ impl AgentInputFooter {
             }
             AgentToolbarItemKind::NLDToggle => Some(ChildView::new(&self.nld_button).finish()),
             AgentToolbarItemKind::FileAttach => Some(ChildView::new(&self.file_button).finish()),
-            AgentToolbarItemKind::ContextWindowUsage => {
-                let has_conversation = FeatureFlag::ContextWindowUsageV2.is_enabled()
-                    && BlocklistAIHistoryModel::as_ref(app)
-                        .active_conversation(self.terminal_view_id)
-                        .is_some();
-                has_conversation.then(|| ChildView::new(&self.context_window_button).finish())
-            }
+            AgentToolbarItemKind::ContextWindowUsage => self.render_context_window_usage(app),
             AgentToolbarItemKind::FastForwardToggle => FeatureFlag::FastForwardAutoexecuteButton
                 .is_enabled()
                 .then(|| ChildView::new(&self.fast_forward_button).finish()),
@@ -1113,7 +1245,13 @@ pub enum AgentInputFooterAction {
     ToggleAutodetectionSetting,
     DismissFtuModelCallout,
     OpenCodingAgentSettings,
-    ShowContextMenu { position: Vector2F },
+    ToggleContextDetails,
+    CloseContextDetails,
+    /// Open the setting for the model in use.
+    SetContextWindow,
+    ShowContextMenu {
+        position: Vector2F,
+    },
 }
 
 impl TypedActionView for AgentInputFooter {
@@ -1179,6 +1317,17 @@ impl TypedActionView for AgentInputFooter {
                     widget_id: crate::settings_view::cli_agent_settings_widget_id(),
                 });
             }
+            AgentInputFooterAction::ToggleContextDetails => {
+                self.set_context_details_open(!self.context_details_open, ctx);
+            }
+            AgentInputFooterAction::CloseContextDetails => {
+                self.close_context_details(ctx);
+            }
+            AgentInputFooterAction::SetContextWindow => {
+                self.close_context_details(ctx);
+                #[cfg(not(target_family = "wasm"))]
+                ctx.dispatch_typed_action_deferred(WorkspaceAction::SetContextWindow);
+            }
             AgentInputFooterAction::ShowContextMenu { position } => {
                 ctx.emit(AgentInputFooterEvent::ShowContextMenu {
                     position: *position,
@@ -1189,6 +1338,11 @@ impl TypedActionView for AgentInputFooter {
 }
 
 pub enum AgentInputFooterEvent {
+    /// The conversation's size, or the space there is for it, may have changed.
+    ContextUsageChanged,
+    /// Another model, connection or limit may be in use. Comes after
+    /// [`Self::ContextUsageChanged`].
+    ModelOrLimitsChanged,
     SelectFile,
     WriteToPty(String),
     /// Insert text into the CLI agent rich input.
@@ -1254,6 +1408,38 @@ impl ActionButtonTheme for AgentInputButtonTheme {
 
     fn border(&self, appearance: &Appearance) -> Option<ColorU> {
         Some(internal_colors::neutral_3(appearance.theme()))
+    }
+
+    fn should_opt_out_of_contrast_adjustment(&self) -> bool {
+        true
+    }
+}
+
+/// The context ring: like the other chips until space runs low, then red.
+struct ContextWindowButtonTheme {
+    is_low: bool,
+}
+
+impl ActionButtonTheme for ContextWindowButtonTheme {
+    fn background(&self, hovered: bool, appearance: &Appearance) -> Option<Fill> {
+        AgentInputButtonTheme.background(hovered, appearance)
+    }
+
+    fn text_color(
+        &self,
+        hovered: bool,
+        background: Option<Fill>,
+        appearance: &Appearance,
+    ) -> ColorU {
+        if self.is_low {
+            appearance.theme().ansi_fg_red()
+        } else {
+            AgentInputButtonTheme.text_color(hovered, background, appearance)
+        }
+    }
+
+    fn border(&self, appearance: &Appearance) -> Option<ColorU> {
+        AgentInputButtonTheme.border(appearance)
     }
 
     fn should_opt_out_of_contrast_adjustment(&self) -> bool {
@@ -1361,3 +1547,7 @@ impl ActionButtonTheme for NLDButtonTheme {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "mod_tests.rs"]
+mod tests;

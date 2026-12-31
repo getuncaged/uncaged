@@ -1,6 +1,12 @@
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use anyhow::{anyhow, Result};
+use async_channel::Receiver;
+use async_trait::async_trait;
+use uncaged_completer::completer::{CommandExitStatus, CommandOutput};
+use uncaged_core::command::ExitCode;
 use uncaged_ui::elements::Empty;
 use uncaged_ui::platform::WindowStyle;
 use uncaged_ui::{
@@ -8,7 +14,11 @@ use uncaged_ui::{
 };
 
 use super::command_executor::testing::TestCommandExecutor;
-use super::{BootstrapSessionType, Session, SessionId, SessionInfo, Sessions, SessionsEvent};
+use super::{
+    BootstrapSessionType, CommandExecutor, ExecuteCommandOptions, Session, SessionId, SessionInfo,
+    Sessions, SessionsEvent,
+};
+use crate::terminal::shell::Shell;
 
 struct TestView {
     events: Vec<SessionsEvent>,
@@ -128,5 +138,93 @@ fn test_malicious_histfile_path_does_not_execute_injected_commands() {
             !std::path::Path::new(marker).exists(),
             "Injected command executed — escaping regression!"
         );
+    });
+}
+
+/// Returns one queued result per command, waiting until there is one.
+#[derive(Debug)]
+struct QueuedCommandExecutor(Receiver<Result<CommandOutput>>);
+
+#[async_trait]
+impl CommandExecutor for QueuedCommandExecutor {
+    async fn execute_command(
+        &self,
+        _command: &str,
+        _shell: &Shell,
+        _current_directory_path: Option<&str>,
+        _environment_variables: Option<HashMap<String, String>>,
+        _execute_command_options: ExecuteCommandOptions,
+    ) -> Result<CommandOutput> {
+        self.0.recv().await.unwrap()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn supports_parallel_command_execution(&self) -> bool {
+        false
+    }
+}
+
+fn command_output(stdout: &str, exit_code: Option<i32>) -> Result<CommandOutput> {
+    Ok(CommandOutput {
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: vec![],
+        status: if exit_code == Some(0) {
+            CommandExitStatus::Success
+        } else {
+            CommandExitStatus::Failure
+        },
+        exit_code: exit_code.map(ExitCode::from),
+    })
+}
+
+#[test]
+fn external_commands_load_again_only_after_a_failed_attempt() {
+    uncaged_ui::r#async::block_on(async {
+        let (results, queue) = async_channel::unbounded();
+        let info =
+            SessionInfo::new_for_test().with_session_type(BootstrapSessionType::WarpifiedRemote);
+        let session = Session::new(info, Arc::new(QueuedCommandExecutor(queue)));
+
+        // A timed out helper and a cancelled request both leave the session ready for a retry.
+        for failure in [Err(anyhow!("timed out")), command_output("", None)] {
+            let mut first = Box::pin(session.load_external_commands());
+            assert!(futures::poll!(&mut first).is_pending());
+            assert!(session.has_attempted_to_load_external_commands());
+            // A second caller waits for the same attempt instead of starting its own.
+            let mut second = Box::pin(session.load_external_commands());
+            assert!(futures::poll!(&mut second).is_pending());
+            results.try_send(failure).unwrap();
+            futures::join!(first, second);
+            assert!(!session.has_attempted_to_load_external_commands());
+            assert!(!session.has_loaded_external_commands());
+        }
+
+        results
+            .try_send(command_output("git\nls", Some(0)))
+            .unwrap();
+        session.load_external_commands().await;
+        assert!(session.has_attempted_to_load_external_commands());
+        assert_eq!(session.executable_names().count(), 2);
+
+        // Loaded commands are kept. Another request would hang on the empty queue.
+        session.load_external_commands().await;
+        assert_eq!(session.executable_names().count(), 2);
+    });
+}
+
+#[test]
+fn external_commands_are_not_retried_when_the_shell_reports_an_error() {
+    uncaged_ui::r#async::block_on(async {
+        let (results, queue) = async_channel::unbounded();
+        let info =
+            SessionInfo::new_for_test().with_session_type(BootstrapSessionType::WarpifiedRemote);
+        let session = Session::new(info, Arc::new(QueuedCommandExecutor(queue)));
+        results.try_send(command_output("", Some(1))).unwrap();
+        session.load_external_commands().await;
+        assert!(session.has_loaded_external_commands());
+        assert_eq!(session.executable_names().count(), 0);
     });
 }

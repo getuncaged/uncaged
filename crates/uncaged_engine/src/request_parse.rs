@@ -40,6 +40,10 @@ pub struct ParsedHistory {
     /// yet. The engine adds them to the task, so later requests replay each
     /// tool call with its result.
     pub new_tool_results: Vec<api::request::input::ToolCallResult>,
+    /// The shell the last of them came back to, when it moved to another host
+    /// or back and the result says so. Saved with the result, so later
+    /// requests say the same.
+    pub moved_to_shell: Option<api::input_context::Shell>,
     /// The user gave a running command back to the agent: the client resumed
     /// the conversation with the command's block attached, still running.
     pub handed_back: bool,
@@ -79,6 +83,7 @@ pub fn parse(request: &api::Request) -> ParsedHistory {
         call_tasks: HashMap::new(),
         call_commands: HashMap::new(),
         environment: conversation_context(request).cloned(),
+        dropped_reasoning: 0,
         skipped_results: Vec::new(),
     };
     if let Some(root) = root {
@@ -89,6 +94,12 @@ pub fn parse(request: &api::Request) -> ParsedHistory {
         if !walk.lowered.contains(task.id.as_str()) {
             walk.lower_task(task);
         }
+    }
+    if walk.dropped_reasoning > 0 {
+        tracing::warn!(
+            count = walk.dropped_reasoning,
+            "Skipped reasoning messages without replay data"
+        );
     }
     let TaskWalk {
         cli_subtasks,
@@ -152,6 +163,7 @@ pub fn parse(request: &api::Request) -> ParsedHistory {
             }
         }
     }
+    let mut moved_to_shell = None;
     if let Some(input) = &request.input {
         // What the model is told about the command the user asks about. Later
         // requests send it before the user's message (at a new subagent's
@@ -168,6 +180,20 @@ pub fn parse(request: &api::Request) -> ParsedHistory {
             &mut new_tool_results,
             &mut environment,
         );
+        // Anything else that is new says it with its own context, which the
+        // engine saves ([`push_environment_note`]).
+        if echoed_inputs(input).is_empty()
+            && let Some(result) = new_tool_results.last()
+            && let Some(shell) = input.context.as_ref().and_then(|ctx| ctx.shell.as_ref())
+            && push_host_note(
+                &mut builder,
+                &result.tool_call_id,
+                environment.as_mut(),
+                shell,
+            )
+        {
+            moved_to_shell = Some(shell.clone());
+        }
     }
 
     let conversation_id = request
@@ -195,6 +221,7 @@ pub fn parse(request: &api::Request) -> ParsedHistory {
         conversation_id,
         working_directory,
         new_tool_results,
+        moved_to_shell,
         handed_back,
         finished_commands,
     }
@@ -580,6 +607,7 @@ struct TaskWalk<'a, 'b> {
     /// The environment and project rules in effect so far: the system
     /// prompt's, then each user turn's that changed them.
     environment: Option<api::InputContext>,
+    dropped_reasoning: usize,
     /// The results of calls the engine skipped ([`SkippedCall`]).
     skipped_results: Vec<ToolResult>,
 }
@@ -606,6 +634,20 @@ impl<'a> TaskWalk<'a, '_> {
 
         for message in &task.messages {
             match &message.message {
+                // Reasoning goes back with the assistant turn that produced it, when
+                // the engine recorded how to replay it (see `reasoning.rs`). Without
+                // that (an unfinished block, or one from Warp's server) it can't be
+                // sent back, so it's left out.
+                Some(M::AgentReasoning(ar)) => {
+                    if let Some(replay) =
+                        ReasoningReplay::from_server_data(&message.server_message_data)
+                    {
+                        self.builder.push_reasoning(ar.reasoning.clone(), replay);
+                    } else {
+                        self.dropped_reasoning += 1;
+                    }
+                    continue;
+                }
                 Some(M::ToolCall(call)) => {
                     if let Some(subagent) = cli_subagent(call) {
                         let call_id = call.tool_call_id.as_str();
@@ -804,16 +846,17 @@ fn lower_history_message(
         Some(M::ToolCall(tc)) => builder.push_tool_use(decode_tool_call_named(tc, mcp_names)),
         Some(M::ToolCallResult(tr)) => {
             let result = decode_history_result(tr);
-            seen_result_ids.insert(result.id.clone());
+            let id = result.id.clone();
+            seen_result_ids.insert(id.clone());
             builder.push_tool_result(result);
-        }
-        // Reasoning goes back with the assistant turn that produced it, when
-        // the engine recorded how to replay it (see `reasoning.rs`). Without
-        // that (an unfinished block, or one from Warp's server) it can't be
-        // sent back, so it's left out.
-        Some(M::AgentReasoning(ar)) => {
-            if let Some(replay) = ReasoningReplay::from_server_data(&message.server_message_data) {
-                builder.push_reasoning(ar.reasoning.clone(), replay);
+            // A subagent's result keeps its first context instead
+            // ([`CliSubtask::saved_context`]).
+            if !matches!(
+                tr.result,
+                Some(api::message::tool_call_result::Result::Subagent(_))
+            ) && let Some(shell) = tr.context.as_ref().and_then(|ctx| ctx.shell.as_ref())
+            {
+                push_host_note(builder, &id, environment.as_mut(), shell);
             }
         }
         // Summaries, todos, server events, etc. are not replayed to the
@@ -1079,6 +1122,39 @@ fn push_environment_note(
         push_user_deduped(builder, &note);
     }
     *environment = Some(system_prompt::for_history(ctx));
+}
+
+/// Says so in the result of call `call_id` when `shell` is on another host
+/// than the one in effect ([`system_prompt::host_note`]), and makes it the
+/// one in effect. Returns whether it did. It goes in the result, not a user
+/// turn after it, as a CLI agent is only sent the last message.
+fn push_host_note(
+    builder: &mut Conversation,
+    call_id: &str,
+    environment: Option<&mut api::InputContext>,
+    shell: &api::input_context::Shell,
+) -> bool {
+    let Some(environment) = environment else {
+        return false;
+    };
+    let Some(note) = system_prompt::host_note(environment, shell) else {
+        return false;
+    };
+    let result = builder.messages.iter_mut().rev().find_map(|message| {
+        let NeutralMsg::ToolResults(results) = message else {
+            return None;
+        };
+        results.iter_mut().rev().find(|result| result.id == call_id)
+    });
+    let Some(result) = result else {
+        return false;
+    };
+    if !result.content.is_empty() {
+        result.content.push_str("\n\n");
+    }
+    result.content.push_str(&note);
+    environment.shell = Some(shell.clone());
+    true
 }
 
 /// The context `input` is rendered with, and saved with when the engine

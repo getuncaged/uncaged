@@ -17,7 +17,8 @@ use crate::terminal::model::ansi::Handler;
 use crate::terminal::model::completions::ShellCompletion;
 use crate::terminal::model::escape_sequences;
 use crate::terminal::model::session::{
-    ExecutorCommandEvent, InBandCommandCancelledEvent, SessionInfo, Sessions,
+    ExecutorCommandEvent, InBandCommand, InBandCommandCancelledEvent, SessionId, SessionInfo,
+    Sessions,
 };
 use crate::terminal::model_events::{AnsiHandlerEvent, ModelEvent, ModelEventDispatcher};
 use crate::terminal::shell::ShellType;
@@ -36,14 +37,26 @@ const SWITCH_TO_PS1_ESCAPE_SEQUENCE: &[u8] = &[escape_sequences::C0::ESC, b'p'];
 /// unset the PS1 to ensure we don't have a double prompt (PS1 and Warp prompt).
 const SWITCH_TO_WARP_PROMPT_ESCAPE_SEQUENCE: &[u8] = &[escape_sequences::C0::ESC, b'w'];
 
+struct QueuedGenerator {
+    session_id: SessionId,
+    command_id: String,
+    cancel_tx: Sender<InBandCommandCancelledEvent>,
+}
+
+impl QueuedGenerator {
+    fn cancel(&self) {
+        let _ = self.cancel_tx.try_send(InBandCommandCancelledEvent {
+            command_id: self.command_id.clone(),
+        });
+    }
+}
+
 /// Represents a single call to write bytes to the PTY asynchronously.
 enum PtyWrite {
     Command {
         command: String,
         shell_type: ShellType,
-        /// The id if the command is an in-band command or `None` if the command is not an in-band
-        /// command.
-        in_band_command_id: Option<String>,
+        generator: Option<QueuedGenerator>,
         /// If 'some', the given callback is called right before the bytes are written to the PTY.
         before_write_fn: Option<Box<dyn Fn() + Send + 'static>>,
     },
@@ -117,8 +130,14 @@ impl<T: EventLoopSender> PtyController<T> {
             }) => {
                 me.initialize_shell(pending_session_info.as_ref(), ctx);
             }
-            ModelEvent::Handler(AnsiHandlerEvent::Bootstrapped { is_subshell, .. }) => {
-                me.shell_bootstrapped(*is_subshell);
+            ModelEvent::Handler(AnsiHandlerEvent::Bootstrapped { session_id }) => {
+                // The parent command (e.g. ssh) is still running, but the new
+                // shell can accept generators once its line editor is ready.
+                let nested = me.sessions
+                    .as_ref(ctx)
+                    .get(*session_id)
+                    .is_some_and(|session| session.is_subshell_or_ssh());
+                me.shell_bootstrapped(nested);
             }
             ModelEvent::Handler(AnsiHandlerEvent::SetBracketedPaste) => {
                 me.is_bracketed_paste_enabled = true;
@@ -195,13 +214,7 @@ impl<T: EventLoopSender> PtyController<T> {
             executor_command_rx,
             |me, event, ctx| match event {
                 ExecutorCommandEvent::ExecuteCommand { command, cancel_tx } => {
-                    me.queue_in_band_command(
-                        command.command.as_str(),
-                        command.shell_type,
-                        command.command_id,
-                        cancel_tx,
-                        ctx,
-                    );
+                    me.queue_in_band_command(command, cancel_tx, ctx);
                 }
                 ExecutorCommandEvent::CancelCommand { id } => {
                     me.cancel_in_band_command(id.as_str());
@@ -279,8 +292,8 @@ impl<T: EventLoopSender> PtyController<T> {
     fn cancel_in_band_command(&mut self, command_id: &str) {
         self.pending_writes.retain(|pty_write| {
             !matches!(pty_write, PtyWrite::Command {
-                 in_band_command_id, ..
-             } if in_band_command_id.as_deref() == Some(command_id))
+                 generator: Some(generator), ..
+             } if generator.command_id == command_id)
         });
     }
 
@@ -292,25 +305,25 @@ impl<T: EventLoopSender> PtyController<T> {
     /// executed so the executor knows to clear it.
     fn queue_in_band_command(
         &mut self,
-        command: &str,
-        shell_type: ShellType,
-        command_id: String,
+        command: InBandCommand,
         cancel_tx: Sender<InBandCommandCancelledEvent>,
         ctx: &mut ModelContext<Self>,
     ) {
+        let generator = QueuedGenerator {
+            session_id: command.session_id,
+            command_id: command.command_id,
+            cancel_tx,
+        };
         if self.is_user_command_executing {
-            // Send blocking should be okay b/c this is an unbound channel
-            if let Err(err) = block_on(cancel_tx.send(InBandCommandCancelledEvent { command_id })) {
-                log::warn!("Pty Controller failed to cancel in band command: {err:?}");
-            }
+            generator.cancel();
             return;
         }
 
         let terminal_model = self.terminal_model.clone();
         self.pending_writes.push_back(PtyWrite::Command {
-            command: command.to_owned(),
-            shell_type,
-            in_band_command_id: Some(command_id),
+            command: command.command,
+            shell_type: command.shell_type,
+            generator: Some(generator),
             before_write_fn: Some(Box::new(move || {
                 let mut terminal_model = terminal_model.lock();
                 terminal_model
@@ -341,11 +354,29 @@ impl<T: EventLoopSender> PtyController<T> {
             return;
         }
 
-        if let Some(write) = self.pending_writes.pop_front() {
+        self.flush_ready_writes(ctx);
+    }
+
+    fn flush_ready_writes(&mut self, ctx: &mut ModelContext<Self>) {
+        // Check at dispatch, since a nested SSH login or logout may have
+        // changed which shell owns this PTY while the editor was inactive.
+        while let Some(write) = self.pending_writes.pop_front() {
+            if let PtyWrite::Command {
+                generator: Some(request),
+                ..
+            } = &write
+            {
+                if self.model_event_dispatcher.as_ref(ctx).active_session_id()
+                    != Some(request.session_id)
+                {
+                    request.cancel();
+                    continue;
+                }
+            }
             let is_command = matches!(write, PtyWrite::Command { .. });
             self.send_write_to_event_loop(write, ctx);
-            if !is_command {
-                self.execute_next_queued_write(ctx);
+            if is_command || !self.can_write_to_pty(ctx) {
+                break;
             }
         }
     }
@@ -489,8 +520,8 @@ impl<T: EventLoopSender> PtyController<T> {
     }
 
     /// Handles the shell having finished bootstrapping.
-    fn shell_bootstrapped(&mut self, is_subshell: bool) {
-        if is_subshell {
+    fn shell_bootstrapped(&mut self, nested: bool) {
+        if nested {
             self.is_user_command_executing = false;
         }
 
@@ -539,14 +570,22 @@ impl<T: EventLoopSender> PtyController<T> {
             model.end_in_band_command_output(false);
         }
 
-        self.pending_writes.clear();
+        for write in self.pending_writes.drain(..) {
+            if let PtyWrite::Command {
+                generator: Some(request),
+                ..
+            } = write
+            {
+                request.cancel();
+            }
+        }
         self.is_user_command_executing = true;
 
         // Send the write to the PTY event loop.
         let write = PtyWrite::Command {
             command: command.to_owned(),
             shell_type,
-            in_band_command_id: None,
+            generator: None,
             before_write_fn: None,
         };
         if self.can_write_to_pty(ctx) {

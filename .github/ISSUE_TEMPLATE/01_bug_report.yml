@@ -6,7 +6,7 @@ body:
     attributes:
       label: "Pre-submit Checks"
       options:
-        - label: "I have [searched Uncaged issues](https://github.com/getuncaged/uncaged/issues?q=is%3Aissue+label%3Abug) and there are no duplicates"
+        - label: "I have [searched Uncaged issues](https://github.com/getuncaged/uncaged/issues?q=is%3Aissue) and there are no duplicates"
           required: true
   - type: textarea
     id: "describe-the-bug"
@@ -36,7 +36,7 @@ body:
     id: "screenshots-logs"
     attributes:
       label: "Screenshots, videos, and logs"
-      description: "If applicable, add screenshots, videos or logs. On macOS the log is `~/Library/Logs/uncaged.log`."
+      description: "If applicable, add screenshots, videos or logs. Remove API keys and private data first. On macOS the log is `~/Library/Logs/uncaged.log`."
     validations:
       required: false
   - type: dropdown

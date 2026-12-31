@@ -27,16 +27,16 @@ pub(super) mod view_util;
 
 #[cfg_attr(target_family = "wasm", allow(unused_imports))]
 pub(crate) use action_model::{
-    apply_edits, read_local_file_context, BlocklistAIActionEvent, BlocklistAIActionModel,
-    FileReadResult, ShellCommandExecutor, ShellCommandExecutorEvent, StartAgentExecutor,
-    StartAgentExecutorEvent, StartAgentRequest, StartAgentRequestId,
+    apply_edits, read_local_file_context, unwrap_agent_command, BlocklistAIActionEvent,
+    BlocklistAIActionModel, FileReadResult, ShellCommandExecutor, ShellCommandExecutorEvent,
+    StartAgentExecutor, StartAgentExecutorEvent, StartAgentRequest, StartAgentRequestId,
 };
 #[cfg(any(test, feature = "integration_tests"))]
 pub(crate) use block::model::testing::FakeAIBlockModel;
 pub(crate) use block::{init, model, AIBlock, AIBlockEvent};
 pub use block::{keyboard_navigable_buttons, toggleable_items};
 pub(crate) use context_model::{
-    block_context_from_terminal_model, AttachmentType, BlocklistAIContextEvent,
+    block_context_from_terminal_model, AttachedText, AttachmentType, BlocklistAIContextEvent,
     BlocklistAIContextModel, PendingAttachment, PendingFile, PendingQueryState,
 };
 pub use controller::input_context::{

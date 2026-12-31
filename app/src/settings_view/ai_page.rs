@@ -97,6 +97,7 @@ impl AISubpage {
     }
 }
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -108,6 +109,7 @@ use crate::editor::{EditorView, Event as EditorEvent, TextOptions};
 use crate::menu::{MenuItem, MenuItemFields};
 use crate::settings::AISettings;
 use crate::ui_components::icons::Icon;
+use crate::uncaged::{HeaderEdits, ModelLimits};
 use crate::util::bindings;
 use crate::view_components::dropdown::DropdownAction;
 use crate::view_components::{Dropdown, DropdownItem};
@@ -138,6 +140,12 @@ struct UncagedEditorFields<'a> {
     api_key: &'a str,
     models: &'a [(String, Option<String>, Option<String>)],
     effort: &'a EffortChoice,
+    /// The output limit of every model without its own; `None` for a CLI agent.
+    default_max_output: Option<u32>,
+    /// The models whose token limits were edited.
+    limits: &'a BTreeMap<String, ModelLimits>,
+    /// The changes to the request headers; `None` keeps them.
+    headers: &'a Option<HeaderEdits>,
 }
 
 /// Leading brand-icon size for connection rows and gallery tiles (kept
@@ -1521,7 +1529,6 @@ impl AISettingsPageView {
             )
             .with_modal_style(UiComponentStyles {
                 width: Some(560.),
-                height: Some(600.),
                 ..Default::default()
             })
             .with_header_style(UiComponentStyles {
@@ -1540,10 +1547,12 @@ impl AISettingsPageView {
                     top: 0.,
                     bottom: 24.,
                     left: 24.,
-                    right: 24.,
+                    // The editor pads its own right side, to scroll in it.
+                    right: 0.,
                 }),
                 ..Default::default()
             })
+            .with_body_fit_to_window()
             .with_background_opacity(100)
             .with_dismiss_on_click()
             .with_dismiss_keystroke(Keystroke::parse("escape").unwrap())
@@ -1829,6 +1838,22 @@ impl AISettingsPageView {
         self.open_uncaged_connection_editor(&conn, pending, ctx);
     }
 
+    /// Open the editor for the active connection, on the context window of its current
+    /// model. An editor that's already open keeps what's typed in it.
+    pub fn set_context_window(&mut self, ctx: &mut ViewContext<Self>) {
+        if self.custom_endpoint_modal_state.is_open() {
+            return;
+        }
+        let Some(index) = crate::uncaged::connections()
+            .iter()
+            .position(|conn| conn.is_active)
+        else {
+            return;
+        };
+        self.uncaged_configure_connection(index, ctx);
+        self.custom_endpoint_modal_state.focus_context_window(ctx);
+    }
+
     /// Open the shared endpoint modal prefilled from a roster connection (or a
     /// preset's unsaved draft), and arm `pending_uncaged_connection` so its
     /// save/remove route to the roster.
@@ -1873,12 +1898,16 @@ impl AISettingsPageView {
                 preset: conn.preset.clone(),
                 wire: conn.wire.clone(),
                 connection_id: Some(conn.id.clone()).filter(|id| !id.is_empty()),
+                default_max_output: conn.default_max_output,
+                model_limits: conn.model_limits.clone(),
             },
             conn.effort.saved.clone(),
             &conn.manual_effort_levels,
             conn.effort_style.clone(),
             ctx,
         );
+        self.custom_endpoint_modal_state
+            .set_headers(conn.headers.clone(), ctx);
         self.custom_endpoint_modal_state.open(ctx);
         ctx.emit(AISettingsPageEvent::ShowModal);
         ctx.notify();
@@ -1900,6 +1929,9 @@ impl AISettingsPageView {
             api_key,
             models,
             effort,
+            default_max_output,
+            limits,
+            headers,
         } = fields;
         let model = models
             .first()
@@ -1936,6 +1968,9 @@ impl AISettingsPageView {
             effort: effort.effort.clone(),
             effort_levels: effort.levels.clone(),
             effort_style: effort.style.clone(),
+            default_max_output,
+            model_limits: limits.clone(),
+            headers: headers.clone(),
         };
         let result = match pending {
             PendingUncagedConnection::Existing(id) => {
@@ -1968,7 +2003,15 @@ impl AISettingsPageView {
                 self.uncaged_error_toast(message.to_string(), ctx);
             }
             // Keep the editor open so nothing typed is lost.
-            Err(err) => self.uncaged_error_toast(err, ctx),
+            Err(err) => {
+                let shown = err.header.is_some_and(|failure| {
+                    self.custom_endpoint_modal_state
+                        .show_header_failure(&failure, ctx)
+                });
+                if !shown {
+                    self.uncaged_error_toast(err.message, ctx);
+                }
+            }
         }
         ctx.notify();
     }
@@ -2036,6 +2079,9 @@ impl AISettingsPageView {
                 api_key,
                 models,
                 effort,
+                default_max_output,
+                limits,
+                headers,
             }
             | CustomEndpointModalEvent::SaveEndpoint {
                 name,
@@ -2043,6 +2089,9 @@ impl AISettingsPageView {
                 api_key,
                 models,
                 effort,
+                default_max_output,
+                limits,
+                headers,
                 ..
             } => {
                 // Uncaged has no custom inference entitlement, so the modal only
@@ -2055,6 +2104,9 @@ impl AISettingsPageView {
                             api_key,
                             models,
                             effort,
+                            default_max_output: *default_max_output,
+                            limits,
+                            headers,
                         };
                         self.commit_uncaged_connection(&pending, fields, ctx)
                     }

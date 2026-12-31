@@ -516,6 +516,12 @@ impl Input {
                 }
 
                 let args = argument.expect("args are Some()");
+                if !is_queued_prompt {
+                    self.enter_agent_view_for_project(ctx);
+                    if self.holds_back_input(ctx) {
+                        return true;
+                    }
+                }
                 self.initiate_create_new_project(args.to_owned(), ctx);
             }
             edit if command.name == commands::EDIT.name => {
@@ -891,6 +897,9 @@ impl Input {
                             ctx,
                         );
                     });
+                } else if !is_queued_prompt && self.holds_back_prompt(&prompt, conversation_id, ctx)
+                {
+                    return true;
                 } else {
                     // Not in progress: submit immediately as a regular (non-queued) user query so
                     // the live staging is sent and reset, rather than treated as a queued-row fire.

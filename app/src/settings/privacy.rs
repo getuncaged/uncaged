@@ -1,10 +1,13 @@
 use std::fmt::Display;
 
+use lazy_static::lazy_static;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use settings::macros::{define_settings_group, maybe_define_setting, register_settings_events};
 use settings::{Setting, SupportedPlatforms};
 use uncaged_ui::{AppContext, Entity, ModelContext, SingletonEntity};
+
+use crate::terminal::model::secrets::regexes::DEFAULT_REGEXES_WITH_NAMES;
 
 pub trait RegexDisplayInfo {
     fn pattern(&self) -> &str;
@@ -79,13 +82,38 @@ define_settings_group!(WarpDrivePrivacySettings, settings: [
     },
 ]);
 
+lazy_static! {
+    static ref DEFAULT_SECRET_REGEXES: Vec<CustomSecretRegex> = DEFAULT_REGEXES_WITH_NAMES
+        .iter()
+        .filter_map(|default_regex| match Regex::new(default_regex.pattern) {
+            Ok(pattern) => Some(CustomSecretRegex {
+                pattern,
+                name: Some(default_regex.name.to_owned()),
+            }),
+            Err(err) => {
+                log::error!(
+                    "Failed to compile default regex {}: {err}",
+                    default_regex.name
+                );
+                None
+            }
+        })
+        .collect();
+}
+
+/// The built-in secret patterns. They are the setting's default, not a list written once at first
+/// launch, so secret redaction still has patterns when settings.toml is missing or can't be read.
+fn default_secret_regexes() -> Vec<CustomSecretRegex> {
+    DEFAULT_SECRET_REGEXES.clone()
+}
+
 maybe_define_setting!(CustomSecretRegexList, group: PrivacySettings, {
     type: Vec<CustomSecretRegex>,
-    default: Vec::new(),
+    default: default_secret_regexes(),
     supported_platforms: SupportedPlatforms::ALL,
     private: false,
     toml_path: "privacy.custom_secret_regex_list",
-    description: "Custom regex patterns for detecting and redacting secrets.",
+    description: "Regex patterns for detecting and redacting secrets. Replaces the built-in patterns.",
 });
 
 maybe_define_setting!(HasInitializedDefaultSecretRegexes, group: PrivacySettings, {
@@ -119,9 +147,12 @@ impl PrivacySettings {
             PrivacySettings,
             user_secret_regex_list,
             CustomSecretRegexList,
-            handle,
+            handle.clone(),
             ctx
         );
+
+        // Must run before `CustomSecretRegexUpdater` reads the list.
+        handle.update(ctx, |me, ctx| me.initialize_default_regexes_once(ctx));
     }
 
     /// Returns a new PrivacySettings object initialized from locally cached values.
@@ -261,17 +292,9 @@ impl PrivacySettings {
         let num_existing_regexes = new_user_secret_regex_list.len();
 
         // Add all the default regexes if they don't already exist
-        for default_regex in crate::terminal::model::secrets::regexes::DEFAULT_REGEXES_WITH_NAMES {
-            if let Ok(regex) = Regex::new(default_regex.pattern) {
-                let custom_regex = CustomSecretRegex {
-                    pattern: regex,
-                    name: Some(default_regex.name.to_string()),
-                };
-                if !new_user_secret_regex_list.contains(&custom_regex) {
-                    new_user_secret_regex_list.push(custom_regex);
-                }
-            } else {
-                log::error!("Failed to compile default regex: {}", default_regex.pattern);
+        for default_regex in default_secret_regexes() {
+            if !new_user_secret_regex_list.contains(&default_regex) {
+                new_user_secret_regex_list.push(default_regex);
             }
         }
 
@@ -290,8 +313,9 @@ impl PrivacySettings {
         ctx.notify();
     }
 
-    /// Initializes the custom secret regex list with the default regexes.
+    /// Adds the default regexes to a list saved without them.
     /// This will only be executed once per user, and only if they haven't already initialized.
+    /// A user who never saved a list already has the defaults, and nothing is written.
     pub fn initialize_default_regexes_once(&mut self, ctx: &mut ModelContext<Self>) {
         // Only initialize if we haven't done so before
         if !*self.has_initialized_default_secret_regexes.value() {
@@ -333,3 +357,7 @@ impl Entity for PrivacySettings {
 }
 
 impl SingletonEntity for PrivacySettings {}
+
+#[cfg(test)]
+#[path = "privacy_tests.rs"]
+mod tests;

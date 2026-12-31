@@ -11,10 +11,10 @@ use serde_json::{Value, json};
 use super::retry::{self, Next, Omissions, ReplayedBlock, Retrier, SentEffort, SentRequest, Wire};
 use super::sse::SseDecoder;
 use super::{
-    Provider, ProviderEvent, StreamEnd, claude_effort, cut_off_message, error_kind, next_turn,
-    replay_fallback, with_note,
+    Provider, ProviderEvent, ReplayFilter, StreamEnd, claude_effort, cut_off_message, error_kind,
+    next_turn, replay_fallback, token_count, usage_event, window_full_message, with_note,
 };
-use crate::claude_thinking::{ADAPTIVE_MAX_TOKENS, ClaudeEffort, ThinkingMode, raise_max_tokens};
+use crate::claude_thinking::{ClaudeEffort, ThinkingMode};
 use crate::effort::{self, ModelControls, RequestEffort, WithheldInputs};
 use crate::effort_style::EffortStyle;
 use crate::model::{AssistantPart, Conversation, NeutralMsg};
@@ -51,10 +51,20 @@ impl Provider for AnthropicProvider {
         let provider = self.clone();
         tokio::spawn(async move {
             if let Err(err) = provider.run(conversation, &tx).await {
-                let _ = tx.unbounded_send(ProviderEvent::Error(err.to_string()));
+                // Keep the original response for retry classification. Only the final
+                // diagnostic leaves the provider, including errors after output starts.
+                let message = crate::headers::scrub(&err.to_string(), [provider.api_key.as_str()]);
+                let _ = tx.unbounded_send(ProviderEvent::Error(message));
             }
         });
         rx.boxed()
+    }
+
+    fn replay_filter(&self) -> ReplayFilter {
+        let origin = self.origin();
+        let endpoint = self.endpoint();
+        let omissions = self.saved_omissions(self.target(&endpoint));
+        Box::new(move |block| reasoning_block(block, &origin, &omissions).is_some())
     }
 }
 
@@ -84,19 +94,10 @@ impl AnthropicProvider {
         });
         if let Some(effort) = effort {
             effort.insert_without(&mut body, &omissions.fields);
-            // Only on a model reported adaptive: with no report, adaptive is
-            // tried on every ID, and a server capping output lower would
-            // reject the raise with a 400 no shape answers.
-            if matches!(effort, ClaudeEffort::Adaptive(_))
-                && matches!(
-                    ThinkingMode::of(
-                        model_cache::claude_thinking(&self.base_url, &self.model).as_ref()
-                    ),
-                    ThinkingMode::Adaptive { .. }
-                )
-            {
-                raise_max_tokens(&mut body, ADAPTIVE_MAX_TOKENS);
-            }
+            let mode = ThinkingMode::of(
+                model_cache::claude_thinking(&self.base_url, &self.model).as_ref(),
+            );
+            body["max_tokens"] = json!(self.max_tokens.max(effort.output_floor(mode)));
         }
         body
     }
@@ -144,9 +145,35 @@ impl AnthropicProvider {
         ReasoningOrigin::new(ReasoningWire::Anthropic, &self.base_url, &self.model)
     }
 
+    fn endpoint(&self) -> String {
+        rejections::endpoint_key(Wire::Anthropic.key(), &self.base_url)
+    }
+
+    /// Who rejections are recorded for, at [`Self::endpoint`].
+    fn target<'a>(&'a self, endpoint: &'a str) -> Target<'a> {
+        Target {
+            endpoint,
+            wire: Wire::Anthropic.key(),
+            style: Some(self.effort_style.key()),
+            model: &self.model,
+        }
+    }
+
+    /// What a request to `target` leaves out before any retry.
+    fn saved_omissions(&self, target: Target) -> Omissions {
+        let dropped = replay_fallback::dropped(&self.conversation_id);
+        let withheld = effort::withheld(&WithheldInputs {
+            style: Some(self.effort_style),
+            controls: self.controls,
+            rejections: &rejections::lookup(target),
+            conversation_dropped: !dropped.is_empty(),
+        });
+        Omissions::from_withheld(&withheld, dropped)
+    }
+
     async fn send(&self, body: &Value) -> anyhow::Result<reqwest::Response> {
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
-        Ok(reqwest::Client::new()
+        Ok(super::inference_client()?
             .post(url)
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", "2023-06-01")
@@ -162,24 +189,12 @@ impl AnthropicProvider {
         tx: &mpsc::UnboundedSender<ProviderEvent>,
     ) -> anyhow::Result<()> {
         let wire = Wire::Anthropic;
-        let endpoint = rejections::endpoint_key(wire.key(), &self.base_url);
+        let endpoint = self.endpoint();
         let style = self.effort_style.key();
-        let target = Target {
-            endpoint: &endpoint,
-            wire: wire.key(),
-            style: Some(style),
-            model: &self.model,
-        };
+        let target = self.target(&endpoint);
         let discovered_router =
             model_cache::load().is_router(&model_cache::server_key(wire.key(), &self.base_url));
-        let dropped = replay_fallback::dropped(&self.conversation_id);
-        let withheld = effort::withheld(&WithheldInputs {
-            style: Some(self.effort_style),
-            controls: self.controls,
-            rejections: &rejections::lookup(target),
-            conversation_dropped: !dropped.is_empty(),
-        });
-        let mut saved = Omissions::from_withheld(&withheld, dropped);
+        let mut saved = self.saved_omissions(target);
         // Anthropic accepts a thinking block back only under the system
         // prompt and tools it was made with, and a passive suggestion has
         // its own. Sent, every block would be refused, and the retry would
@@ -237,6 +252,7 @@ impl AnthropicProvider {
         tx: &mpsc::UnboundedSender<ProviderEvent>,
     ) -> anyhow::Result<StreamEnd> {
         let response = self.send(body).await?;
+        super::check_response(&response)?;
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
@@ -312,6 +328,9 @@ struct StreamState {
     started: bool,
     /// Why the reply stopped, from `message_delta`.
     stop_reason: Option<String>,
+    /// The request's size, from the last `usage` that had it: `message_start`'s,
+    /// which `message_delta`'s totals replace.
+    input_tokens: Option<u64>,
 }
 
 /// A content block in progress.
@@ -335,6 +354,7 @@ impl StreamState {
             held: Vec::new(),
             started: false,
             stop_reason: None,
+            input_tokens: None,
         }
     }
 
@@ -355,9 +375,17 @@ impl StreamState {
         if !finished {
             return Ok(false);
         }
-        let cut_off = self.stop_reason.as_deref() == Some("max_tokens");
-        if self.error.is_none() && !cut_off {
+        // Claude 4.5 and later stop at the end of the window too, instead of
+        // refusing a request whose output limit doesn't fit.
+        let cut_off: Option<fn(usize) -> String> = match self.stop_reason.as_deref() {
+            Some("max_tokens") => Some(cut_off_message),
+            Some("model_context_window_exceeded") => Some(window_full_message),
+            Some(_) | None => None,
+        };
+        let usage = self.input_tokens.take().map(usage_event);
+        if self.error.is_none() && cut_off.is_none() {
             out.extend(mem::take(&mut self.held));
+            out.extend(usage);
             out.push(ProviderEvent::Done);
             return Ok(true);
         }
@@ -365,8 +393,9 @@ impl StreamState {
         // cut off by the limit has partial input.
         let (rest, dropped) = self.take_held_without_calls();
         out.extend(rest);
-        if self.error.is_none() {
-            out.push(ProviderEvent::Error(cut_off_message(dropped)));
+        if let Some(message) = cut_off.filter(|_| self.error.is_none()) {
+            out.extend(usage);
+            out.push(ProviderEvent::CutOff(message(dropped)));
         }
         Ok(true)
     }
@@ -385,7 +414,9 @@ impl StreamState {
                 ProviderEvent::TextDelta(_)
                 | ProviderEvent::ReasoningDelta(_)
                 | ProviderEvent::ReasoningEnd(_)
+                | ProviderEvent::Usage { .. }
                 | ProviderEvent::Done
+                | ProviderEvent::CutOff(_)
                 | ProviderEvent::Error(_) => rest.push(event),
             }
         }
@@ -406,6 +437,22 @@ impl StreamState {
         (rest, dropped)
     }
 
+    /// The request's size: cached input is counted apart, and takes as much of the
+    /// window.
+    fn read_usage(&mut self, usage: &Value) {
+        let input_tokens = [
+            "input_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ]
+        .iter()
+        .filter_map(|key| token_count(&usage[key]))
+        .fold(0, u64::saturating_add);
+        if input_tokens > 0 {
+            self.input_tokens = Some(input_tokens);
+        }
+    }
+
     /// Raises one stream event into `out`. Returns whether the message is
     /// complete (`message_stop`, or an `error` in [`Self::error`]).
     fn raise(&mut self, event: &Value, out: &mut Vec<ProviderEvent>) -> anyhow::Result<bool> {
@@ -418,6 +465,7 @@ impl StreamState {
                 .to_string()
         };
         match event.get("type").and_then(Value::as_str) {
+            Some("message_start") => self.read_usage(&event["message"]["usage"]),
             Some("content_block_start") => {
                 let block = event.get("content_block");
                 match block.and_then(|b| b.get("type")).and_then(Value::as_str) {
@@ -522,6 +570,7 @@ impl StreamState {
                 None => {}
             },
             Some("message_delta") => {
+                self.read_usage(&event["usage"]);
                 if let Some(reason) = event
                     .get("delta")
                     .and_then(|delta| delta.get("stop_reason"))

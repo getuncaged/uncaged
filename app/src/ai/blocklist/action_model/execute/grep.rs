@@ -358,7 +358,7 @@ async fn run_git_grep_command(
             grep_command.as_str(),
             Some(execute_directory),
             None,
-            ExecuteCommandOptions::default(),
+            ExecuteCommandOptions::for_agent_search(),
         )
         .await
         .map_err(|e| GrepError::new(e.to_string()).with_command(grep_command.clone()))?;
@@ -407,7 +407,7 @@ async fn run_grep_command(
             grep_command.as_str(),
             Some(execute_directory),
             None,
-            ExecuteCommandOptions::default(),
+            ExecuteCommandOptions::for_agent_search(),
         )
         .await
         .map_err(|e| GrepError::new(e.to_string()).with_command(grep_command.clone()))?;
@@ -456,7 +456,7 @@ async fn run_select_string_command(
             select_string_command.as_str(),
             Some(execute_directory),
             None,
-            ExecuteCommandOptions::default(),
+            ExecuteCommandOptions::for_agent_search(),
         )
         .await
         .map_err(|e| GrepError::new(e.to_string()).with_command(select_string_command.clone()))?;

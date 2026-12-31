@@ -1,5 +1,23 @@
 use super::*;
 
+#[test]
+fn profiles_show_the_configured_model_and_allow_cli_defaults() {
+    let provider = serde_json::from_value(serde_json::json!({
+        "kind": "openai_compatible",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "deepseek/example",
+    }))
+    .unwrap();
+    assert_eq!(profile_model(provider).as_deref(), Some("deepseek/example"));
+
+    let cli = serde_json::from_value(serde_json::json!({
+        "kind": "acp",
+        "command": ["agent"],
+    }))
+    .unwrap();
+    assert_eq!(profile_model(cli), None);
+}
+
 fn levels(view: &EffortView) -> Vec<&str> {
     view.levels
         .iter()
@@ -494,4 +512,42 @@ fn a_stepped_down_level_that_isnt_sent_either_isnt_called_sent() {
     };
     let note = super::imp::withheld_note(&Withheld::Rejected(xhigh), &refused);
     assert!(note.ends_with("No lower level is sent."), "{note}");
+}
+
+/// #139: one message however many changes there were, none once nobody listens.
+#[test]
+fn watchers_hear_about_changes_once() {
+    let first = watch_connections();
+    let second = watch_connections();
+    connections_changed();
+    connections_changed();
+    for watcher in [&first, &second] {
+        assert!(watcher.try_recv().is_ok());
+        assert!(watcher.try_recv().is_err());
+    }
+    drop(first);
+    connections_changed();
+    assert!(second.try_recv().is_ok());
+}
+
+#[test]
+fn discovery_coalesces_saves_into_one_rerun_and_releases_the_worker() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let id = "go-discovery-queue-test";
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    imp::schedule_discovery(id, move |id| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            for _ in 0..3 {
+                assert!(imp::schedule_discovery(id, |_| {}).is_none());
+            }
+        }
+    })
+    .unwrap()
+    .join()
+    .unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    imp::schedule_discovery(id, |_| {}).unwrap().join().unwrap();
 }

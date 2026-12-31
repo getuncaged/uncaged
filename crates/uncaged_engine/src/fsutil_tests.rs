@@ -95,3 +95,41 @@ fn the_lock_is_released_when_dropped() {
     let _again = FileLock::acquire(&path).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The setup script writes the same file, with the user's key in it.
+#[cfg(unix)]
+// No terminal window to flash: this only runs on Unix.
+#[allow(clippy::disallowed_types)]
+#[test]
+fn the_setup_script_makes_an_existing_config_private() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("engine.json");
+    std::fs::write(&config, "{}").unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../script/uncaged-setup");
+    let mut child = Command::new("bash")
+        .arg(script)
+        .env("HOME", dir.path())
+        .env("UNCAGED_CONFIG", &config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    // OpenAI, a key and a model.
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"2\nsk-test\ngpt-4o\n").unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    assert!(
+        std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("sk-test")
+    );
+    let mode = std::fs::metadata(&config).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}

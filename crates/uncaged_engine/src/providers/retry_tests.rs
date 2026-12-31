@@ -173,6 +173,11 @@ fn errors_about_the_whole_request_are_shown() {
 
 #[test]
 fn a_missing_field_is_never_blamed_on_what_was_sent() {
+    let deepseek = "litellm.BadRequestError: OpenAIException - The `reasoning_content` in the thinking mode must be passed back to the API. (request_id: example)";
+    assert_eq!(
+        chat(&openai_error(deepseek)),
+        Classified::MissingRequired { reasoning: true }
+    );
     let kimi = "thinking is enabled but reasoning_content is missing in assistant tool call message at index 2";
     assert_eq!(
         chat(&openai_error(kimi)),

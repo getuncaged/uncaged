@@ -12,7 +12,9 @@ One call site: the app's `generate_multi_agent_output`
 
 ```rust
 #[cfg(not(target_family = "wasm"))]
-if let Some(stream) = uncaged_engine::run_if_active(&request) {
+let options = uncaged_engine::RunOptions { sessions: params.provider_sessions };
+#[cfg(not(target_family = "wasm"))]
+if let Some(stream) = uncaged_engine::run_if_active(&request, &options) {
     return Ok(Box::pin(stream.map(/* error into AIApiError */).take_until(cancellation_rx)));
 }
 Ok(no_model_connected_stream())
