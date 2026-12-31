@@ -124,8 +124,8 @@ cargo run                                        # builds & launches Uncaged
 
 Uses the toolchain pinned in `rust-toolchain.toml`. To add an AI provider,
 rebrand, or reskin, see [MODIFYING.md](MODIFYING.md). To produce a distributable
-`.app` + `.dmg`, see [RELEASING.md](RELEASING.md). Full engineering guide (style,
-tests, platform notes) is in [AGENTS.md](AGENTS.md).
+`.app` + `.dmg`, see [RELEASING.md](RELEASING.md). Setup, tests
+and checks are in [CONTRIBUTING.md](CONTRIBUTING.md#development-setup).
 
 ## Licensing & attribution
 

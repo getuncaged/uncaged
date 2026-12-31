@@ -569,10 +569,14 @@ fn a_redirect_to_another_server_is_not_followed_and_the_last_good_result_stays()
 }
 
 #[test]
-fn a_redirect_on_the_same_server_is_followed() {
+fn a_relative_redirect_stops_discovery_and_shows_only_the_origin() {
     let server = FakeServer::start(|path| {
         if path.starts_with("/v1/models") {
-            (301, Some("/v2/models".to_string()), String::new())
+            (
+                301,
+                Some("/v2/private?token=hidden#fragment".to_string()),
+                String::new(),
+            )
         } else {
             ok(json!({"data": [{"id": "moved"}]}))
         }
@@ -580,11 +584,14 @@ fn a_redirect_on_the_same_server_is_followed() {
     let path = temp_cache();
     let base_url = format!("{}/v1", server.base_url);
     let conn = connection("custom", "custom", &base_url, Some("sk-local"));
-    refresh(&conn, &path).unwrap();
-    assert_eq!(
-        cached_ids(&load_from(&path), "custom", &base_url),
-        ["moved"]
-    );
+    let message = refresh(&conn, &path).unwrap_err().to_string();
+    assert!(message.contains(&server.base_url));
+    assert!(message.contains("301"));
+    assert!(!message.contains("private") && !message.contains("hidden"));
+    assert_eq!(server.seen().len(), 1);
+    let entry = load_from(&path);
+    let entry = entry.entry("custom", &base_url).unwrap();
+    assert_eq!(entry.error.as_ref().unwrap().message, message);
 }
 
 #[test]
@@ -1363,6 +1370,7 @@ fn a_router_stays_a_router_when_a_later_probe_is_inconclusive() {
     const TIMES_OUT: u32 = 1;
     const BUSY: u32 = 2;
     const NOT_FOUND: u32 = 3;
+    const REDIRECT: u32 = 4;
     let mode = Arc::new(AtomicU32::new(ANSWERS));
     let server_mode = mode.clone();
     let server = FakeServer::start(move |path| match path {
@@ -1374,6 +1382,7 @@ fn a_router_stays_a_router_when_a_later_probe_is_inconclusive() {
                 ok(litellm_groups())
             }
             BUSY => (503, None, "busy".into()),
+            REDIRECT => (302, Some("/moved".into()), String::new()),
             _ => (404, None, String::new()),
         },
         _ => (404, None, String::new()),
@@ -1396,12 +1405,39 @@ fn a_router_stays_a_router_when_a_later_probe_is_inconclusive() {
     refresh_with(&conn, &path, FAST).unwrap();
     assert!(load_from(&path).is_router(&key), "nor does a 503");
 
+    mode.store(REDIRECT, Ordering::SeqCst);
+    refresh_with(&conn, &path, FAST).unwrap();
+    assert!(
+        load_from(&path).is_router(&key),
+        "a redirect gives no answer"
+    );
+
     mode.store(NOT_FOUND, Ordering::SeqCst);
     refresh_with(&conn, &path, FAST).unwrap();
     assert!(
         !load_from(&path).is_router(&key),
         "a 404 is the server saying it isn't one"
     );
+}
+
+#[test]
+fn a_redirected_props_probe_keeps_the_last_known_window() {
+    let calls = AtomicU32::new(0);
+    let server = FakeServer::start(move |path| match path {
+        "/v1/models" => ok(json!({"data": [{"id": "m"}]})),
+        "/props" if calls.fetch_add(1, Ordering::SeqCst) == 0 => {
+            ok(json!({"default_generation_settings": {"n_ctx": 8192}}))
+        }
+        "/props" => (307, Some("/moved".into()), String::new()),
+        _ => (404, None, String::new()),
+    });
+    let path = temp_cache();
+    let conn = connection("custom", "custom", &format!("{}/v1", server.base_url), None);
+    for _ in 0..2 {
+        refresh_with(&conn, &path, FAST).unwrap();
+        assert_eq!(window_of(&path, &conn, "m"), Some(8192));
+    }
+    assert!(!server.seen().iter().any(|s| s.path == "/moved"));
 }
 
 #[test]
@@ -1501,7 +1537,7 @@ fn no_local_probe_follows_a_redirect_to_another_server() {
         let path = temp_cache();
         let base_url = format!("{}/v1", server.base_url);
         let conn = connection(preset, preset, &base_url, Some("sk-local-secret"));
-        refresh_with(&conn, &path, FAST).unwrap();
+        let result = refresh_with(&conn, &path, FAST);
         assert!(
             server.seen().iter().any(|s| s.path == away),
             "{preset}: {away} was asked"
@@ -1510,6 +1546,17 @@ fn no_local_probe_follows_a_redirect_to_another_server() {
             other.seen().is_empty(),
             "{preset}: a redirect from {away} took nothing to the other server"
         );
+        if matches!(away, "/api/tags" | "/api/v1/models") {
+            assert!(result.unwrap_err().to_string().contains("redirected"));
+            assert_eq!(server.seen().len(), 1);
+            continue;
+        }
+        if away == "/v1/model_group/info" {
+            // The preconfigured LiteLLM root is independent of the Location.
+            assert!(server.seen().iter().any(|s| s.path == "/model_group/info"));
+        }
+        // Optional metadata probes cannot invalidate a successful model list.
+        result.unwrap();
         let key = model_cache::server_key("openai_compatible", &base_url);
         assert_eq!(
             cached_ids(&load_from(&path), preset, &key),
@@ -1741,6 +1788,35 @@ fn ollama_running(running: Arc<Mutex<Option<Value>>>) -> FakeServer {
 }
 
 #[test]
+fn a_redirect_during_a_window_check_does_not_change_the_cache() {
+    for (preset, route) in [("ollama", "/api/ps"), ("lmstudio", "/api/v1/models")] {
+        let server = FakeServer::start(|_| (302, Some("/moved".into()), String::new()));
+        let path = temp_cache();
+        let conn = connection(preset, preset, &format!("{}/v1", server.base_url), None);
+        let key = model_cache::server_key(&conn.wire, &conn.base_url);
+        modify_at(&path, |cache| {
+            cache.record_success(
+                preset,
+                &key,
+                vec![ModelInfo {
+                    id: "m".into(),
+                    context_window: Some(8192),
+                    ..Default::default()
+                }],
+                5,
+            )
+        })
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let err = refresh_windows_at(&conn, &path).unwrap_err();
+        assert!(err.to_string().contains("redirected"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let paths: Vec<_> = server.seen().into_iter().map(|r| r.path).collect();
+        assert_eq!(paths, [route]);
+    }
+}
+
+#[test]
 fn ollamas_window_is_known_once_loaded_and_kept_while_it_cant_say() {
     let running = Arc::new(Mutex::new(Some(json!([]))));
     let server = ollama_running(running.clone());
@@ -1950,6 +2026,33 @@ fn go_catalog_does_not_retry_rejected_credentials_or_cache_partial_keys() {
     assert!(err.contains("401"));
     assert!(!err.contains("priva"));
     assert_eq!(server.seen().len(), 1);
+}
+
+/// #173 review: discovery never sends a secret header, but a server's error can still have
+/// one in it.
+#[test]
+fn a_secret_header_stays_out_of_discovery_errors_and_the_cache() {
+    let server = FakeServer::start(|_| (403, None, format!("{}team-sentinel", "a".repeat(195))));
+    let mut conn = connection("custom", "custom", &server.base_url, Some("key-sentinel"));
+    conn.headers = serde_json::from_value(json!({
+        "X-Team":{"secret":"team-sentinel","destination":server.base_url}
+    }))
+    .unwrap();
+    let path = temp_cache();
+    let url = Url::parse(&format!("{}/models", server.base_url)).unwrap();
+    let err = refresh_using(&conn, &path, || {
+        fetcher(&conn, &server.base_url, FAST)?
+            .get_json(&url)
+            .map(|_| Found::complete(Vec::new()))
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("403"), "{err}");
+    assert!(!err.contains("team"), "{err}");
+    let cached = std::fs::read_to_string(&path).unwrap();
+    assert!(cached.contains("403") && !cached.contains("team"));
+    let seen = server.seen();
+    assert!(!seen.is_empty() && seen.iter().all(|r| !r.headers.contains_key("x-team")));
 }
 
 #[test]

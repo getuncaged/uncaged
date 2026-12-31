@@ -1,163 +1,71 @@
 # AGENTS.md
 
-This file provides guidance when working with code in this repository.
+Uncaged is a terminal with a built-in coding agent, written in Rust. It is a fork of Warp without accounts or Warp's servers, so many names still say "warp" or "cloud". Check that code is still used before you build on it.
 
-## Development Commands
+## Before a Code Change
 
-### Build and Run
-- `cargo run` - Build and run Uncaged locally (the `uncaged` binary)
-- `./script/bundle app --channel oss --selfsign --debug --arch aarch64` - Bundle a local macOS debug app
-- `./script/prune-target` - Trim stale incremental caches, example binaries and duplicate rlibs from `target/` (`--dry-run` to preview)
+Only when you're about to change code for a PR, such as a fix or a feature. Skip this for questions, reviews and exploring the code.
 
-### Testing
-- `cargo nextest run --no-fail-fast --workspace` - Run tests with nextest
-- `cargo test --doc` - Run doc tests
-- `cargo test` - Run standard tests for individual packages
+- Read [How a Change Gets In](CONTRIBUTING.md#how-a-change-gets-in) in `CONTRIBUTING.md` and follow it. It starts with an issue.
+- If there is no issue yet, draft a short one and show the user its text before posting it.
+- Never open a public issue or PR for a security vulnerability that isn't public yet. Follow [`SECURITY.md`](SECURITY.md) instead.
 
-### Linting and Formatting
-- `./script/presubmit` - Run all presubmit checks (fmt, clippy, tests)
-- `./script/format` - Format code
-- `cargo clippy --workspace --all-targets --all-features --tests -- -D warnings` - Run clippy
-- `./script/run-clang-format.py -r --extensions 'c,h,cpp,m' ./crates/uncaged_ui/src/ ./app/src/` - Format C/C++/Obj-C code
-- `find . -name "*.wgsl" -exec wgslfmt --check {} +` - Check WGSL shader formatting
+## Where Things Are
 
-### Platform Setup
-- `./script/bootstrap` - Platform-specific setup (pass `-y` to skip the confirmation before steps that need root)
-- `./script/install_cargo_build_deps` - Install Cargo build dependencies
-- `./script/install_cargo_test_deps` - Install Cargo test dependencies
+- `app/`: the main crate, `uncaged`. The desktop binary starts in `app/src/bin/oss.rs`. `app/src/uncaged.rs` connects the app to the engine, and `app/src/settings_view/` is the Settings UI.
+- `crates/uncaged_engine/`: Agent Mode's engine, with the model providers, tools and saved connections. There is no hosted agent to fall back to.
+- `crates/uncaged_ui/` and `crates/uncaged_ui_core/`: WarpUI, the UI framework. The app owns all views and models, and code refers to them through handles such as `ViewHandle<T>`.
+- `crates/uncaged_features/`: feature flags.
+- `crates/persistence/`: SQLite through Diesel, with `migrations/` and `src/schema.rs`.
+- `crates/integration/`: tests that drive the whole app.
+- `specs/`: designs for larger changes. `specs/README.md` lists their status.
+- `.agents/skills/<name>/SKILL.md`: instructions for tests, feature flags, launch modals and button styling. Read the one that fits your task, even if your tool doesn't list it.
 
-## Architecture Overview
+"Drive" and `cloud_objects` store data locally.
 
-This is a Rust-based terminal emulator with a custom UI framework called **WarpUI**.
+## Rules That Prevent Bugs
 
-### Key Components
+- **Terminal model locks:** locking the same `TerminalModel` twice in one call stack freezes the app. Before adding `model.lock()`, check that no caller already holds the lock. Prefer passing the locked reference down. Keep the lock short, and don't call anything that might lock again while you hold it.
+- **Mouse state:** create each `MouseStateHandle` once, when the view is constructed, and clone it while rendering. An inline `MouseStateHandle::default()` in render code breaks mouse input.
+- **Matching:** avoid `_` in `match` where you can, so that the compiler points out new variants.
+- **Logging:** don't pass `Itertools::format` to logging macros. It works only once, and a logger may format a message twice. Use a `String`, such as `iter.join(", ")`.
+- **Settings:** a new setting that can be turned on or off also needs its Command Palette entries and the context flags they depend on.
+- **Feature flags:** check `FeatureFlag::X.is_enabled()` at runtime. Use `#[cfg(...)]` only where the code can't compile without it. Put the feature's UI and keybindings behind the same flag.
 
-**WarpUI Framework** (`ui/`):
-- Custom UI framework with Entity-Component-Handle pattern
-- Global `App` object owns all views/models (entities)
-- Views hold `ViewHandle<T>` references to other views
-- `AppContext` provides temporary access to handles during render/events
-- Elements describe visual layout (Flutter-inspired)
-- Actions system for event handling
-- MouseStateHandle must be created once during construction, and then referenced/cloned anywhere we're using mouse input to track mouse changes. Inline `MouseStateHandle::default()` while rendering will cause no mouse interactions to work.
+## Style
 
-**Main App** (`app/`):
-- Terminal emulation and shell management (`terminal/`)
-- AI integration including Agent Mode (`ai/`)
-- Cloud synchronization and Drive features (`drive/`)
-- Authentication and user management (`auth/`)
-- Settings and preferences (`settings/`)
-- Workspace and session management (`workspace/`)
-
-**Core Libraries**:
-- `crates/uncaged_core/` - Core utilities and platform abstractions
-- `crates/editor/` - Text editing functionality
-- `crates/uncaged_ui/` and `crates/uncaged_ui_core/` - Custom UI framework
-- `crates/ipc/` - Inter-process communication
-
-### Key Architectural Patterns
-
-1. **Entity-Handle System**: Views reference other views via handles, not direct ownership
-2. **Modular Structure**: Workspace contains multiple workspace configurations, each with terminals, notebooks, etc.
-3. **Cross-Platform**: Native implementations for macOS, Windows, Linux, plus WASM target
-4. **AI Integration**: Built-in AI assistant with context awareness and codebase indexing
-5. **Cloud Sync**: Objects can be synchronized across devices via Warp Drive
-
-### Development Guidelines
-
-**Workspace Structure**:
-- This is a Cargo workspace with 60+ member crates
-- Main binary is in `app/`, UI framework in `crates/uncaged_ui/`
-- Platform-specific code is conditionally compiled
-- Integration tests are in `crates/integration/`
-
-**Coding Style Preferences**:
-- Avoid unnecessary type annotations, especially in closure params.
-- Avoid using too many Rust path qualifiers and use imports for concision. Place import statements at the top of the file as per convention.
-  An exception to this is inside cfg-guarded code branches. In those cases, you can either embed the import into the relevant scope or just use an absolute path for one-offs.
-- If a function takes a context parameter (`AppContext`, `ViewContext`, or `ModelContext`), it should be named `ctx` and go last. The one exception is for
-  functions that take a closure parameter, in which case the closure should be last.
-- Always remove unused parameters completely rather than prefixing them with `_`. Update the function signature and all call sites accordingly.
-- Prefer inline format arguments in macros like `println!`, `eprintln!`, and `format!` (for example, `eprintln!("{message}")` instead of `eprintln!("{}", message)`) to satisfy Clippy's `uninlined_format_args` lint.
-- Do not pass `Itertools::format` results directly to logging macros (`log::*`, `safe_*`, etc.). `Itertools::format` produces a single-use formatter, while logging implementations may format a message more than once. Use a reusable `String` such as `iter.join(", ")` for logging arguments instead. Direct use in `format!` or `write!` is fine.
-- Do not remove existing comments when making unrelated changes. Only remove or modify a comment if the logic it describes has changed.
-- When adding a toggleable setting, also add the matching Command Palette enable/disable entry and any required context flags so the setting is discoverable outside Settings.
-
-**Terminal Model Locking**:
-- Be extremely careful when calling `model.lock()` on the terminal model (`TerminalModel`). Acquiring multiple locks on the same model from different call sites can cause a deadlock, resulting in a UI freeze (beach ball on macOS).
-- Before adding a new `model.lock()` call, verify that no caller in the current call stack already holds the lock.
-- Prefer passing already-locked model references down the call stack rather than acquiring new locks.
-- If you must lock the model, keep the lock scope as short as possible and avoid calling other functions that might also attempt to lock.
-
-**Testing**:
-- Use `cargo nextest` for parallel test execution
-- Integration tests use custom framework in `integration/`
-- Tests should be run via presubmit script before submitting
-- Unit tests should be placed in separate files using the naming convention `${filename}_tests.rs` or `mod_test.rs`
-- Test files should be included at the end of their corresponding module with:
+- Put imports at the top of the file instead of using long paths. Inside `#[cfg]` code, a local import or a full path is fine.
+- Leave out type annotations that aren't needed, especially on closure parameters.
+- Name context parameters (`AppContext`, `ViewContext`, `ModelContext`) `ctx` and put them last, or just before a closure parameter.
+- Remove unused parameters and update the callers. Don't prefix them with `_`, unless a trait or callback fixes the signature.
+- Use inline format arguments: `format!("{message}")`.
+- Keep existing comments unless the logic they describe changes.
+- Put unit tests in their own file, `<file>_tests.rs` or `mod_test.rs`, and include it at the end of the module:
   ```rust
   #[cfg(test)]
-  #[path = "filename_tests.rs"]  // or "mod_test.rs"
+  #[path = "<file>_tests.rs"]
   mod tests;
   ```
 
-**Pull Request Workflow**:
-- **ALWAYS** run `./script/format` and `cargo clippy` (the versions specified in ./script/presubmit) before opening a PR or pushing updates to an existing PR branch
-- Those commands must pass completely before creating or updating a pull request
-- Specifically, ensure `./script/format` and `cargo clippy` checks pass
-- If they fail, fix all issues before proceeding with the PR
-- Do not create public pull requests or public issues that disclose a non-public security vulnerability. Refer users to `SECURITY.md` for the proper disclosure methods instead.
-- This applies to:
-  - Opening new pull requests
-  - Pushing new commits to existing PR branches
-  - Any branch updates that will be reviewed
- - When opening PRs, use the PR template at `.github/pull_request_template.md`
- - Add changelog entries when appropriate using the format at the bottom of the PR template. Use the following prefixes (without the `{{}}` brackets):
-   - `CHANGELOG-NEW-FEATURE:` for new, relatively sizable features (use sparingly - these may get marketing/docs)
-   - `CHANGELOG-IMPROVEMENT:` for new functionality of existing features
-   - `CHANGELOG-BUG-FIX:` for fixes related to known bugs or regressions
-   - `CHANGELOG-IMAGE:` for GCP-hosted image URLs
-   - Leave changelog lines blank or remove them if no changelog entry is needed
+## Commands
 
-**Database**:
-- Uses Diesel ORM with SQLite
-- Migrations in `crates/persistence/migrations/`
-- Schema defined in `crates/persistence/src/schema.rs`
-
-### Feature Flags
-
-Warp uses compile-time feature flags with a small runtime plumbing layer.
-
-How to add a feature flag:
-- Add a new variant to `uncaged_core/src/features.rs` in the `FeatureFlag` enum
-- (Optional) Enable it by default for dogfood builds by listing it in `DOGFOOD_FLAGS`
-- Gate code paths with `FeatureFlag::YourFlag.is_enabled()`
-- For preview or release rollout, add to `PREVIEW_FLAGS` or `RELEASE_FLAGS` respectively (as appropriate)
-
-Best practices:
-- **Prefer runtime checks over cfg directives**: Prefer `FeatureFlag::YourFlag.is_enabled()` over `#[cfg(...)]` compile-time directives so flags can be toggled without recompilation and are easier to clean up later. Use `#[cfg(...)]` only when the code cannot compile without them (for example, platform-specific code or dependencies that do not exist when the feature is disabled).
-- Keep flags high-level and product-focused rather than per-call-site
-- Remove the flag and dead branches after launch has stabilized
-- For UI sections that expose a new feature, hide the UI behind the same flag
-
-Example:
-```rust
-#[derive(Sequence)]
-pub enum FeatureFlag {
-    YourNewFeature,
-}
-
-// Default-on for dogfood builds
-pub const DOGFOOD_FLAGS: &[FeatureFlag] = &[
-    FeatureFlag::YourNewFeature,
-];
-
-// Use in code
-if FeatureFlag::YourNewFeature.is_enabled() {
-    // gated behavior
-}
+```bash
+./script/run                                    # build and run the app
+cargo nextest run -p uncaged_engine <name>      # engine tests whose name contains <name>
+cargo nextest run -p uncaged --lib <name>       # app tests
+./script/format                                 # format the code
+cargo clippy --workspace --exclude uncaged_completer --all-targets --tests -- -D warnings
+cargo clippy -p uncaged_completer --all-targets --tests -- -D warnings
+./script/presubmit                              # check formatting, run Clippy and the tests
 ```
 
-### Exhaustive Matching
+- Use `cargo nextest`, which runs each test in its own process. App tests share settings, so they can fail under plain `cargo test`.
+- Name the package with `-p`. Without it or `--workspace`, Cargo skips the engine and the integration tests.
+- A debug build has its own settings and history, but shares model connections with the installed app. See [Development Setup](CONTRIBUTING.md#development-setup).
 
-When adding/editing match statements, avoid using the wildcard _ when at all possible. Exhaustive matching is helpful for ensuring that all variants are handled, especially when adding new variants to enums in the future.
+## Before You Push
+
+- `./script/format` and both Clippy commands must pass before you open a PR or push to one. Also run the tests for the code you changed.
+- `./script/presubmit` is recommended on macOS and Linux. On Windows its integration tests fail. See [Checks](CONTRIBUTING.md#checks).
+- If a check can't run on your machine, say so in the PR.
+- Follow `.github/pull_request_template.md`, including its changelog lines.

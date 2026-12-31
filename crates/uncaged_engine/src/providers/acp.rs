@@ -93,13 +93,7 @@ static USER_PATH: LazyLock<Option<String>> = LazyLock::new(|| {
         return None;
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
-    // A Unix login-shell PATH probe; Windows has no login shell to ask, so the console-window
-    // flash the lint guards against doesn't arise here.
-    #[allow(clippy::disallowed_types)]
-    let out = std::process::Command::new(shell)
-        .args(["-lic", "printf '__UNCAGED_PATH__%s__END__' \"$PATH\""])
-        .output()
-        .ok()?;
+    let out = path_probe(&shell).output().ok()?;
     let s = String::from_utf8_lossy(&out.stdout);
     let path = s
         .split("__UNCAGED_PATH__")
@@ -109,6 +103,34 @@ static USER_PATH: LazyLock<Option<String>> = LazyLock::new(|| {
         .trim();
     (!path.is_empty()).then(|| path.to_string())
 });
+
+// This PATH probe uses a Unix login shell. Windows has no login shell to ask,
+// so the console-window flash the lint guards against doesn't arise here.
+#[allow(clippy::disallowed_types)]
+fn path_probe(shell: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(shell);
+    cmd.env_remove("UNCAGED_API_KEY")
+        .args(["-lic", r#"printf '__UNCAGED_PATH__%s__END__' "$PATH""#]);
+    cmd
+}
+
+fn agent_command(program: &str, args: &[String], path: Option<&str>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        // The CLI uses its own credentials. Claude Code also refuses to launch
+        // "inside another Claude Code session" when these markers are present.
+        .env_remove("UNCAGED_API_KEY")
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_SSE_PORT");
+    if let Some(path) = path {
+        cmd.env("PATH", path);
+    }
+    cmd
+}
 
 /// Resolve a bare program name (e.g. `claude-code-acp`) to an absolute path using
 /// the user's real PATH, so spawning works regardless of the app's own PATH. An
@@ -246,21 +268,7 @@ impl AcpProvider {
         // Resolve against the user's real PATH and hand the child that PATH too,
         // so both the CLI and anything IT spawns (node, etc.) are findable.
         let resolved = resolve_program(program);
-        let mut cmd = Command::new(&resolved);
-        cmd.args(args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            // Claude Code refuses to launch "inside another Claude Code session";
-            // clear the markers so the CLI still starts even if Uncaged itself was
-            // launched from a Claude Code terminal. A Finder-launched app won't have
-            // these set anyway, so this is just belt-and-braces.
-            .env_remove("CLAUDECODE")
-            .env_remove("CLAUDE_CODE_SSE_PORT");
-        if let Some(path) = USER_PATH.as_deref() {
-            cmd.env("PATH", path);
-        }
+        let mut cmd = agent_command(&resolved, args, USER_PATH.as_deref());
         // Run the agent where the user is working, so its own tools (and its project
         // settings) see the same files the terminal does.
         if let Some(directory) = working_directory.as_deref() {

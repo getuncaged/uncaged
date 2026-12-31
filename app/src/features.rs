@@ -13,7 +13,7 @@ pub fn init_feature_flags() {
 }
 
 /// Returns all feature flags which should be enabled in the current channel.
-fn enabled_features() -> HashSet<FeatureFlag> {
+pub(crate) fn enabled_features() -> HashSet<FeatureFlag> {
     // Enable features overridden for the given channel.
     let mut flags = ChannelState::additional_features();
 
@@ -22,7 +22,20 @@ fn enabled_features() -> HashSet<FeatureFlag> {
         flags.extend(RELEASE_FLAGS);
     }
 
-    flags.extend([
+    flags.extend(cargo_feature_flags());
+    flags
+}
+
+/// Returns the feature flags a release build turns on, whatever kind of build this is.
+pub fn release_build_flags() -> HashSet<FeatureFlag> {
+    let mut flags = cargo_feature_flags();
+    flags.extend(RELEASE_FLAGS);
+    flags
+}
+
+/// Returns the feature flags turned on by this build's Cargo features.
+fn cargo_feature_flags() -> HashSet<FeatureFlag> {
+    HashSet::from([
         #[cfg(feature = "autoupdate")]
         FeatureFlag::Autoupdate,
         #[cfg(feature = "runtime_feature_flags")]
@@ -368,7 +381,5 @@ fn enabled_features() -> HashSet<FeatureFlag> {
         FeatureFlag::CustomModelRouters,
         #[cfg(feature = "supergrok")]
         FeatureFlag::SuperGrok,
-    ]);
-
-    flags
+    ])
 }

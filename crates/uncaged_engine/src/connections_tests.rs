@@ -801,6 +801,7 @@ fn fields(
         effort_levels: Vec::new(),
         model_limits: Default::default(),
         max_tokens: None,
+        headers: None,
     }
 }
 
@@ -1628,6 +1629,66 @@ fn session_headers_survive_seeding_and_guard_standalone_config_edits() {
         connections::reproject_if_active(&conn.id).unwrap();
         assert_eq!(std::fs::read_to_string(&engine).unwrap(), edit);
     }
+}
+
+/// #173: the editor's headers are saved with the connection, reach `engine.json`, and a
+/// rejected edit says which row is wrong and changes nothing.
+#[test]
+fn edited_headers_are_saved_and_projected_and_a_rejected_edit_changes_nothing() {
+    use crate::headers::{HeaderEdit, HeaderEditValue, HeaderEdits, HeaderError, HeaderField};
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let base = "https://example.org/v1";
+    let secret = |name: &str, value: &str| HeaderEdit {
+        name: name.into(),
+        value: HeaderEditValue::Secret(value.into()),
+    };
+    let save = |id: Option<&str>, url: &str, headers| {
+        let fields = connections::ConnectionFields {
+            headers,
+            ..custom_fields("Gateway", url, "")
+        };
+        match id {
+            Some(id) => connections::update(id, fields).map(|_| id.to_string()),
+            None => connections::add_configured("custom", fields).map(|added| added.id),
+        }
+    };
+    let new = |rows| {
+        Some(HeaderEdits {
+            before: Vec::new(),
+            rows,
+        })
+    };
+    // Nothing is added when a header is wrong.
+    let error = save(None, base, new(vec![secret("Host", "sentinel")])).unwrap_err();
+    let error = error.downcast_ref::<HeaderError>().unwrap();
+    assert_eq!((error.row, error.field), (Some(0), HeaderField::Name));
+    assert!(connections::load().connections.is_empty());
+
+    let id = save(None, base, new(vec![secret("X-Team", "sentinel")])).unwrap();
+    let files = || {
+        ["connections.json", "engine.json"]
+            .map(|file| std::fs::read_to_string(dir.join(file)).unwrap())
+    };
+    let saved = files();
+    for file in &saved {
+        let value: serde_json::Value = serde_json::from_str(file).unwrap();
+        let headers = value
+            .pointer("/provider/headers")
+            .or_else(|| value.pointer("/connections/0/headers"))
+            .unwrap();
+        assert_eq!(
+            headers,
+            &serde_json::json!({"X-Team":{"secret":"sentinel","destination":base}})
+        );
+    }
+    // Saving other fields keeps them. The same host at another path needs the secret again.
+    save(Some(&id), base, None).unwrap();
+    assert_eq!(files(), saved);
+    let error = save(Some(&id), "https://example.org/v2", None).unwrap_err();
+    let error = error.downcast_ref::<HeaderError>().unwrap();
+    assert_eq!((error.row, error.field), (Some(0), HeaderField::Value));
+    assert_eq!(files(), saved);
 }
 
 #[test]

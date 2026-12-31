@@ -1,102 +1,59 @@
 ---
 name: add-feature-flag
-description: Add a new feature flag to gate code changes in the Warp codebase.
+description: Add a new feature flag to Uncaged and put a feature, its UI and its keybindings behind it. To turn an existing flag on for users, use promote-feature.
 ---
 
-# add-feature-flag
+# Add a feature flag
 
-Add a new feature flag to gate code changes in the Warp codebase.
-
-## Overview
-
-Feature flags in Warp are compile-time flags that allow features to be selectively enabled for different channels (e.g.: Dev, Stable). They use a small runtime plumbing layer that checks if a flag is enabled.
+A flag is a `FeatureFlag` variant that code checks at runtime. A Cargo feature with a matching name decides whether a build turns it on.
 
 ## Steps
 
-### 1. Add to Cargo.toml
-Add the feature to `app/Cargo.toml` under the `[features]` section, but **NOT** under the `default` nested stanza:
+1. Add the variant, with a comment that says what it does, to `FeatureFlag` in `crates/uncaged_features/src/lib.rs`:
 
-```toml
-[features]
-your_feature_name = []
-```
+   ```rust
+   /// Shows the example panel.
+   YourFeature,
+   ```
 
-### 2. Add to FeatureFlag enum
-Add a new variant to the `FeatureFlag` enum in `uncaged_core/src/features.rs`:
+2. Add the Cargo feature to `[features]` in `app/Cargo.toml`. Leave it out of `default`, so that it starts off:
 
-```rust
-#[derive(Sequence)]
-pub enum FeatureFlag {
-    YourFeatureName,
-}
-```
+   ```toml
+   your_feature = []
+   ```
 
-### 3. Add conditional compilation directive
-Add the feature to `app/src/lib.rs` with a corresponding `#[cfg(feature = "...")]` attribute to ensure it's only included when enabled:
+3. Connect the two in `enabled_features()` in `app/src/features.rs`:
 
-```rust
-#[cfg(feature = "your_feature_name")]
-YourFeatureName,
-```
+   ```rust
+   #[cfg(feature = "your_feature")]
+   FeatureFlag::YourFeature,
+   ```
 
-### 4. Gate code with runtime checks
-In your code, use the runtime check to conditionally execute feature-gated code:
+4. Check the flag where the feature starts, including its UI:
 
-```rust
-if FeatureFlag::YourFeatureName.is_enabled() {
-    // feature-gated behavior
-}
-```
+   ```rust
+   if FeatureFlag::YourFeature.is_enabled() {
+       // new behavior
+   }
+   ```
 
-### 5. (Optional) Enable for dogfood builds
-To enable the feature by default for Dev/dogfood builds, add it to the `DOGFOOD_FLAGS` array in `features.rs`:
+5. Put its keybindings behind the flag too. Otherwise they show up in the keyboard settings while the feature is off. Pick a shortcut that isn't taken on any platform (`cmdorctrl` is Cmd on macOS and Ctrl elsewhere). An invalid one crashes the app at startup:
 
-```rust
-pub const DOGFOOD_FLAGS: &[FeatureFlag] = &[
-    FeatureFlag::YourFeatureName,
-];
-```
+   ```rust
+   EditableBinding::new("action:name", "Description", YourAction::Variant)
+       .with_enabled(|| FeatureFlag::YourFeature.is_enabled())
+       .with_key_binding("cmdorctrl-shift-f8")
+   ```
 
-### 6. Running with feature flags
-To test locally with the feature enabled:
+6. Test it both on and off. In a unit test, `let _flag = FeatureFlag::YourFeature.override_enabled(true);` sets it for the current thread until `_flag` is dropped. Outside the app crate, this needs the `test-util` feature of `uncaged_features` or `uncaged_core` as a dev-dependency.
 
-```bash
-cargo run --features your_feature_name
+To run the app with it on: `./script/run --features your_feature`.
 
-# Multiple features:
-cargo run --features your_feature_name,another_feature
-```
+## Good to know
 
-## Keybindings with Feature Flags
-
-If adding an `EditableBinding` or `FixedBinding` that's part of a gated feature, include an enabled predicate that checks the feature flag. This prevents the keybinding from appearing in keyboard settings when the feature is disabled.
-
-Example:
-```rust
-EditableBinding::new(
-    "action:name",
-    "Action description",
-    YourAction::Variant
-)
-.with_enabled(|| FeatureFlag::YourFeatureName.is_enabled())
-.with_key_binding("cmdorctrl-key")
-```
-
-## Rolling Out to Stable
-
-When ready to enable the feature for all Warp Stable users, add it to the `default` array in `app/Cargo.toml`:
-
-```toml
-[features]
-default = [
-    "your_feature_name",
-    # other default features...
-]
-```
-
-## Best Practices
-
-- **Prefer runtime checks over cfg directives**: Use `FeatureFlag::YourFeatureName.is_enabled()` instead of `#[cfg(...)]` when possible, so flags can be toggled without recompilation and are easier to clean up later
-- Use `#[cfg(...)]` only when code cannot compile without the flag (e.g., platform-specific code or missing dependencies)
-- Keep flags high-level and product-focused rather than per-call-site
-- Remove flags and dead branches after launch has stabilized
+- `DOGFOOD_FLAGS`, `PREVIEW_FLAGS` and `LOCAL_FLAGS` are left over from Warp. Adding a flag there doesn't turn it on in the app.
+- If a public setting only makes sense with the feature, add `feature_flag: FeatureFlag::YourFeature` to it. The settings schema then leaves it out until release builds turn the flag on.
+- Debug builds also turn on `DEBUG_FLAGS`. Builds with the Cargo feature `release_bundle`, which `script/*/bundle` adds, turn on `RELEASE_FLAGS`.
+- Only flags in `RUNTIME_FEATURE_FLAGS` can be switched from the menu of a debug build.
+- Use one flag for the whole feature, not one per place in the code.
+- Use `#[cfg(feature = "...")]` around code only if it can't compile without the feature.
