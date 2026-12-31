@@ -42,6 +42,11 @@ pub struct ExecutionProfileView {
 
 impl ExecutionProfileView {
     pub fn new(profile_id: ClientProfileId, ctx: &mut ViewContext<Self>) -> Self {
+        let _ = ctx.spawn_stream_local(
+            crate::uncaged::watch_connections(),
+            |_, (), ctx| ctx.notify(),
+            |_, _| {},
+        );
         ctx.subscribe_to_model(&AIExecutionProfilesModel::handle(ctx), |me, _, event, ctx| {
             if matches!(event, AIExecutionProfilesModelEvent::ProfileUpdated(profile_id) if *profile_id == me.profile_id) {
                 ctx.notify();
@@ -150,24 +155,36 @@ impl View for ExecutionProfileView {
                         .with_margin_bottom(8.)
                         .finish(),
                     );
-                    model_flex.add_child(with_standard_vertical_margin(
-                        render_model_line_with_icon(
-                            Icon::Lightning,
-                            "Base model:",
-                            base_model,
-                            appearance,
-                            is_any_ai_enabled,
-                        ),
-                    ));
-                    model_flex.add_child(with_standard_vertical_margin(
-                        render_model_line_with_icon(
-                            Icon::Terminal,
-                            "Full terminal use:",
-                            cli_agent_model,
-                            appearance,
-                            is_any_ai_enabled,
-                        ),
-                    ));
+                    if let Some(model) = crate::uncaged::active_profile_model() {
+                        model_flex.add_child(with_standard_vertical_margin(
+                            render_model_line_with_icon(
+                                Icon::Lightning,
+                                "Active model:",
+                                model,
+                                appearance,
+                                is_any_ai_enabled,
+                            ),
+                        ));
+                    } else {
+                        model_flex.add_child(with_standard_vertical_margin(
+                            render_model_line_with_icon(
+                                Icon::Lightning,
+                                "Base model:",
+                                base_model,
+                                appearance,
+                                is_any_ai_enabled,
+                            ),
+                        ));
+                        model_flex.add_child(with_standard_vertical_margin(
+                            render_model_line_with_icon(
+                                Icon::Terminal,
+                                "Full terminal use:",
+                                cli_agent_model,
+                                appearance,
+                                is_any_ai_enabled,
+                            ),
+                        ));
+                    }
                     Container::new(model_flex.finish())
                         .with_margin_top(16.)
                         .with_margin_bottom(8.)
@@ -580,13 +597,17 @@ fn render_model_line_with_icon(
                 .finish(),
             )
             .with_child(
-                Text::new(model_name, appearance.ui_font_family(), 12.)
-                    .with_color(if is_ai_enabled {
-                        appearance.theme().active_ui_text_color().into()
-                    } else {
-                        appearance.theme().disabled_ui_text_color().into()
-                    })
-                    .finish(),
+                Shrinkable::new(
+                    1.,
+                    Text::new(model_name, appearance.ui_font_family(), 12.)
+                        .with_color(if is_ai_enabled {
+                            appearance.theme().active_ui_text_color().into()
+                        } else {
+                            appearance.theme().disabled_ui_text_color().into()
+                        })
+                        .finish(),
+                )
+                .finish(),
             )
             .finish(),
     )

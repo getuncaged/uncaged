@@ -8,32 +8,34 @@ description: Run Warp integration tests with screenshot and video capture, inclu
 Use this skill when working with Warp's integration test recording pipeline on this branch.
 
 The relevant implementation lives in:
-- `integration/src/bin/integration.rs`
-- `integration/src/test/video_recording.rs`
-- `integration/tests/integration/ui_tests.rs`
-- `ui/src/integration/driver.rs`
-- `ui/src/integration/step.rs`
-- `ui/src/integration/video_recorder.rs`
-- `ui/src/integration/artifacts.rs`
-- `ui/src/integration/overlay.rs`
+- `crates/integration/src/bin/integration.rs`
+- `crates/integration/src/test/video_recording.rs`
+- `crates/integration/tests/integration/ui_tests.rs`
+- `crates/uncaged_ui_core/src/integration/driver.rs`
+- `crates/uncaged_ui_core/src/integration/step.rs`
+- `crates/uncaged_ui_core/src/integration/video_recorder.rs`
+- `crates/uncaged_ui_core/src/integration/artifacts.rs`
+- `crates/uncaged_ui_core/src/integration/overlay.rs`
 
 ## Command to invoke a test
+
+Before a direct run with `cargo run`, unset your `UNCAGED_*` variables. See "Run them" in `.agents/skills/warp-integration-test/SKILL.md`.
 
 For a single manually-invoked recording test, prefer the integration binary:
 
 ```bash
-WARPUI_USE_REAL_DISPLAY_IN_INTEGRATION_TESTS=1 \
+WARP_INTEGRATION=1 WARPUI_USE_REAL_DISPLAY_IN_INTEGRATION_TESTS=1 \
 cargo run -p integration --bin integration -- test_video_recording
 ```
 
-That is the command shown by the sample test in `integration/src/test/video_recording.rs`.
+That is the command shown by the sample test in `crates/integration/src/test/video_recording.rs`.
 
 If you want the driver to auto-record a test or set of tests, add `WARP_INTEGRATION_TEST_VIDEO`:
 
 ```bash
-WARPUI_USE_REAL_DISPLAY_IN_INTEGRATION_TESTS=1 \
-WARP_INTEGRATION_TEST_VIDEO=test_video_recording \
-cargo run -p integration --bin integration -- test_video_recording
+WARP_INTEGRATION=1 WARPUI_USE_REAL_DISPLAY_IN_INTEGRATION_TESTS=1 \
+WARP_INTEGRATION_TEST_VIDEO=test_foo \
+cargo run -p integration --bin integration -- test_foo
 ```
 
 For broader integration test runs, the same env vars work with the normal test runner:
@@ -52,7 +54,7 @@ cargo nextest run --no-fail-fast --workspace test_foo
 - Without a real display, expect recording workflows to be incomplete or unusable.
 
 ### `WARP_INTEGRATION_TEST_VIDEO`
-This is the main env var that controls driver-managed video recording in `ui/src/integration/driver.rs`.
+This is the main env var that controls driver-managed video recording in `crates/uncaged_ui_core/src/integration/driver.rs`.
 
 Behavior:
 - Unset or empty: auto-recording is disabled.
@@ -76,7 +78,7 @@ Important nuance:
 - Use the env var when you want whole-test recording without changing the test code.
 
 ### `WARP_INTEGRATION_TEST_ARTIFACTS_DIR`
-This controls the root artifact directory used by `TestArtifacts` in `ui/src/integration/artifacts.rs`.
+This controls the root artifact directory used by `TestArtifacts` in `crates/uncaged_ui_core/src/integration/artifacts.rs`.
 
 If unset, artifacts go under:
 
@@ -93,7 +95,7 @@ Each run gets a timestamped directory:
 This is the main directory to inspect for screenshots, logs, and the final `recording.mp4`.
 
 ### `WARP_INTEGRATION_TEST_VIDEO_DIR`
-This env var exists in `ui/src/integration/video_recorder.rs` as the lower-level recorder output root helper, defaulting to:
+This env var exists in `crates/uncaged_ui_core/src/integration/video_recorder.rs` as the lower-level recorder output root helper, defaulting to:
 
 ```text
 $TMPDIR/warp_integration_video_captures
@@ -120,7 +122,7 @@ This starts recording at the beginning of matching tests and writes the video wh
 
 There is no separate overlay env var on this branch.
 
-Overlay annotations are produced from the input events the test dispatches while recording is active. The overlay pipeline is implemented in `ui/src/integration/overlay.rs`, and the event capture hooks live in `ui/src/integration/step.rs`.
+Overlay annotations are produced from the input events the test dispatches while recording is active. The overlay pipeline is implemented in `crates/uncaged_ui_core/src/integration/overlay.rs`, and the event capture hooks live in `crates/uncaged_ui_core/src/integration/step.rs`.
 
 To get useful overlays in the final video, drive the test with APIs that emit mouse and keyboard events, such as:
 - `with_event(...)`
@@ -237,24 +239,18 @@ When summarizing results for the user, include the exact artifact directory path
 The sample manual test is `test_video_recording`.
 
 It is:
-- registered in `integration/src/bin/integration.rs`
-- listed in `integration/tests/integration/ui_tests.rs`
-- implemented in `integration/src/test/video_recording.rs`
+- registered in `crates/integration/src/bin/integration.rs`
+- listed in `crates/integration/tests/integration/ui_tests.rs`
+- implemented in `crates/integration/src/test/video_recording.rs`
 
 Run it with:
 
 ```bash
-WARPUI_USE_REAL_DISPLAY_IN_INTEGRATION_TESTS=1 \
+WARP_INTEGRATION=1 WARPUI_USE_REAL_DISPLAY_IN_INTEGRATION_TESTS=1 \
 cargo run -p integration --bin integration -- test_video_recording
 ```
 
-If you want full-test auto-recording from the environment as well, use:
-
-```bash
-WARPUI_USE_REAL_DISPLAY_IN_INTEGRATION_TESTS=1 \
-WARP_INTEGRATION_TEST_VIDEO=test_video_recording \
-cargo run -p integration --bin integration -- test_video_recording
-```
+This test starts and stops its own recording, so `WARP_INTEGRATION_TEST_VIDEO` doesn't give you a recording of the whole test. Use that variable for tests that don't call `with_start_recording()` and `with_stop_recording()`.
 
 ## Working pattern for agents
 

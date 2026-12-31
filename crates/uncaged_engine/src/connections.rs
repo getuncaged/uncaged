@@ -21,6 +21,7 @@ use crate::catalog::{Preset, Wire};
 use crate::config::{AcpEffort, ProviderConfig, UncagedConfig};
 use crate::effort::{Control, EffortInputs, EffortState, ModelControls, RequestEffort, Subject};
 use crate::effort_style::EffortStyle;
+use crate::headers::HeaderEdits;
 use crate::limits::{Limit, LimitSource, ModelLimits, TokenLimits};
 use crate::model_cache::{DiscoveredEffort, ModelCache};
 use crate::{acp_config, catalog, config, effort, effort_style, limits, model_cache};
@@ -611,6 +612,9 @@ pub struct ConnectionFields {
     /// The output limit of every model without its own. `None` keeps the
     /// connection's (ignored for CLI agents too).
     pub max_tokens: Option<u32>,
+    /// The changes to the extra request headers. `None` keeps them (ignored for
+    /// connections that aren't OpenAI-compatible, which have none).
+    pub headers: Option<HeaderEdits>,
 }
 
 /// What [`add_configured`] did.
@@ -734,6 +738,11 @@ fn apply_fields(conn: &mut Connection, fields: ConnectionFields) -> anyhow::Resu
         }
         conn.api_key = None;
         outcome.key_cleared = true;
+    }
+    if conn.wire == "openai_compatible" {
+        conn.headers = conn
+            .headers
+            .edited(fields.headers.as_ref(), &conn.base_url, &base_url)?;
     }
     conn.base_url = base_url;
     match fields.api_key {

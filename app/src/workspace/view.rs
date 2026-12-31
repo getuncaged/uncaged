@@ -8648,10 +8648,10 @@ impl Workspace {
     /// into `PersistedWorkspace` and notifies the modal's repo picker at `param_index`.
     /// Back up portable settings + workflows: pick a destination folder, then
     /// write a timestamped archive into it (secrets excluded) and reveal it in
-    /// Finder. The generic "Back up settings" action from the settings footer.
+    /// the system file manager.
     fn back_up_settings(&mut self, ctx: &mut ViewContext<Self>) {
         ctx.open_file_picker(
-            move |result, _ctx| {
+            move |result, ctx| {
                 let Ok(paths) = result else { return };
                 let Some(dir) = paths.into_iter().next() else {
                     return;
@@ -8660,7 +8660,7 @@ impl Workspace {
                 match crate::settings_backup::export_to_dir(&dest) {
                     Ok(archive) => {
                         log::info!("settings backed up to {}", archive.display());
-                        crate::settings_backup::reveal(&archive);
+                        ctx.open_file_path_in_explorer(&archive);
                     }
                     Err(e) => log::error!("settings backup failed: {e:#}"),
                 }
@@ -19242,7 +19242,7 @@ impl TypedActionView for Workspace {
             }
             OpenConfigFile { path } => {
                 if path.is_dir() {
-                    crate::settings_backup::reveal(path);
+                    ctx.open_file_path_in_explorer(path);
                 } else {
                     self.add_tab_for_code_file(path.clone(), None, ctx);
                 }

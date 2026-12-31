@@ -1,101 +1,28 @@
 ---
 name: promote-feature
-description: Promote a feature-flagged feature to Dogfood, Preview, or Stable in the Warp codebase. Use when a feature behind a FeatureFlag is ready to roll out to a broader audience, including wiring up the compile-time/runtime bridge and deferring flag cleanup safely.
+description: Turn an existing Uncaged feature flag on for all users, in a way that is easy to undo. To delete a flag that has been on for a while, use remove-feature-flag.
 ---
 
-# promote-feature
+# Turn a feature on for everyone
 
-Guides the staged promotion of a gated `FeatureFlag` variant to Dogfood, Preview, or Stable, and schedules the follow-up cleanup.
+Uncaged has one channel, so a feature is either off by default or on for everyone. Warp's Dogfood and Preview stages don't exist here.
 
-## Overview
+## Steps
 
-Feature flags have two interacting layers:
-- **Runtime** (`uncaged_core/src/features.rs`): `DOGFOOD_FLAGS`, `PREVIEW_FLAGS`, `RELEASE_FLAGS` — enabled per-channel at startup.
-- **Compile-time** (`app/Cargo.toml` + `app/src/lib.rs`): Cargo features in `[features]`. The `default = [...]` array enables a feature for all builds. `enabled_features()` in `app/src/lib.rs` bridges each Cargo feature to its `FeatureFlag` variant via `#[cfg(feature = "...")]`.
+1. Find how the flag is wired today:
 
-**Do not remove the flag immediately after promoting to Stable.** Keep it for at least 1–2 release cycles so a rollback is a one-line PR (remove the entry from `default`). Use the `remove-feature-flag` skill for the cleanup step later.
+   ```bash
+   rg -n "YourFeature|your_feature" app crates script .github
+   ```
 
-## Promote to Dogfood
+   It needs a Cargo feature in `app/Cargo.toml` and an entry in `enabled_features()` in `app/src/features.rs`. `add-feature-flag` shows both. Add only what's missing. A duplicate entry does nothing.
 
-Add the flag to `DOGFOOD_FLAGS` in `uncaged_core/src/features.rs`:
+2. Add the Cargo feature to `default` in `app/Cargo.toml`. Prefer this to `RELEASE_FLAGS`, which only applies to builds made with the `release_bundle` Cargo feature, so `./script/run` wouldn't have the feature.
 
-```rust
-pub const DOGFOOD_FLAGS: &[FeatureFlag] = &[
-    // ...
-    FeatureFlag::YourFeature,
-];
-```
+3. Remove the flag from `DOGFOOD_FLAGS` and `PREVIEW_FLAGS` in `crates/uncaged_features/src/lib.rs`, if it's there.
 
-No other file changes needed.
+4. Try the feature in the app without extra options. Unit tests start with every flag off, so check that the feature's tests turn it on with `override_enabled(true)`.
 
-## Promote to Preview
+Keep the flag for a release or two. Until then, removing the name from `default` turns the feature off again, unless something else turns it on too, such as `RELEASE_FLAGS` or a build script.
 
-1. Add to `PREVIEW_FLAGS` in `uncaged_core/src/features.rs`.
-2. Remove from `DOGFOOD_FLAGS` if present — Preview flags are automatically included in Dogfood builds.
-
-```rust
-pub const PREVIEW_FLAGS: &[FeatureFlag] = &[
-    // ...
-    FeatureFlag::YourFeature,
-];
-```
-
-## Promote to Stable
-
-This requires changes in **three files**.
-
-### 1. `app/Cargo.toml` — add to `default`
-
-Add the snake_case feature name to the `default = [...]` array:
-
-```toml
-default = [
-    # ...
-    "your_feature_name",
-]
-```
-
-Prefer this over adding to `RELEASE_FLAGS` (see comment at `uncaged_core/src/features.rs:787-790`). It compiles the feature into all builds and enables a one-line rollback.
-
-### 2. `app/src/lib.rs` — add to `enabled_features()` bridge
-
-Add a `#[cfg(...)]` entry inside the `flags.extend([...])` block in `enabled_features()`, following the existing pattern:
-
-```rust
-#[cfg(feature = "your_feature_name")]
-FeatureFlag::YourFeature,
-```
-
-Place it near logically related entries.
-
-### 3. `uncaged_core/src/features.rs` — remove from `PREVIEW_FLAGS` / `DOGFOOD_FLAGS`
-
-Remove the variant from whichever arrays it currently lives in:
-
-```rust
-pub const PREVIEW_FLAGS: &[FeatureFlag] = &[
-    // Remove FeatureFlag::YourFeature,
-];
-```
-
-### Validate
-
-```bash
-./script/format
-cargo clippy --workspace --all-targets --all-features --tests -- -D warnings
-```
-
-### Create a follow-up Linear issue
-
-After the PR lands, create a Linear issue to remind the team to remove the flag. Use the Linear MCP tool:
-
-```
-save_issue(
-  title: "Remove FeatureFlag::YourFeature after stabilization",
-  team: <your team>,
-  assignee: "me",
-  description: "FeatureFlag::YourFeature was promoted to Stable in <PR link>. Remove the flag and dead code branches after 1–2 release cycles. Follow the `remove-feature-flag` skill.",
-  labels: ["tech-debt"],
-  priority: 4  // Low
-)
-```
+Afterwards, offer to draft a GitHub issue for removing the flag. Show the user the text before posting it.

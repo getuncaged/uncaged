@@ -24,7 +24,7 @@ pub struct SettingSchemaEntry {
 
     /// Feature flag gating this setting.
     /// If Some, the setting is only included in the schema when the flag
-    /// is active for the target build channel.
+    /// is on in release builds.
     pub feature_flag: Option<uncaged_features::FeatureFlag>,
 
     /// Returns which platforms this setting applies to.

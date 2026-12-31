@@ -63,6 +63,7 @@ mod about_page;
 mod ai_page;
 mod appearance_page;
 mod code_page;
+mod connection_headers;
 pub(crate) mod custom_inference_modal;
 mod custom_router_view;
 mod customize_ui_page;

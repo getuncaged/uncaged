@@ -102,8 +102,3 @@ pub fn import_from(archive: &Path) -> Result<()> {
     }
     Ok(())
 }
-
-/// Reveal a path in Finder (macOS).
-pub fn reveal(path: &Path) {
-    let _ = Command::new("open").arg("-R").arg(path).status();
-}

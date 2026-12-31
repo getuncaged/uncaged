@@ -1,6 +1,6 @@
 # Frequently Asked Questions
 
-This FAQ covers the questions we hear most often about using Uncaged, connecting a model, and contributing to this repository. Uncaged is a free, account-free, bring-your-own-model fork of the open-source Warp terminal, licensed under AGPL-3.0. For the full contribution flow, see [CONTRIBUTING.md](CONTRIBUTING.md). For engineering details — build setup, code style, testing — see [AGENTS.md](AGENTS.md).
+This FAQ covers the questions we hear most often about using Uncaged, connecting a model, and contributing to this repository. Uncaged is a free, account-free, bring-your-own-model fork of the open-source Warp terminal, licensed under AGPL-3.0. For the full contribution flow, build setup and testing, see [CONTRIBUTING.md](CONTRIBUTING.md). For code style and where things are, see [AGENTS.md](AGENTS.md).
 
 ## Using Uncaged
 
@@ -69,7 +69,7 @@ cargo run            # build and run Uncaged
 ./script/presubmit   # fmt, clippy, and tests
 ```
 
-To produce a macOS app bundle, run `./script/bundle app --channel oss --selfsign`. See [AGENTS.md](AGENTS.md) for the full engineering guide.
+To produce a macOS app bundle, run `./script/bundle app --channel oss --selfsign`. See [Development Setup](CONTRIBUTING.md#development-setup) for more.
 
 ### Can I use my own coding agent to contribute?
 
