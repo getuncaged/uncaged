@@ -1,5 +1,23 @@
 use super::*;
 
+#[test]
+fn profiles_show_the_configured_model_and_allow_cli_defaults() {
+    let provider = serde_json::from_value(serde_json::json!({
+        "kind": "openai_compatible",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "deepseek/example",
+    }))
+    .unwrap();
+    assert_eq!(profile_model(provider).as_deref(), Some("deepseek/example"));
+
+    let cli = serde_json::from_value(serde_json::json!({
+        "kind": "acp",
+        "command": ["agent"],
+    }))
+    .unwrap();
+    assert_eq!(profile_model(cli), None);
+}
+
 fn levels(view: &EffortView) -> Vec<&str> {
     view.levels
         .iter()

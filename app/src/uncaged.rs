@@ -526,6 +526,29 @@ pub(crate) fn connections_changed() {
     }
 }
 
+/// Profiles control permissions. The local engine selects the model for every turn.
+pub fn active_profile_model() -> Option<String> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        #[cfg(test)]
+        std::env::var_os("UNCAGED_CONFIG")?;
+        profile_model(uncaged_engine::active()?.provider)
+    }
+    #[cfg(target_family = "wasm")]
+    None
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn profile_model(provider: uncaged_engine::ProviderConfig) -> Option<String> {
+    use uncaged_engine::ProviderConfig;
+    let model = match provider {
+        ProviderConfig::Anthropic { model, .. }
+        | ProviderConfig::OpenAiCompatible { model, .. } => model,
+        ProviderConfig::Acp { model, .. } => model?,
+    };
+    (!model.trim().is_empty()).then_some(model)
+}
+
 /// The logo of the platform currently answering, for the reply avatar. `None`
 /// when the local engine isn't driving, or the active provider has no logo — in
 /// both cases the caller falls back to the Uncaged mark.
