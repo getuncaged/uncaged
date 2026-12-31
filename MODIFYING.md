@@ -15,11 +15,11 @@ differently from upstream and from the sibling project Zap) see
 
 ## 1. The one idea that makes Uncaged tractable
 
-Warp is a huge Rust monorepo (~77 crates). We did **not** rewrite it. Uncaged is
+Uncaged started from Warp, a huge Rust monorepo. We did **not** rewrite it. Uncaged is
 Warp's open client with **one inference seam re-pointed at your machine** and a
 handful of **egress paths cut off**. Almost everything you'll ever want to change
-lives in a small number of files; the other ~2,000 files are upstream Warp and
-should stay untouched so we can still merge upstream fixes.
+lives in a small number of files. Changes from Warp are no longer merged. Useful ones are
+ported by hand (see [docs/carve-out.md](docs/carve-out.md#decided-defaults)).
 
 Every Agent Mode turn in Warp funnels through a single function:
 
@@ -32,20 +32,20 @@ Once the request is built, it goes to the local engine:
 ```
 user types ──▶ generate_multi_agent_output()
                      │
-        uncaged_engine::active()?  (is a local model configured?)
+     uncaged_engine::run_if_active()  (is a model connected?)
              │ yes                         │ no
              ▼                             ▼
-     uncaged_engine::run_turn()     HARD-FAIL with a "connect a model"
+     the reply is streamed          HARD-FAIL with a "connect a model"
              │                      error — there is no server path
      your backend (API / local /
-     CLI), streamed back as the
-     same ResponseEvents the UI
-     already renders
+     CLI), as the ResponseEvents
+     the UI already renders
 ```
 
 That's the whole trick. The request builder, response renderer, **native tool
 execution** (your shell, your files, your MCP servers), and the permission UI are
-all stock Warp. Only the model call moved onto your machine.
+all stock Warp. Only the model call moved onto your machine. A CLI agent (ACP) is the
+exception: it runs its own tools.
 
 ---
 
@@ -55,20 +55,20 @@ all stock Warp. Only the model call moved onto your machine.
 |---|---|
 | **The inference seam** (Warp → local engine) | `app/src/ai/agent/api/impl.rs` |
 | **The engine** (the whole BYO-model backend) | `crates/uncaged_engine/src/` |
-| ↳ config + provider enum + `~/.uncaged/engine.json` | `uncaged_engine/src/config.rs` |
-| ↳ the "Connect a model" gallery presets | `uncaged_engine/src/catalog.rs` |
-| ↳ saved connections roster (`connections.json`) | `uncaged_engine/src/connections.rs` |
-| ↳ provider implementations | `uncaged_engine/src/providers/{anthropic,openai,acp,sse}.rs` |
-| ↳ turn orchestration / provider dispatch | `uncaged_engine/src/engine.rs`, `providers/mod.rs` |
-| ↳ system prompt + tool schemas | `uncaged_engine/src/system_prompt.rs`, `tools.rs` |
-| **Brand: name, URL, palette, logo paths** | `app/src/brand.rs` (single source of truth) |
+| ↳ config + provider enum + `~/.uncaged/engine.json` | `crates/uncaged_engine/src/config.rs` |
+| ↳ the "Connect a model" gallery presets | `crates/uncaged_engine/src/catalog.rs` |
+| ↳ saved connections roster (`connections.json`) | `crates/uncaged_engine/src/connections.rs` |
+| ↳ provider implementations | `crates/uncaged_engine/src/providers/{anthropic,openai,acp,sse}.rs` |
+| ↳ turn orchestration / provider dispatch | `crates/uncaged_engine/src/engine.rs`, `providers/mod.rs` |
+| ↳ system prompt + tool schemas | `crates/uncaged_engine/src/system_prompt.rs`, `tools.rs` |
+| **Brand: name, URL, palette, logo paths** | `crates/uncaged_app_theme/src/brand.rs` (single source of truth) |
 | **Logo art** | `app/assets/bundled/svg/brand/uncaged-mark.svg` (in-app mono), `uncaged-icon.svg` (color app-icon master) |
 | **App identity** (channel, bundle id, binary, scheme) | `crates/uncaged_core/src/channel/state.rs` + `mod.rs` |
 | **The fail-closed server config** (sentinel URLs) | `crates/uncaged_core/src/channel/config.rs` |
 | **The "Connect a model" Settings UI** | `app/src/settings_view/ai_page.rs` |
 | **Terminal setup helper** | `script/uncaged-setup` |
 | **Bundle / DMG pipeline** | `script/macos/bundle`, `script/bundle` |
-| **User config at runtime** | `~/.uncaged/{engine.json, connections.json, settings.toml}` |
+| **User config at runtime** | see [section 8](#8-config-files) |
 
 ---
 
@@ -84,15 +84,16 @@ covers the entire universe of "any OpenAI Chat-Completions endpoint." So most
 If the provider exposes an OpenAI-compatible `/v1/chat/completions` endpoint
 (OpenAI, OpenRouter, Groq, DeepSeek, Mistral, xAI, Together, Ollama, LM Studio,
 llama.cpp, vLLM, and almost everything else), you add **zero engine code**. You
-only add a **gallery preset** so it shows up in Settings → AI Models:
+only add a **gallery preset** so it shows up in Settings → Agents → Models:
 
 1. Open `crates/uncaged_engine/src/catalog.rs`.
-2. Add a `Preset` to the `PRESETS` list: id, display name, `Group` (e.g.
-   *Connect with an API key* / *Run a model locally*), default `base_url`,
-   default model(s), and `Wire::OpenAiCompatible`.
+2. Copy a `Preset` in the `PRESETS` list that also has `wire: Wire::OpenAiCompatible`, and
+   change its id, label, blurb, `base_url`, models and `key_url`. Set `needs_key` and
+   `local`. The gallery section (*Connect with an API key* / *Run a model locally*)
+   follows from `wire` and `local`.
 3. (Optional) add a brand icon: drop an SVG in `app/assets/bundled/svg/` and add
-   an `Icon` enum entry in `crates/uncaged_core/src/ui/icons.rs`, then reference it
-   from the preset.
+   an `Icon` enum entry in `crates/uncaged_core/src/ui/icons.rs`, then map the preset's
+   id to it in `provider_logo` in `app/src/uncaged.rs`.
 
 That's it — the user picks it in the gallery, pastes a key (or not, for local),
 and it writes `~/.uncaged/engine.json` with `kind: "openai_compatible"`. No
@@ -107,23 +108,28 @@ If the API is *not* OpenAI-shaped, you add a real backend:
    `"kind"` in `engine.json`).
 2. **Implement the `Provider` trait** in a new `providers/yourprovider.rs`. Look
    at `providers/anthropic.rs` for the pattern: build the HTTP request, stream
-   the response, and emit `ProviderEvent`s (`Text`, `ToolCall`, `Done`, …). The
+   the response, and emit `ProviderEvent`s (`TextDelta`, `ToolCall`, `Done`, …). The
    SSE helper in `providers/sse.rs` handles server-sent-event framing.
 3. **Wire the dispatch** in `providers/mod.rs`'s `build()` — add your `match` arm
    mapping the new `ProviderConfig` variant to your provider struct.
 4. **Add env parsing** in `config.rs`'s `read_env_config()` so
    `UNCAGED_PROVIDER=yourprovider` works for quick testing.
-5. **Add a catalog preset** (3a step 2) so it appears in the gallery.
+5. **Add a `Wire` variant** in `catalog.rs`, and handle it in `connections.rs`, which
+   turns a saved connection into a `ProviderConfig`. The compiler points out the other
+   places that match on either type, in `config.rs` and `app/src/uncaged.rs`.
+6. **Load its model list** in `discover_for` and `fetcher` in `models.rs`. The compiler
+   doesn't point these out: an unknown protocol is treated as OpenAI-compatible there.
+7. **Add a catalog preset** (3a step 2) so it appears in the gallery.
 
 The engine owns only *inference + tool-call events*. Warp's client still executes
 every tool locally, so you never implement shell/file/MCP execution here.
 
 ### 3c. Delegate to a CLI agent you already run (ACP)
 
-`ProviderConfig::Acp { command, model }` shells out to any
+`ProviderConfig::Acp` shells out to any
 [Agent Client Protocol](https://agentclientprotocol.com) binary over stdio
 (Claude Code, Gemini CLI, Codex, etc.). To add one, usually just a catalog preset
-with the right `command` argv. (This is a place Uncaged is broader than most
+with the right `cli_command` argv. (This is a place Uncaged is broader than most
 forks — keep it.)
 
 ### Test a provider without the UI
@@ -133,7 +139,8 @@ UNCAGED_ENABLED=1 UNCAGED_PROVIDER=ollama UNCAGED_MODEL=qwen2.5-coder:32b cargo 
 # or edit ~/.uncaged/engine.json directly, or run ./script/uncaged-setup
 ```
 
-Engine unit/live tests: `crates/uncaged_engine/src/{tests,live_tests,connections_tests}.rs`.
+Engine tests are next to the code in `crates/uncaged_engine/src/`, in `*_tests.rs` files.
+`live_tests.rs` calls real providers.
 
 ---
 
@@ -142,17 +149,15 @@ Engine unit/live tests: `crates/uncaged_engine/src/{tests,live_tests,connections
 Everything textual/visual about the brand is centralized so a rebrand is a small,
 known edit — **do not scatter literals**, always reach for these:
 
-1. **`app/src/brand.rs`** — the single source of truth. Change `NAME`,
+1. **`crates/uncaged_app_theme/src/brand.rs`** — the single source of truth. Change `NAME`,
    `NAME_LOWER`, `TAGLINE`, `HOME_URL`, and the `ember` / `ground` color modules.
-   > ⚠️ Known gap: `HOME_URL` and ~194 in-app links currently point at a
-   > placeholder repo. See DIRECTION.md → "Repo identity" — this is a pending
-   > decision, not an accident.
+   [FORKING.md](FORKING.md#honest-residuals) lists the few places that don't use it.
 2. **`app/assets/bundled/svg/brand/uncaged-mark.svg`** — the in-app monochrome
    glyph. It's drawn with an `rgb(255,0,0)` **recolor sentinel**: the framework
    swaps that red for the current theme ink, so keep shapes red.
 3. **`app/assets/bundled/svg/brand/uncaged-icon.svg`** — the full-color app-icon
-   master. After editing, regenerate the `.icns` (see RELEASING / the
-   `script/compile_icon` path) — macOS caches icons aggressively, so a dock
+   master. After editing, regenerate the `.icns` (see
+   [BRANDING.md](BRANDING.md#regenerating-the-platform-app-icons)) — macOS caches icons aggressively, so a dock
    refresh may need `killall Dock Finder`.
 4. **App identity** (only when you also want a new bundle): `channel/state.rs`
    `AppId::new("dev","uncaged","Uncaged")` (plus a data migration like
@@ -172,9 +177,15 @@ The product/identity layer and the code layer are intentionally separate.
 The default look is the **Uncaged ember** theme (`ThemeKind::Uncaged`), applied to
 fresh profiles. The palette originates in `brand.rs` (`ember` gold→orange→red +
 `ground` warm-black neutrals). An existing profile keeps whatever theme is saved
-in `~/.uncaged/settings.toml` (`theme = "uncaged"`, `system_theme = false`), so to
-*see* a theme change on a profile you've already used, set those keys or start
-from a clean `~/.uncaged`.
+in `settings.toml`, so to *see* a theme change on a profile you've already used, set:
+
+```toml
+[appearance.themes]
+theme = "uncaged"
+system_theme = false
+```
+
+A debug build has its own `settings.toml`, on macOS in `~/.uncaged-dev/`.
 
 To ship more themes, add them to the theme set the app registers (grep for
 `ThemeKind::Uncaged` to find the registration point) and, if you want them in the
@@ -184,27 +195,21 @@ picker, the appearance settings page (`app/src/settings_view/appearance_page.rs`
 
 ## 6. Recipe: the privacy gates (audit + extend)
 
-Uncaged's promise is **"the only outbound traffic is to the model endpoint you
-configure."** That's enforced in code, not by trust. Each gate and where it lives:
+Uncaged's promise is that nothing leaves your machine except for the features you use.
+[SECURITY.md](SECURITY.md#privacy--data-handling) lists those. What enforces it:
 
 | Egress | Where it's cut |
 |---|---|
 | Agent Mode → Warp servers | `app/src/ai/agent/api/impl.rs` — the local engine is the only inference path; no model connected is a hard failure |
-| **All Warp URLs (defense-in-depth)** | `uncaged_core/src/channel/config.rs` — `uncaged_sentinel()` points every endpoint at the unroutable `192.0.2.0:9`; wired in `state.rs::init()` |
-| Autoupdate poll / version check | `app/src/autoupdate/mod.rs` + `channel_versions.rs` — gated off for Oss |
-| Login / accounts | `app/src/auth/auth_manager.rs` — refuses auth on Oss (so every account-gated call is unreachable) |
-| Telemetry (Rudderstack) | default off (`app/src/settings/privacy.rs`), and `telemetry_config: None` for Oss |
-| Crash reporting (Sentry) | removed: no Sentry code, deps or build steps |
-| AI analytics | removed from default features in `app/Cargo.toml` |
-| Fallback-font download | `app/src/font_fallback.rs` — returns `None` on Oss, uses OS system fonts |
+| **All Warp URLs (defense-in-depth)** | `crates/uncaged_core/src/channel/config.rs` — `uncaged_sentinel()` points every endpoint at the unroutable `192.0.2.0:9`; wired in `state.rs` and `app/src/bin/oss.rs` |
+| Update checks | `start_polling` in `app/src/autoupdate/mod.rs` — nothing is requested until the user turns them on (`app/src/settings/updates.rs`) |
+| Accounts, telemetry, crash reporting (Sentry) | the code that sent anything is removed; a few settings are left over and do nothing |
 
-**How to audit after an upstream merge:** grep the diff for new `server_root_url`,
-`server_api`, `reqwest`, `.post(`, `warp.dev`, `rudderstack`, `sentry`, and any new
-`autoupdate`/`fetch_*` call. If a new path can fire on Oss without auth, gate it or
-rely on the sentinel (it will fail to connect, but you want *fast* failure and no
-attempt at all for known paths). The structural guarantee: **login is disabled, so
-anything behind `on_user_fetched`/auth can't fire** — the risk is only
-*unauthenticated* auto-fetches (like the font one we already caught).
+**How to audit a change**, such as one ported from Warp: search the diff for new
+`server_root_url`, `reqwest`, `http_client`, `url_source(`, `.post(`, `warp.dev`, and any new
+`autoupdate`/`fetch_*` call. For each one, find what starts it. A request that a user didn't
+ask for should be removed or put behind a setting that is off by default. A new feature that
+contacts a service belongs in the list in `SECURITY.md`.
 
 ---
 
@@ -217,31 +222,36 @@ cargo run                                   # build + launch Uncaged
 CARGO_INCREMENTAL=0 cargo build --bin uncaged    # compile-check only
 
 # --- point it at a model ---
-./script/uncaged-setup                      # menu; or Settings → AI Models; or edit ~/.uncaged/engine.json
+./script/uncaged-setup                      # first model; or Settings → Agents → Models
 
 # --- release artifact (ad-hoc signed .app + .dmg) ---
 ./script/bundle --channel oss --selfsign --arch aarch64
-# → target/aarch64-apple-darwin/release-lto/bundle/osx/Uncaged.{app,dmg}
+# → target/release-lto/bundle/osx/Uncaged.{app,dmg}
 ```
 
 - Release profile is `release-lto` (LTO, `debug_assertions` OFF → debug menus
-  compile out). The `oss` channel drops Sentry and enables no analytics.
+  compile out).
 - No Apple Developer ID → ad-hoc signed → users run
-  `xattr -dr com.apple.quarantine /Applications/Uncaged.app` once. Full details +
-  the cross-platform-CI plan are in RELEASING.md and DIRECTION.md.
-- Local deploy of a fresh debug build: `pkill -9 -f "Uncaged.app/.../uncaged"`,
-  copy `target/debug/uncaged` into the bundle's `Contents/MacOS/`,
-  `codesign --force --deep --sign - ~/Applications/Uncaged.app`, relaunch.
+  `xattr -dr com.apple.quarantine /Applications/Uncaged.app` once. Full details,
+  including the builds for other systems, are in RELEASING.md.
+- To try a debug build, use `./script/run`. It has its own settings and history.
 
 ---
 
-## 8. Config files (`~/.uncaged/`)
+## 8. Config files
+
+The two connection files are in `~/.uncaged/` on every system, and debug builds use the same
+ones. `settings.toml` is there on macOS only. The
+[FAQ](FAQ.md#where-is-my-configuration-stored) has the folders for Linux and Windows.
 
 | File | Written by | Holds |
 |---|---|---|
 | `engine.json` | Settings UI, `uncaged-setup`, or hand | the **active** backend (`UncagedConfig` → `enabled` + `ProviderConfig`) |
 | `connections.json` | the roster (`connections.rs`) | all saved connections; the active one is projected into `engine.json` |
-| `settings.toml` | the app | theme, keybindings, terminal prefs, etc. |
+| `settings.toml` | the app | theme, terminal prefs, etc. Keybindings are in `keybindings.yaml` |
+
+The app reads `engine.json` when it starts, so restart it after editing the file. The next
+change to a saved connection, its model or its effort replaces it.
 
 Env overrides beat the files for quick experiments:
 `UNCAGED_ENABLED`, `UNCAGED_PROVIDER`, `UNCAGED_API_KEY`, `UNCAGED_MODEL`,
@@ -256,9 +266,6 @@ Env overrides beat the files for quick experiments:
 
 ## 9. Gotchas (things that will waste an hour if you don't know them)
 
-- **Shell searches for "Warp" lie.** The `ctx-wire` wrapper scrubs the word "Warp"
-  from `grep`/`rg` stdout. Use the editor's file reader, or `rg … > /tmp/x && cat`
-  a fresh file, when auditing Warp strings.
 - **Release-only behavior.** `release_bundle` force-enables the `Autoupdate` flag
   and compiles out `#[cfg(debug_assertions)]` blocks, so the release build differs
   from `cargo run`. Verify with `./script/bundle --channel oss --selfsign --arch aarch64 --check-only`.
@@ -266,5 +273,5 @@ Env overrides beat the files for quick experiments:
   one until `killall Dock Finder` (sometimes a full icon-services cache wipe).
 - **Disk.** A `release-lto` build wants >10 GB free on top of an existing
   `target/`. `cargo clean` if tight.
-- **Don't fight upstream.** Keep changes concentrated in the files in §2. The more
-  you touch stock Warp code, the more painful the next upstream merge.
+- **Keep changes small.** Porting a fix from Warp by hand is easier where the code still
+  looks like Warp's.

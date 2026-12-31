@@ -1,12 +1,14 @@
 # Moving from Warp to Uncaged
 
-Uncaged is a fork of the open-source Warp client, so the two feel identical — but
-they are **completely isolated on disk**. Installing Uncaged changes nothing about
-an existing Warp install, and Uncaged never reads Warp's account, history, or
-credentials. This guide explains that isolation and shows what you can optionally
-carry over.
+Uncaged is a fork of the open-source Warp client, so the two feel similar, but each
+has its own settings and data. Installing Uncaged changes nothing about an existing
+Warp install, and Uncaged never reads Warp's account, history, or credentials. This
+guide shows what you can carry over.
 
-## Why they don't share anything
+The paths are for macOS. For Linux and Windows, see
+[Where is my configuration stored?](../FAQ.md#where-is-my-configuration-stored)
+
+## What each app uses
 
 Uncaged runs as its own macOS app (`dev.uncaged.Uncaged`; `dev.uncaged.WarpOss` up to v0.3.4) on its own release
 channel, so it uses its own directories:
@@ -17,9 +19,8 @@ channel, so it uses its own directories:
 | App state (history DB, caches) | `~/Library/Application Support/dev.warp.Warp-Stable/` | `~/Library/Application Support/dev.uncaged.Uncaged/` |
 | Model / engine config | *(server-side, in your Warp account)* | `~/.uncaged/engine.json`, `~/.uncaged/connections.json` |
 
-Because the paths are keyed to the app identity, the two installs can coexist and
-neither touches the other. This isolation is also a privacy guarantee: Uncaged has
-no path to your Warp account state even if you have Warp installed.
+So you can keep both installed. One thing is shared: both read the settings a project
+keeps in its own `.warp/` folder, such as `.warp/workflows/` and `.warp/.mcp.json`.
 
 ## What you can carry over (optional)
 
@@ -35,12 +36,19 @@ These are plain, user-editable files in the same format, so you can copy them fr
 | MCP servers | `~/.warp/.mcp.json` | `~/.uncaged/.mcp.json` |
 
 ```bash
-# Example: bring your themes and workflows across (nothing is overwritten in ~/.warp)
+# -n keeps a file that Uncaged already has. Items you don't have in Warp are skipped.
 mkdir -p ~/.uncaged
-cp -R ~/.warp/themes ~/.uncaged/ 2>/dev/null || true
-cp -R ~/.warp/workflows ~/.uncaged/ 2>/dev/null || true
-cp ~/.warp/keybindings.yaml ~/.uncaged/ 2>/dev/null || true
-cp ~/.warp/.mcp.json ~/.uncaged/ 2>/dev/null || true
+for item in themes workflows launch_configurations keybindings.yaml; do
+  if [ -e ~/.warp/"$item" ]; then cp -Rn ~/.warp/"$item" ~/.uncaged/; fi
+done
+```
+
+**MCP servers:** look through `~/.warp/.mcp.json` before you copy it. Uncaged starts the
+servers in `~/.uncaged/.mcp.json` by itself, and the file can contain passwords or tokens.
+If you already have servers in Uncaged, add the entries you want by hand. Otherwise:
+
+```bash
+cp -n ~/.warp/.mcp.json ~/.uncaged/
 ```
 
 ## What does NOT carry over — and why
@@ -66,13 +74,13 @@ model **you** provide. Pick any one:
 - **A local model** — Ollama, LM Studio, llama.cpp, vLLM.
 - **A CLI agent you already run** — Claude Code, Gemini CLI, Codex (over ACP).
 
-Set it up in **Settings → AI Models**, or from a terminal:
+Set it up in **Settings → Agents → Models**. From a source checkout, you can also use the
+setup script, and then restart Uncaged:
 
 ```bash
 ./script/uncaged-setup     # menu: choose a backend, paste a key or pick a local model
 ```
 
-Either path writes `~/.uncaged/engine.json`, read live by the app. From that point
-Agent Mode works exactly like Warp's — same UI, same native tool execution (your
-shell, files, MCP servers) — with the only difference that inference happens on the
-endpoint you chose, and **nothing is ever sent to Warp**.
+From then on, Agent Mode runs your commands, file edits and MCP servers on your machine,
+with the model you chose. A CLI agent uses its own tools instead. **Nothing is ever sent
+to Warp**.

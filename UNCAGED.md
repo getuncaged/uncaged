@@ -32,8 +32,9 @@ is free to use, forever, with nothing sent anywhere you didn't ask for.
 - **No account required.** The agent works the moment you configure an engine —
   no sign-in, no Warp cloud in the loop.
 - **No subscription.** Your model, your tokens (or your local GPU). Zero Warp credits.
-- **No data collection.** Telemetry, crash reporting, and cloud conversation
-  storage all default to **off**.
+- **No data collection.** No telemetry, no crash reporting, and no cloud
+  conversation storage. [SECURITY.md](SECURITY.md#privacy--data-handling) lists what each
+  feature contacts.
 - **Your engine, your choice.** API key, local model, or a CLI agent — swap any time.
 - **Rebranded** off the Warp trademark (name + logo), Warp's visual design kept.
 
@@ -52,10 +53,10 @@ your file edits, your MCP servers — so only the model call moved onto your mac
 ```
 You type ──▶ Uncaged client ──▶ generate_multi_agent_output
                                    │
-                     local engine configured?
+                        model connected?
                          │ yes            │ no
                          ▼                ▼
-                 Uncaged engine        (Warp's servers — unused in Uncaged)
+                 Uncaged engine        "No model is connected" error
                          │
               your backend (API / local model / CLI)
                          │
@@ -63,6 +64,8 @@ You type ──▶ Uncaged client ──▶ generate_multi_agent_output
                          │
         Uncaged executes tools locally (PTY, files, MCP) ──▶ next turn
 ```
+
+A CLI agent is the exception: it runs its own tools (see below).
 
 ## Backends
 
@@ -73,12 +76,13 @@ You type ──▶ Uncaged client ──▶ generate_multi_agent_output
 | CLI agent (ACP) | `acp` | Claude/Gemini/etc. ACP binaries | ⚠️ experimental, text-only* |
 
 \* An ACP agent runs its own tool loop, so that path surfaces its text but
-bypasses Uncaged's native tool execution. For the full native experience (local
+bypasses Uncaged's native tool execution. If the agent supports MCP over HTTP, it can
+still use Uncaged's code search. For the full native experience (local
 models included), use `anthropic` or `openai_compatible`.
 
 ## Configure in a few clicks
 
-**In the app:** open **Settings → Agents → AI Models → Connect a model**. Pick a
+**In the app:** open **Settings → Agents → Models → Connect a model**. Pick a
 platform from the grouped gallery — *Use a local agent* (Claude Code / Gemini /
 Codex CLI, driven by your own login), *Run a model locally* (Ollama / LM Studio),
 or *Connect with an API key* (Anthropic, OpenAI, OpenRouter, OpenCode Go, Google, Groq,
@@ -88,15 +92,18 @@ connected and switch the active one with **Use**; the active model powers Agent
 Mode. Your saved connections live in `~/.uncaged/connections.json` and the active
 one is projected into `engine.json` — everything stays on your machine.
 
-**From a terminal** (build-free, same result):
+**From a terminal**, for your first model:
 
 ```bash
 ./script/uncaged-setup          # menu: pick a backend, paste a key or choose a local model
 ```
 
-Both write `~/.uncaged/engine.json`, read live by the app (no restart). A config
-made this way (or by hand) shows up automatically in the Settings gallery. You can
-also use env vars (`UNCAGED_ENABLED=1 UNCAGED_PROVIDER=ollama UNCAGED_MODEL=...`)
+The script writes `~/.uncaged/engine.json`. The app reads that file when it starts, so
+restart Uncaged after you run the script or edit the file. If you have no saved
+connections yet, the model also shows up in Settings. If you do, add it in Settings
+instead. The model picker keeps showing the saved connection, even when a different model
+in `engine.json` or an env var answers, and the next change to a saved connection, its model
+or its effort replaces the file. You can also use env vars (`UNCAGED_ENABLED=1 UNCAGED_PROVIDER=ollama UNCAGED_MODEL=...`)
 or edit the file directly:
 
 ```jsonc
@@ -167,27 +174,15 @@ need `./script/bootstrap` (it installs Docker/PowerShell you won't need).
 
 ## Status & honest limitations
 
-This is a working fork, built and run from source and prepared for a 0.1.0
-release. Straight talk on what's solid vs. what's still rough:
+Straight talk on what's solid vs. what's still rough:
 
-- **Solid / verified:** the local engine (compiles clean, tests pass against the
-  real proto types), the no-account gate (Agent Mode works with no login),
-  telemetry/analytics/crash-reporting/autoupdate all off, the `[ ❯_ ]` app icon
-  and ember theme (visually verified on-device), the account UI removed, and the
-  release build packaged as an ad-hoc-signed `.app` + `.dmg` (see
-  [RELEASING.md](RELEASING.md)).
-- **Enforced in code:** on the `oss` channel the agent seam hard-fails instead of
-  falling back to Warp's servers, autoupdate never polls, login is refused (no
-  credential is ever stored, so the account-gated paths have no user to act on),
-  telemetry/analytics/crash reporting are off, and the on-demand fallback-font
-  fetch is disabled in favor of OS system fonts — so a release build cannot
-  silently phone home. Every Warp endpoint is additionally pointed at an
-  unroutable RFC 5737 sentinel (`192.0.2.0:9`), so a missed path fails to
-  *connect* rather than reaching `app.warp.dev`. The only egress Uncaged starts
-  on its own is to the model endpoint you configure; user-initiated fetches
-  (language-server install, the theme gallery) go to nodejs.org, npm and GitHub.
-- **Deferred / follow-ups:** a from-scratch interactive "connect your engine"
-  onboarding slide (today: rebranded copy + configure in Settings /
-  `uncaged-setup`); the ACP backend is experimental (text-only, bypasses native
-  tools); no Apple Developer ID yet, so distributed builds need a one-time
+- **Solid:** the local engine, Agent Mode without an account, and releases for macOS,
+  Linux and Windows (see [RELEASING.md](RELEASING.md)).
+- **Enforced in code:** an agent turn without a connected model fails instead of falling
+  back to a server. There is no Warp login, and nothing that sends telemetry or crash
+  reports. Update checks are off until you turn them on. Any Warp address left in the code points at an
+  unroutable RFC 5737 sentinel (`192.0.2.0:9`), so a missed path fails to *connect*
+  rather than reaching `app.warp.dev`.
+- **Still rough:** the ACP backend is experimental (text-only, bypasses native
+  tools); no Apple Developer ID yet, so a `.dmg` you download needs a one-time
   `xattr -dr com.apple.quarantine`.

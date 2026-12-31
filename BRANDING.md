@@ -7,7 +7,7 @@ codebase for a hard-coded name or colour.
 
 ---
 
-## 1. Name, palette & logo paths — [`app/src/brand.rs`](app/src/brand.rs)
+## 1. Name, palette & logo paths — [`crates/uncaged_app_theme/src/brand.rs`](crates/uncaged_app_theme/src/brand.rs)
 
 The single source of truth for text and colour:
 
@@ -28,19 +28,21 @@ accent update across the UI.
 
 ## 2. The logo — [`app/assets/bundled/svg/brand/`](app/assets/bundled/svg/brand/)
 
-Two SVGs, one mark:
+The logo art:
 
 - **`uncaged-mark.svg`** — the in-app monochrome glyph, `[ ❯_ ]`. It is drawn with a
   single `rgb(255,0,0)` **recolour sentinel**: the app's icon renderer tints it to
   whatever colour the UI asks for (theme accent, foreground, etc.). Keep it
   single-colour and keep the sentinel. This is what shows on tabs, the agent
   avatar, the footer, and anywhere `Icon::Oz` renders.
+- **`ai-caret.svg`** — the agent's glyph, `❯`, also with the recolour sentinel. The app
+  shows it as `Icon::AiCaret`.
 - **`uncaged-icon.svg`** — the full-colour **app-icon master** (1024×1024). This is
   what becomes the dock / Finder icon.
 
-Both are wired through `Icon::Oz` / `Icon::OzCloud` in
-[`crates/uncaged_core/src/ui/icons.rs`](crates/uncaged_core/src/ui/icons.rs) — so
-repointing those two lines swaps the in-app glyph everywhere at once.
+The two in-app glyphs are set by `BRAND_MARK_SVG` and `BRAND_AGENT_SVG` in
+[`crates/uncaged_core/src/ui/icons.rs`](crates/uncaged_core/src/ui/icons.rs), so
+changing a path there swaps the glyph everywhere at once.
 
 ### Regenerating the platform app icons
 
@@ -68,9 +70,10 @@ rsvg-convert -w 512 -h 512 app/assets/bundled/svg/brand/uncaged-icon.svg > app/c
 
 ## 3. The AI tools — [`crates/uncaged_engine/src/catalog.rs`](crates/uncaged_engine/src/catalog.rs)
 
-The "Connect a model" gallery, the providers, their brand icons, default models,
-and setup copy are all defined by the `Preset` catalog here. Add, remove, or
-re-order providers in one place. Provider brand SVGs live alongside the logo in
+The "Connect a model" gallery, the providers, their default models and setup copy are
+all defined by the `Preset` catalog here. Add, remove, or re-order providers in one
+place. A provider's icon is chosen by `provider_logo` in
+[`app/src/uncaged.rs`](app/src/uncaged.rs). The SVGs are in
 [`app/assets/bundled/svg/`](app/assets/bundled/svg/) and are mapped to `Icon`
 variants in [`crates/uncaged_core/src/ui/icons.rs`](crates/uncaged_core/src/ui/icons.rs).
 
