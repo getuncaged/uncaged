@@ -1,12 +1,12 @@
 name: Feature Request
-description: "Have an idea? Search the existing feature requests first, and upvote it if it is already there."
+description: "Have an idea? Search the open issues first, and upvote it if it is already there."
 labels: ["enhancement"]
 body:
   - type: checkboxes
     attributes:
       label: "Pre-submit Checks"
       options:
-        - label: "I have [searched Uncaged feature requests](https://github.com/getuncaged/uncaged/issues?q=is%3Aissue+label%3Aenhancement) and there are no duplicates"
+        - label: "I have [searched Uncaged issues](https://github.com/getuncaged/uncaged/issues?q=is%3Aissue) and there are no duplicates"
           required: true
   - type: textarea
     id: "describe-solution"

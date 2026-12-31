@@ -1,116 +1,76 @@
 ---
 name: rust-unit-tests
-description: Write, improve, and run Rust unit tests in the warp Rust codebase.
+description: Write, run or debug Rust unit tests in Uncaged, including tests of app views and the terminal model. For tests that drive the whole app, use warp-integration-test.
 ---
 
-# Rust Unit Tests in warp
+# Unit tests
 
-## Scope
-- This skill focuses on crate-level unit tests.
-- Favor incremental, well-scoped tests that exercise a single function or behavior per case.
+## Run them
 
-## Where unit tests live
-- Put unit tests in separate files named `${filename}_tests.rs` or `mod_test.rs`.
-- Include the test module at the end of the corresponding source file:
+Use `cargo nextest`, and name the package:
+
+```bash
+cargo nextest run -p uncaged_engine <name>    # engine
+cargo nextest run -p uncaged --lib <name>     # app
+cargo nextest run -p <crate> <name>           # any other crate
+cargo test -p <crate> --doc                   # doc tests, which nextest doesn't run
+```
+
+- `<name>` matches part of a test's name. Check that the number of tests run isn't 0.
+- nextest runs each test in its own process. App tests share settings and environment variables, so they can fail together under plain `cargo test`. If you don't have nextest, install it with `./script/install_cargo_test_deps`, or run one test at a time: `cargo test -p uncaged --lib <full::test::path> -- --exact`.
+- Without `-p` or `--workspace`, Cargo skips the engine.
+- The tests in `crates/uncaged_engine/src/live_tests.rs` are ignored by default. `live_engine_...` needs a local model server. `live_acp_...` needs `claude-code-acp`, and uses the user's Claude Code login and quota. Run them only if the user asks.
+
+## Where they go
+
+Put tests in their own file, `<file>_tests.rs` or `mod_test.rs`, and include it at the end of the module. `./script/check_no_inline_test_modules` rejects `mod tests { ... }`.
 
 ```rust
 #[cfg(test)]
-#[path = "filename_tests.rs"] // or "mod_test.rs"
+#[path = "<file>_tests.rs"]
 mod tests;
 ```
 
-## Writing good tests
-- Use descriptive names: `fn parses_utf8_sequence_when_valid()`.
-- Prefer `assert_eq!`/`assert_ne!` over `assert!` for clearer diffs.
-- Use `#[should_panic]` only when panic semantics are intended API.
-- Minimize global state; inject dependencies via traits/constructors to make logic testable without heavy mocking.
-- When adding enums or expanding behavior, prefer exhaustive matches in code under test and mirror cases in tests.
-- Be mindful of terminal model locking: avoid patterns that acquire multiple `model.lock()` calls in the same call stack from tests.
+A bug fix needs a test that fails without the fix. Check that it does.
 
-## Async and feature-gated code
-- For async logic, use `#[tokio::test]` when the code requires a runtime.
-- Prefer runtime feature checks (e.g., `FeatureFlag::X.is_enabled()`) over `#[cfg(...)]` so tests don’t require recompilation to toggle behavior.
+## Test a view or the terminal
 
-## Quickstart harness (UI/model tests)
-- Prefer `uncaged_ui::App::test` for deterministic unit tests around views/models.
-- Initialize app models once, then mutate via `update` and assert via `read`.
+These helpers exist only inside the app crate:
 
 ```rust
 use uncaged_ui::App;
-// In app crate tests prefer `crate::test_util::...`; from other crates use `warp::test_util::...`.
-use warp::test_util::{terminal::initialize_app_for_terminal_view, add_window_with_terminal};
+
+use crate::features::FeatureFlag;
+use crate::test_util::add_window_with_terminal;
+use crate::test_util::terminal::initialize_app_for_terminal_view;
 
 #[test]
-fn example() {
+fn finished_command_adds_a_block() {
     App::test((), |mut app| async move {
-        // One-time app setup for terminal/view tests
-        initialize_app_for_terminal_view(&mut app); // includes settings init
-        let term = add_window_with_terminal(&mut app, None);
+        initialize_app_for_terminal_view(&mut app); // also sets up settings
+        let _flag = FeatureFlag::AgentMode.override_enabled(true); // until dropped
+        let terminal = add_window_with_terminal(&mut app, None);
 
-        // Act
-        term.update(&mut app, |view, _ctx| {
-            view.model.lock().simulate_block("ls", "out");
-        });
-
-        // Assert
-        term.read(&app, |view, _ctx| {
-            assert!(view.model.lock().block_list().len() > 0);
+        terminal.update(&mut app, |view, _ctx| {
+            let mut model = view.model.lock();
+            let before = model.block_list().blocks().len();
+            model.simulate_block("ls", "out");
+            assert_eq!(model.block_list().blocks().len(), before + 1);
         });
     })
 }
 ```
 
-## Common helpers to use
-- Terminal model shortcuts: `TerminalModel::mock(..)`, `.simulate_block(..)`, `.finish_block()`, `.simulate_cmd(..)`.
-- Builders for focused tests: `terminal::model::test_utils::{TestBlockListBuilder, TestBlockBuilder}`.
-- Virtual filesystem for IO-heavy code:
-```rust
-use virtual_fs::{VirtualFS, Stub};
-VirtualFS::test("case", |_dirs, mut fs| {
-    fs.with_files(vec![Stub::FileWithContent("path/file.txt", "contents")]);
-    // run logic and assert
-});
-```
-- Feature flags (scoped):
-```rust
-use warp::features::FeatureFlag; // or `use crate::features::FeatureFlag;` inside the app crate
-let _flag = FeatureFlag::CreatingSharedSessions.override_enabled(true);
-```
-- UI numeric assertions (lines):
-```rust
-assert_lines_approx_eq!(actual_lines, INLINE_BANNER_HEIGHT);
-```
-- Concurrency: keep `model.lock()` scopes minimal; avoid nested/re-entrant locks in the same call chain.
-- Don’t call `initialize_settings_for_tests` directly when using `initialize_app_for_terminal_view` (it already calls it).
-- Async needs: use `#[tokio::test]` when a real runtime is required; otherwise prefer `App::test`.
-- Tests touching global/external state: consider `serial_test`'s `#[serial]` or local mocking instead of parallelism.
+- Drop the model lock before you call view code that might lock it again.
+- Every feature flag is off in unit tests, even one that is on by default in the app. Turn it on with `override_enabled`, which only works on the thread that calls it.
+- Use `assert_eventually!` from `crate::test_util` for something that happens a moment later, not a sleep.
+- Use `#[tokio::test]` only if the code needs a Tokio runtime.
 
-## Running unit tests
-- Workspace (parallel):
-```bash
-cargo nextest run --no-fail-fast --workspace --exclude command-signatures-v2
-```
-- Single crate:
-```bash
-cargo nextest run -p <crate_name>
-```
-- Single test (filter by name):
-```bash
-cargo nextest run -E 'test(<substring>)'
-```
-- Doc tests:
-```bash
-cargo test --doc
-```
+## More helpers
 
-## Linting and formatting
-Run before submitting changes:
-```bash
-./script/format
-cargo clippy --workspace --all-targets --all-features --tests -- -D warnings
-```
-
-For a full local check before a PR, you can also run:
-```bash
-./script/presubmit
-```
+| For | Use |
+|---|---|
+| Terminal model without a view | `TerminalModel::mock`, `TestBlockListBuilder` and `TestBlockBuilder` in `app/src/terminal/model/test_utils.rs` |
+| Commands and output | `simulate_block`, `simulate_long_running_block`, `simulate_cmd`, `finish_block` |
+| Files | `VirtualFS::test("name", \|dirs, mut fs\| { ... })` from the `virtual_fs` crate |
+| Heights in lines | `assert_lines_approx_eq!` |
