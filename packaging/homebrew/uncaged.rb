@@ -27,13 +27,11 @@ cask "uncaged" do
   # so Homebrew can verify the checksum deterministically.
   on_arm do
     sha256 "22986d5d6d6f92dccdaea10d7a33fb27c9a73afbd7b6e08f190ca228791265d7"
-    url "https://github.com/getuncaged/uncaged/releases/download/v#{version}/Uncaged-macos-aarch64.dmg",
-        verified: "github.com/getuncaged/uncaged/"
+    url "https://github.com/getuncaged/uncaged/releases/download/v#{version}/Uncaged-macos-aarch64.dmg"
   end
   on_intel do
     sha256 "28028ed680b2c7b77c753919a636cfa0f0bc8cea13035cd59363d09ae98f01c7"
-    url "https://github.com/getuncaged/uncaged/releases/download/v#{version}/Uncaged-macos-x86_64.dmg",
-        verified: "github.com/getuncaged/uncaged/"
+    url "https://github.com/getuncaged/uncaged/releases/download/v#{version}/Uncaged-macos-x86_64.dmg"
   end
 
   name "Uncaged"
