@@ -2,8 +2,12 @@
 
 ## Linked Issue
 <!--
-Link the GitHub issue this PR addresses. Before opening this PR, please confirm:
+Every change starts with an issue, except a typo or a broken link. See "How a Change Gets In" in CONTRIBUTING.md.
+
+For a security vulnerability, don't open an issue or a PR. Follow SECURITY.md instead.
 -->
+Fixes #
+
 - [ ] Where appropriate, screenshots or a short video of the implementation are included below (especially for user-visible or UI changes).
 
 ## Testing
