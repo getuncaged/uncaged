@@ -66,6 +66,8 @@ pub struct ConnectionView {
     pub effort_unsupported_models: Vec<String>,
     /// When the connection's models were last discovered, or why that failed.
     pub discovery: DiscoveryView,
+    /// The extra request headers. `None` for a connection that can't have any.
+    pub headers: Option<SavedHeaders>,
     pub needs_key: bool,
     pub local: bool,
     /// "Ready" | "Needs key" | "Incomplete".
@@ -332,6 +334,91 @@ pub fn unix_now() -> u64 {
         .unwrap_or_default()
 }
 
+/// A connection's saved request headers (#173), without their values.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedHeaders {
+    pub rows: Vec<HeaderRowView>,
+    /// The file has something else than a list of headers, so there are no rows.
+    pub unreadable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeaderRowView {
+    pub name: String,
+    pub kind: HeaderKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeaderKind {
+    /// The conversation's session UUID.
+    SessionUuid,
+    /// A saved secret, and the URL it's for (see [`secret_is_for`]).
+    Secret { destination: String },
+    /// A value this version can't use.
+    Unsupported,
+}
+
+/// The editor's changes to a connection's headers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeaderEdits {
+    /// The rows the editor started from.
+    pub before: Vec<HeaderRowView>,
+    /// Every row to save, in order.
+    pub rows: Vec<HeaderEdit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeaderEdit {
+    pub name: String,
+    pub value: HeaderValueEdit,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum HeaderValueEdit {
+    SessionUuid,
+    /// A secret typed into the editor.
+    Secret(String),
+    /// The value of the row at this index of [`HeaderEdits::before`].
+    Keep(usize),
+}
+
+impl std::fmt::Debug for HeaderValueEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HeaderValueEdit::SessionUuid => f.write_str("SessionUuid"),
+            HeaderValueEdit::Secret(_) => f.write_str("Secret(..)"),
+            HeaderValueEdit::Keep(index) => write!(f, "Keep({index})"),
+        }
+    }
+}
+
+/// Which header couldn't be saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeaderFailure {
+    /// The index in [`HeaderEdits::rows`]. `None` if it isn't about one row.
+    pub row: Option<usize>,
+    /// It's about the value, not the name.
+    pub in_value: bool,
+    pub reason: String,
+}
+
+/// Why a connection couldn't be saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveError {
+    pub message: String,
+    /// Set if a header is the reason.
+    pub header: Option<HeaderFailure>,
+}
+
+impl From<String> for SaveError {
+    fn from(message: String) -> Self {
+        SaveError {
+            message,
+            header: None,
+        }
+    }
+}
+
 /// The fields the connection editor saves.
 #[derive(Clone, Default)]
 pub struct ConnectionEdit {
@@ -352,6 +439,8 @@ pub struct ConnectionEdit {
     /// The models whose token limits change, with both limits as they should be.
     /// Every other model keeps its own.
     pub model_limits: BTreeMap<String, ModelLimits>,
+    /// The changes to the extra request headers; `None` keeps them.
+    pub headers: Option<HeaderEdits>,
 }
 
 impl std::fmt::Debug for ConnectionEdit {
@@ -437,6 +526,29 @@ pub(crate) fn connections_changed() {
     }
 }
 
+/// Profiles control permissions. The local engine selects the model for every turn.
+pub fn active_profile_model() -> Option<String> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        #[cfg(test)]
+        std::env::var_os("UNCAGED_CONFIG")?;
+        profile_model(uncaged_engine::active()?.provider)
+    }
+    #[cfg(target_family = "wasm")]
+    None
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn profile_model(provider: uncaged_engine::ProviderConfig) -> Option<String> {
+    use uncaged_engine::ProviderConfig;
+    let model = match provider {
+        ProviderConfig::Anthropic { model, .. }
+        | ProviderConfig::OpenAiCompatible { model, .. } => model,
+        ProviderConfig::Acp { model, .. } => model?,
+    };
+    (!model.trim().is_empty()).then_some(model)
+}
+
 /// The logo of the platform currently answering, for the reply avatar. `None`
 /// when the local engine isn't driving, or the active provider has no logo — in
 /// both cases the caller falls back to the Uncaged mark.
@@ -488,8 +600,9 @@ mod imp {
 
     use super::{
         ActiveContext, CatalogSection, ConnectionEdit, ConnectionView, DiscoveryView,
-        EffortStyleOption, EffortSubject, EffortSuggestion, EffortView, KnownLimits,
-        ModelEffortView, ModelLimits, PresetView, Unsent, WithheldNote, DONT_SEND_EFFORT_LABEL,
+        EffortStyleOption, EffortSubject, EffortSuggestion, EffortView, HeaderEdits, HeaderFailure,
+        HeaderKind, HeaderRowView, HeaderValueEdit, KnownLimits, ModelEffortView, ModelLimits,
+        PresetView, SaveError, SavedHeaders, Unsent, WithheldNote, DONT_SEND_EFFORT_LABEL,
         DONT_SEND_REASONING_LABEL,
     };
 
@@ -639,6 +752,26 @@ mod imp {
                 last_success: status.last_success,
                 failure: status.failure.map(|(_, message)| message),
             },
+            headers: (c.wire == "openai_compatible").then(|| {
+                let rows = c.headers.rows();
+                SavedHeaders {
+                    unreadable: rows.is_none(),
+                    rows: rows
+                        .into_iter()
+                        .flatten()
+                        .map(|row| HeaderRowView {
+                            name: row.name,
+                            kind: match row.kind {
+                                uncaged_engine::HeaderKind::SessionUuid => HeaderKind::SessionUuid,
+                                uncaged_engine::HeaderKind::Secret { destination } => {
+                                    HeaderKind::Secret { destination }
+                                }
+                                uncaged_engine::HeaderKind::Unsupported => HeaderKind::Unsupported,
+                            },
+                        })
+                        .collect(),
+                }
+            }),
             needs_key: c.needs_key,
             local: c.local,
             status: c.status().to_string(),
@@ -1153,6 +1286,73 @@ mod imp {
         uncaged_engine::format_effort_levels(levels)
     }
 
+    /// Whether a secret saved for `destination` can be sent to a connection at `base_url`.
+    pub fn secret_is_for(destination: &str, base_url: &str) -> bool {
+        uncaged_engine::secret_is_for(destination, base_url)
+    }
+
+    /// The headers Uncaged sets itself for a connection at `base_url`.
+    pub fn managed_headers(base_url: &str) -> Vec<String> {
+        uncaged_engine::managed_headers(base_url)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn header_edits(edits: HeaderEdits) -> uncaged_engine::HeaderEdits {
+        uncaged_engine::HeaderEdits {
+            before: edits
+                .before
+                .into_iter()
+                .map(|row| uncaged_engine::HeaderRow {
+                    name: row.name,
+                    kind: match row.kind {
+                        HeaderKind::SessionUuid => uncaged_engine::HeaderKind::SessionUuid,
+                        HeaderKind::Secret { destination } => {
+                            uncaged_engine::HeaderKind::Secret { destination }
+                        }
+                        HeaderKind::Unsupported => uncaged_engine::HeaderKind::Unsupported,
+                    },
+                })
+                .collect(),
+            rows: edits
+                .rows
+                .into_iter()
+                .map(|row| uncaged_engine::HeaderEdit {
+                    name: row.name,
+                    value: match row.value {
+                        HeaderValueEdit::SessionUuid => {
+                            uncaged_engine::HeaderEditValue::SessionUuid
+                        }
+                        HeaderValueEdit::Secret(secret) => {
+                            uncaged_engine::HeaderEditValue::Secret(secret)
+                        }
+                        HeaderValueEdit::Keep(index) => {
+                            uncaged_engine::HeaderEditValue::Keep(index)
+                        }
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    fn save_error(error: anyhow::Error) -> SaveError {
+        let header = error
+            .downcast_ref::<uncaged_engine::HeaderError>()
+            .map(|error| HeaderFailure {
+                row: error.row,
+                in_value: match error.field {
+                    uncaged_engine::HeaderField::Name => false,
+                    uncaged_engine::HeaderField::Value => true,
+                },
+                reason: error.reason.to_owned(),
+            });
+        SaveError {
+            message: error.to_string(),
+            header,
+        }
+    }
+
     fn connection_fields(edit: ConnectionEdit) -> uncaged_engine::ConnectionFields {
         uncaged_engine::ConnectionFields {
             label: edit.label,
@@ -1175,6 +1375,7 @@ mod imp {
                     (model, limits)
                 })
                 .collect(),
+            headers: edit.headers.map(header_edits),
         }
     }
 
@@ -1261,10 +1462,13 @@ mod imp {
 
     /// Add a connection from a preset with the editor's fields, in one write.
     /// Returns its id and whether it became active (only if it can run).
-    pub fn add_configured(preset_id: &str, edit: ConnectionEdit) -> Result<(String, bool), String> {
+    pub fn add_configured(
+        preset_id: &str,
+        edit: ConnectionEdit,
+    ) -> Result<(String, bool), SaveError> {
         let result = uncaged_engine::add_configured_connection(preset_id, connection_fields(edit))
             .map(|added| (added.id, added.active))
-            .map_err(|e| e.to_string());
+            .map_err(save_error);
         super::connections_changed();
         if let Ok((id, _)) = &result {
             discover_in_background(id);
@@ -1293,10 +1497,10 @@ mod imp {
     /// `Some(non-empty)` replaces the stored key and `Some("")` keeps it.
     /// Returns true if the stored key was dropped because the URL moved to a
     /// different server.
-    pub fn update(id: &str, edit: ConnectionEdit) -> Result<bool, String> {
+    pub fn update(id: &str, edit: ConnectionEdit) -> Result<bool, SaveError> {
         let result = uncaged_engine::update_connection(id, connection_fields(edit))
             .map(|outcome| outcome.key_cleared)
-            .map_err(|e| e.to_string());
+            .map_err(save_error);
         super::connections_changed();
         if result.is_ok() {
             discover_in_background(id);
@@ -1351,7 +1555,7 @@ mod imp {
 mod imp {
     use super::{
         ActiveContext, CatalogSection, ConnectionEdit, ConnectionView, DiscoveryView,
-        EffortStyleOption, EffortSubject, EffortView, KnownLimits, ModelEffortView,
+        EffortStyleOption, EffortSubject, EffortView, KnownLimits, ModelEffortView, SaveError,
     };
 
     pub fn engine_active() -> bool {
@@ -1417,8 +1621,10 @@ mod imp {
     pub fn add_configured(
         _preset_id: &str,
         _edit: ConnectionEdit,
-    ) -> Result<(String, bool), String> {
-        Err("The local engine is not available on this build.".to_string())
+    ) -> Result<(String, bool), SaveError> {
+        Err("The local engine is not available on this build."
+            .to_string()
+            .into())
     }
     pub fn activate(_id: &str) -> Result<(), String> {
         Err("The local engine is not available on this build.".to_string())
@@ -1426,8 +1632,16 @@ mod imp {
     pub fn remove(_id: &str) -> Result<(), String> {
         Err("The local engine is not available on this build.".to_string())
     }
-    pub fn update(_id: &str, _edit: ConnectionEdit) -> Result<bool, String> {
-        Err("The local engine is not available on this build.".to_string())
+    pub fn secret_is_for(_destination: &str, _base_url: &str) -> bool {
+        false
+    }
+    pub fn managed_headers(_base_url: &str) -> Vec<String> {
+        Vec::new()
+    }
+    pub fn update(_id: &str, _edit: ConnectionEdit) -> Result<bool, SaveError> {
+        Err("The local engine is not available on this build."
+            .to_string()
+            .into())
     }
     pub fn set_model(_id: &str, _model: &str) -> Result<(), String> {
         Err("The local engine is not available on this build.".to_string())
@@ -1463,9 +1677,9 @@ mod imp {
 pub use imp::{
     activate, active_context, add_configured, catalog_sections, check_window, connect, connections,
     discover_models, discovery, effort_styles, effort_view, engine_active, format_effort_levels,
-    known_limits, message_tokens, model_effort, parse_effort_levels, preset_allows_multiple,
-    preset_seed, refresh_models, remove, set_effort, set_model, set_model_control, try_again,
-    update,
+    known_limits, managed_headers, message_tokens, model_effort, parse_effort_levels,
+    preset_allows_multiple, preset_seed, refresh_models, remove, secret_is_for, set_effort,
+    set_model, set_model_control, try_again, update,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
