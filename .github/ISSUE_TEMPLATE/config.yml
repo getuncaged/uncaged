@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/getuncaged/uncaged/security/advisories/new
+    about: Please don't open a public issue. SECURITY.md explains how reports are handled.
   - name: Search Uncaged issues
     url: https://github.com/getuncaged/uncaged/issues?q=is%3Aissue
     about: Check whether your bug or idea has already been reported.

@@ -1,148 +1,35 @@
 ---
 name: remove-feature-flag
-description: Remove a feature flag after it has been rolled out and stabilized in the Warp codebase.
+description: Delete an Uncaged feature flag, and the code for its "off" case, once the feature has been on for everyone and is stable. Not for turning a feature off.
 ---
 
-# remove-feature-flag
+# Remove a feature flag
 
-Remove a feature flag after it has been rolled out and stabilized in the Warp codebase.
-
-## Overview
-
-After a feature flag has been enabled for all users and has stabilized in production, the flag should be removed to reduce technical debt and simplify the codebase. This involves removing the flag definition and all conditional checks.
-
-## When to Remove
-
-Remove a feature flag when:
-- The feature has been enabled in `default` features in `app/Cargo.toml`
-- The feature has been stable in production for a reasonable period
-- There are no plans to disable the feature or provide configuration options
-- The team agrees the feature is permanent
+Check first that the Cargo feature is in `default` in `app/Cargo.toml`, that it has been in a release or two, and that nobody needs to turn it off. If you're not sure, ask the user.
 
 ## Steps
 
-### 1. Remove from app/Cargo.toml
-Remove the feature from both the `[features]` section and the `default` array:
+1. Find every use of both names. Docs and scripts can mention them too:
 
-```toml
-[features]
-default = [
-    # Remove "your_feature_name" from here
-]
+   ```bash
+   git grep -nE 'YourFeature|your_feature'
+   ```
 
-# Remove this line:
-# your_feature_name = []
-```
+2. Keep the "on" code and delete the "off" code:
+   - `if FeatureFlag::YourFeature.is_enabled() { a } else { b }` becomes `a`.
+   - In a longer condition, replace the flag with `true` and simplify. `FLAG && x` becomes `x`, but `FLAG || x` becomes `true`, and `!FLAG` becomes `false`. Deleting the flag from an `||` would turn the feature off for some users. Treat `any(...)`, `all(...)` and `not(...)` in `#[cfg]` the same way.
+   - For a keybinding, drop `.with_enabled(...)` only if the flag was its only condition.
+   - Remove `#[cfg(feature = "your_feature")]` and keep the code under it. Delete code under `#[cfg(not(feature = "your_feature"))]`.
 
-### 2. Remove from FeatureFlag enum
-Remove the variant from the `FeatureFlag` enum in `uncaged_core/src/features.rs`:
+3. Remove the wiring:
+   - `app/Cargo.toml`: the feature, and its name in `default` and in other features' lists
+   - `app/src/features.rs`: the entry in `enabled_features()`
+   - the `feature_flag:` line of any setting that names it. Not all settings are in `app/src/settings/`
+   - `crates/uncaged_features/src/lib.rs`: the variant, its entry in any `*_FLAGS` list, and its text in `flag_description()`
+   - build scripts and workflows that name the feature
 
-```rust
-#[derive(Sequence)]
-pub enum FeatureFlag {
-    // Remove YourFeatureName,
-}
-```
+4. Delete what is now unused, such as functions, settings and tests of the "off" case. Remove `override_enabled` calls for the flag.
 
-### 3. Remove from app/src/lib.rs
-Remove the conditional compilation directive:
+5. Search again. Only records of past decisions, such as `specs/`, may still have the names. Don't rewrite those. Then run the checks in `AGENTS.md` and try the feature in the app.
 
-```rust
-// Remove these lines:
-// #[cfg(feature = "your_feature_name")]
-// YourFeatureName,
-```
-
-### 4. Remove from DOGFOOD_FLAGS/PREVIEW_FLAGS/RELEASE_FLAGS
-If the flag was listed in any of these arrays in `features.rs`, remove it:
-
-```rust
-pub const DOGFOOD_FLAGS: &[FeatureFlag] = &[
-    // Remove FeatureFlag::YourFeatureName,
-];
-```
-
-### 5. Remove all runtime checks and dead code
-Find and remove all `FeatureFlag::YourFeatureName.is_enabled()` checks throughout the codebase:
-
-**Before:**
-```rust
-if FeatureFlag::YourFeatureName.is_enabled() {
-    // new behavior
-} else {
-    // old behavior (dead code)
-}
-```
-
-**After:**
-```rust
-// new behavior (unconditionally enabled)
-```
-
-Use ripgrep to find all occurrences:
-```bash
-rg "YourFeatureName" app/ uncaged_core/
-```
-
-### 6. Remove keybinding predicates
-If the feature flag was used in keybinding enabled predicates, remove the predicate:
-
-**Before:**
-```rust
-EditableBinding::new(
-    "action:name",
-    "Action description",
-    YourAction::Variant
-)
-.with_enabled(|| FeatureFlag::YourFeatureName.is_enabled())
-.with_key_binding("cmdorctrl-key")
-```
-
-**After:**
-```rust
-EditableBinding::new(
-    "action:name",
-    "Action description",
-    YourAction::Variant
-)
-.with_key_binding("cmdorctrl-key")
-```
-
-### 7. Clean up dead code branches
-Remove any code paths that were only executed when the feature was disabled (the `else` branches in feature checks). These are now dead code.
-
-### 8. Run tests and validation
-After removing the flag:
-
-```bash
-# Format and lint
-./script/format
-cargo clippy --workspace --all-targets --all-features --tests -- -D warnings
-
-# Run tests
-cargo nextest run --no-fail-fast --workspace --exclude command-signatures-v2
-
-# Build the app
-cargo run
-```
-
-## Best Practices
-
-- Remove feature flags promptly after they're no longer needed to reduce technical debt
-- When removing a flag, remove ALL related code (checks, dead branches, keybinding predicates)
-- Use grep/ripgrep to ensure you've found all occurrences
-- Test thoroughly after removal to ensure no regressions
-- Consider doing flag removal in a separate PR for easier review
-
-## Example Search Commands
-
-```bash
-# Find all occurrences of the flag name
-rg "YourFeatureName" app/ uncaged_core/
-
-# Find feature flag checks
-rg "FeatureFlag::YourFeatureName" app/
-
-# Find cfg attributes
-rg 'cfg\(feature = "your_feature_name"\)' app/
-```
+Do this in its own PR, so that it's easy to review.
