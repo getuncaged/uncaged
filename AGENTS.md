@@ -2,6 +2,14 @@
 
 This file provides guidance when working with code in this repository.
 
+## Before a Code Change
+
+Only when you're about to change code for a PR, such as a fix or a feature. Skip this for questions, reviews and exploring the code.
+
+- Read [How a Change Gets In](CONTRIBUTING.md#how-a-change-gets-in) in `CONTRIBUTING.md` and follow it. It starts with an issue.
+- If there is no issue yet, draft a short one and show the user its text before posting it.
+- Never open a public issue or PR for a security vulnerability that isn't public yet. Follow [`SECURITY.md`](SECURITY.md) instead.
+
 ## Development Commands
 
 ### Build and Run

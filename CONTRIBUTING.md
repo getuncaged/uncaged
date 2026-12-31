@@ -4,20 +4,17 @@ Thanks for helping improve Uncaged! Uncaged is a free, account-free, bring-your-
 
 Uncaged is an independent community fork. There is no company behind it, no CLA to sign, and no account required — contributions are accepted under the project's AGPL-3.0 license.
 
-## TL;DR
+## How a Change Gets In
 
-- Bug fixes are welcome once the report is actionable from the provided details.
-- Feature requests are best discussed on an issue first, so scope and design can be agreed before code is written.
-- Larger changes benefit from a written spec before implementation (see [Opening a Spec PR](#opening-a-spec-pr)).
-- Implementation PRs must include proof of manual testing.
+1. **Open an issue first**, for bugs too. Search the [existing ones](https://github.com/getuncaged/uncaged/issues) before you do. For a small fix, a short issue that says what's wrong is enough. A typo or a broken link doesn't need one. **Security problems never go in a public issue or PR:** follow [`SECURITY.md`](SECURITY.md) instead.
+2. **Then it depends on the change:**
+   - **Bug fix:** open the PR once the issue is clear.
+   - **Feature:** wait until a maintainer accepts the issue.
+   - **Large feature:** write a spec first (see [Opening a Spec PR](#opening-a-spec-pr)).
+3. **One change per PR**, with `Fixes #<number>` in the description, tests, and proof that you tried it (see [Testing](#testing)).
+4. **A maintainer reviews every PR**, including the maintainers' own, and merges it once CI is green.
 
-## How Contributing to Uncaged Works
-
-- **Issues are the starting point for everything.** Discussion, scoping, and design happen on the issue before any PR is opened.
-- **Feature requests differ from bug fixes:**
-  - Features benefit from a design discussion before implementation, so it's clear what's being built and why.
-  - For larger features, a written spec first (a *product spec* + *tech spec* committed under [`specs/`](specs/)) keeps scope and architecture reviewable before code is written.
-  - Bug fixes can go straight to a code PR once the report is reproducible or otherwise actionable; they do not require a spec unless the scope or design is unclear.
+The rest of this guide explains these steps.
 
 ## Filing a Good Issue
 
@@ -57,11 +54,12 @@ To open a spec PR:
 
 ## Opening a Code PR
 
-1. Branch from `main`. It holds the current app, and releases are built from it.
-2. Implement the change and add tests (see [Testing](#testing)).
-3. Run `./script/presubmit` and fix any failures before pushing.
-4. Open a PR against `main` using the [pull request template](.github/pull_request_template.md).
-5. Keep the PR focused on a single logical change and merge `main` in before the PR enters review.
+1. Make sure the change has an issue (see [How a Change Gets In](#how-a-change-gets-in)).
+2. Branch from `main`. It holds the current app, and releases are built from it.
+3. Implement the change and add tests (see [Testing](#testing)).
+4. Run `./script/presubmit` and fix any failures before pushing.
+5. Open a PR against `main` using the [pull request template](.github/pull_request_template.md), and link the issue with `Fixes #<number>`.
+6. Keep the PR focused on a single logical change and merge `main` in before the PR enters review.
 
 **You must include proof of [manual testing](#manual-testing)**. For small, isolated, and visual changes, you should include **before and after screenshots**. For larger, broad, or interactive changes, you should also include a **narrated screen recording**.
 
