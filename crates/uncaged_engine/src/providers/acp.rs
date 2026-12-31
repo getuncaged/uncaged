@@ -8,7 +8,8 @@
 //! so the agent keeps its own context (and doesn't re-pay a cold start every
 //! turn). A conversation maps 1:1 to a Warp tab's agent thread, so this is
 //! effectively "one CLI session per tab", which is what you want from a stateful
-//! CLI agent.
+//! CLI agent. Switching the conversation to another agent ends the session: the new
+//! agent starts its own, without the earlier messages.
 //!
 //! IMPORTANT, documented honestly: an ACP agent runs *its own* tool loop in its
 //! *own* process, so this path does NOT drive Warp's native client-side tools /
@@ -43,6 +44,10 @@ struct AcpSession {
     stdin: tokio::process::ChildStdin,
     lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     session_id: String,
+    /// The agent this is a session of: the command it was started with, and how it takes
+    /// its effort. The session, and its id, are never used for another one.
+    command: Vec<String>,
+    effort_via: AcpEffort,
     /// The folder the session works in. Kept so a reopened session resumes in the same
     /// place (Claude Code files its sessions by folder).
     working_directory: Option<String>,
@@ -202,6 +207,12 @@ impl AcpProvider {
         let slot = slot_for(&self.conversation_id);
         let mut guard = slot.lock().await;
 
+        // The conversation was switched to another agent. This comes first: nothing below may
+        // hand that agent the old one's session. Dropping the session stops its process.
+        if guard.as_ref().is_some_and(|session| !self.owns(session)) {
+            *guard = None;
+        }
+
         // (Re)establish the session if we don't have a live one. A previously
         // stored session whose child has exited is treated as absent so we
         // transparently respawn (e.g. the CLI crashed or was killed).
@@ -250,6 +261,11 @@ impl AcpProvider {
 
         let _ = tx.unbounded_send(ProviderEvent::Done);
         Ok(())
+    }
+
+    /// Whether `session` was opened with this agent.
+    fn owns(&self, session: &AcpSession) -> bool {
+        session.command == self.command && session.effort_via == self.effort_via
     }
 
     /// Spawn the CLI and complete the ACP handshake (`initialize` +
@@ -339,6 +355,8 @@ impl AcpProvider {
             stdin,
             lines,
             session_id,
+            command: self.command.clone(),
+            effort_via: self.effort_via,
             working_directory,
             model: self.model.clone(),
             effort: claude_code_effort.map(str::to_string),
