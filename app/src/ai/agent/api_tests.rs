@@ -1,6 +1,7 @@
 use uncaged_agent_api as api;
 
 use super::conversation_directories;
+use crate::ai::agent::task::Task;
 
 fn context_in(pwd: &str) -> Option<api::InputContext> {
     Some(api::InputContext {
@@ -53,6 +54,20 @@ fn task(id: &str, messages: Vec<api::Message>) -> api::Task {
         messages,
         ..Default::default()
     }
+}
+
+#[test]
+fn a_skill_sets_the_initial_directory_even_if_a_later_query_moves() {
+    let mut root = task("root", vec![skill_run_in("/first")]);
+    assert_eq!(
+        Task::api_task_initial_working_directory(&root).as_deref(),
+        Some("/first")
+    );
+    root.messages.push(query_in("/second"));
+    assert_eq!(
+        Task::api_task_initial_working_directory(&root).as_deref(),
+        Some("/first")
+    );
 }
 
 #[test]

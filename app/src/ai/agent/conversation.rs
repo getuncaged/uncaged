@@ -3581,18 +3581,15 @@ impl AIConversation {
                 }
             }
 
-            // Extract from UserQuery/SystemQuery attachments.
-            let attachments = match message.message.as_ref() {
-                Some(api::message::Message::UserQuery(user_query)) => user_query
-                    .referenced_attachments
-                    .values()
-                    .collect::<Vec<_>>(),
-                Some(api::message::Message::SystemQuery(_)) => {
-                    // SystemQuery doesn't have attachments currently.
-                    vec![]
-                }
-                _ => vec![],
+            // Skill runs store both references and context in the nested user query.
+            let query = match message.message.as_ref() {
+                Some(api::message::Message::UserQuery(query)) => Some(query),
+                Some(api::message::Message::InvokeSkill(skill)) => skill.user_query.as_ref(),
+                _ => None,
             };
+            let attachments = query
+                .into_iter()
+                .flat_map(|q| q.referenced_attachments.values());
 
             let msg_ts = message
                 .timestamp
@@ -3631,13 +3628,11 @@ impl AIConversation {
                 }
             }
 
-            // Extract from UserQuery/SystemQuery context blocks.
             let context_blocks = match message.message.as_ref() {
-                Some(api::message::Message::UserQuery(user_query)) => user_query.context.as_ref(),
                 Some(api::message::Message::SystemQuery(system_query)) => {
                     system_query.context.as_ref()
                 }
-                _ => None,
+                _ => query.and_then(|q| q.context.as_ref()),
             };
 
             if let Some(context) = context_blocks {
