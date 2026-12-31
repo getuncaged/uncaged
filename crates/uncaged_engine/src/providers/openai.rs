@@ -11,7 +11,6 @@ use futures::StreamExt as _;
 use futures::channel::mpsc;
 use futures::stream::BoxStream;
 use reqwest::header::HeaderMap;
-use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 
 use super::retry::{self, Next, Omissions, Retrier, SentEffort, SentRequest, Wire};
@@ -176,17 +175,13 @@ impl OpenAiProvider {
 
     fn request(&self, body: &Value) -> anyhow::Result<reqwest::RequestBuilder> {
         let headers = self.headers.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
-        let (client, base_url) = if headers.is_empty() {
-            let base_url = self.base_url.trim_end_matches('/').to_owned();
-            (reqwest::Client::new(), base_url)
+        let client = super::inference_client()?;
+        let base_url = if headers.is_empty() {
+            self.base_url.trim_end_matches('/').to_owned()
         } else {
-            let client = reqwest::Client::builder()
-                .redirect(Policy::none())
-                .build()?;
             // Exactly the URL the headers were checked for.
-            let base_url = crate::headers::endpoint(&self.base_url)
-                .ok_or_else(|| anyhow::anyhow!("Invalid URL for connection headers"))?;
-            (client, base_url)
+            crate::headers::endpoint(&self.base_url)
+                .ok_or_else(|| anyhow::anyhow!("Invalid URL for connection headers"))?
         };
         let url = format!("{base_url}/chat/completions");
         let mut builder = client
@@ -304,6 +299,7 @@ impl OpenAiProvider {
         tx: &mpsc::UnboundedSender<ProviderEvent>,
     ) -> anyhow::Result<StreamEnd> {
         let response = self.request(body)?.send().await?;
+        super::check_response(&response)?;
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();

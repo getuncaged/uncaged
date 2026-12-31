@@ -4,6 +4,34 @@ use super::*;
 use crate::model::AssistantTurn;
 
 #[test]
+fn agent_and_path_probe_explicitly_remove_the_model_key() {
+    // Inspect the commands without running a login shell or mutating the test process.
+    let probe = path_probe("shell");
+    assert!(
+        probe
+            .get_envs()
+            .any(|(k, v)| k == "UNCAGED_API_KEY" && v.is_none())
+    );
+
+    let cmd = agent_command("agent", &[], Some("agent-bin"));
+    for name in ["UNCAGED_API_KEY", "CLAUDECODE", "CLAUDE_CODE_SSE_PORT"] {
+        assert!(
+            cmd.as_std()
+                .get_envs()
+                .any(|(k, v)| k == name && v.is_none()),
+            "{name}"
+        );
+    }
+    assert!(
+        cmd.as_std()
+            .get_envs()
+            .any(|(k, v)| k == "PATH" && v.is_some_and(|path| path == "agent-bin"))
+    );
+    let inherited = agent_command("agent", &[], None);
+    assert!(!inherited.as_std().get_envs().any(|(k, _)| k == "PATH"));
+}
+
+#[test]
 fn prefers_allow_once_then_allow_always() {
     let params = json!({
         "options": [
@@ -175,6 +203,7 @@ mod fake_agent {
     /// for a line with an `id` waits for the reply, logged to `replies.jsonl`.
     const SCRIPT: &str = r#"
 dir="$1"
+[ -z "${UNCAGED_API_KEY+x}" ] || exit 1
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$dir/requests.jsonl"
   id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | head -n 1 | cut -d: -f2)

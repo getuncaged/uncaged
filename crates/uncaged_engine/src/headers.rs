@@ -76,6 +76,21 @@ pub(crate) fn endpoint(base: &str) -> Option<String> {
     .then(|| rejections::endpoint_key("openai_compatible", base))
 }
 
+/// Describe a redirect without exposing the response body or the full Location.
+/// Relative targets are resolved for display only.
+pub(crate) fn redirect_message(url: &Url, headers: &HeaderMap) -> String {
+    let destination = headers
+        .get(reqwest::header::LOCATION)
+        .and_then(|location| location.to_str().ok())
+        .and_then(|location| url.join(location).ok())
+        .filter(|target| matches!(target.scheme(), "http" | "https"))
+        .map(|target| format!(" to {}", target.origin().ascii_serialization()))
+        .unwrap_or_default();
+    format!(
+        "The server redirected the request{destination}. Check the final API base URL and path in Settings."
+    )
+}
+
 /// Clones belong to the same conversation. Independent of its debugging ID.
 #[derive(Default, Clone)]
 pub struct SessionIds(Arc<Mutex<BTreeMap<String, Uuid>>>);
