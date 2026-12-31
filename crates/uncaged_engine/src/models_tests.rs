@@ -1952,6 +1952,33 @@ fn go_catalog_does_not_retry_rejected_credentials_or_cache_partial_keys() {
     assert_eq!(server.seen().len(), 1);
 }
 
+/// #173 review: discovery never sends a secret header, but a server's error can still have
+/// one in it.
+#[test]
+fn a_secret_header_stays_out_of_discovery_errors_and_the_cache() {
+    let server = FakeServer::start(|_| (403, None, format!("{}team-sentinel", "a".repeat(195))));
+    let mut conn = connection("custom", "custom", &server.base_url, Some("key-sentinel"));
+    conn.headers = serde_json::from_value(json!({
+        "X-Team":{"secret":"team-sentinel","destination":server.base_url}
+    }))
+    .unwrap();
+    let path = temp_cache();
+    let url = Url::parse(&format!("{}/models", server.base_url)).unwrap();
+    let err = refresh_using(&conn, &path, || {
+        fetcher(&conn, &server.base_url, FAST)?
+            .get_json(&url)
+            .map(|_| Found::complete(Vec::new()))
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("403"), "{err}");
+    assert!(!err.contains("team"), "{err}");
+    let cached = std::fs::read_to_string(&path).unwrap();
+    assert!(cached.contains("403") && !cached.contains("team"));
+    let seen = server.seen();
+    assert!(!seen.is_empty() && seen.iter().all(|r| !r.headers.contains_key("x-team")));
+}
+
 #[test]
 fn unusable_go_catalog_preserves_last_good_metadata_on_disk() {
     let server = FakeServer::start(|path| match path {

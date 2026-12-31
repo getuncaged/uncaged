@@ -846,7 +846,7 @@ fn the_limits_lay_out_in_every_state() {
             let widths: Vec<f32> = app.update(|ctx| {
                 let mut updated: std::collections::HashSet<_> = editor
                     .as_ref(ctx)
-                    .editors()
+                    .editors(ctx)
                     .into_iter()
                     .map(|field| field.id())
                     .collect();
@@ -1189,9 +1189,9 @@ fn a_cli_agents_tab_order_has_no_key_field() {
         initialize_app(&mut app);
         let (editor, _) = editor_on_saved_connection(&mut app);
         editor.update(&mut app, |editor, ctx| {
-            assert!(editor.editors().contains(&&editor.api_key_editor));
+            assert!(editor.editors(ctx).contains(&&editor.api_key_editor));
             editor.set_kind(EndpointKind::Cli, ctx);
-            assert!(!editor.editors().contains(&&editor.api_key_editor));
+            assert!(!editor.editors(ctx).contains(&&editor.api_key_editor));
         });
     });
 }
@@ -1822,4 +1822,134 @@ fn the_context_window_can_be_focused_from_outside() {
             assert!(editor.context_window_editor.is_focused(ctx))
         });
     });
+}
+
+/// #173: the header rows are part of the form: in its Tab order after the key, in what
+/// Save sends, and gone after closing.
+#[test]
+fn headers_are_saved_with_the_form_and_a_failure_scrolls_to_its_row() {
+    use crate::uncaged::{HeaderEdit, HeaderKind, HeaderRowView, HeaderValueEdit};
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (window_id, editor) = editor_in_short_window(&mut app);
+        let saved = SavedHeaders {
+            rows: (0..8)
+                .map(|n| HeaderRowView {
+                    name: format!("X-Team-{n}"),
+                    kind: HeaderKind::Secret {
+                        destination: "https://api.openai.com/v1".into(),
+                    },
+                })
+                .collect(),
+            unreadable: false,
+        };
+        editor.update(&mut app, |editor, ctx| {
+            editor.set_headers(Some(saved.clone()), ctx)
+        });
+        let fields = editor.read(&app, |editor, ctx| {
+            let fields = editor.editors(ctx);
+            let key = fields
+                .iter()
+                .position(|field| **field == editor.api_key_editor);
+            assert_eq!(*fields[key.unwrap() + 17], editor.model_rows[0].name_editor);
+            fields[key.unwrap() + 1..key.unwrap() + 17]
+                .iter()
+                .map(|field| (*field).clone())
+                .collect::<Vec<_>>()
+        });
+
+        let events = saved_events(&mut app, &editor);
+        editor.update(&mut app, |editor, ctx| editor.save(ctx));
+        match events.borrow().as_slice() {
+            [CustomEndpointModalEvent::SaveEndpoint { headers, .. }] => {
+                let headers = headers.as_ref().unwrap();
+                assert_eq!(headers.before, saved.rows);
+                assert_eq!(
+                    headers.rows[7],
+                    HeaderEdit {
+                        name: "X-Team-7".into(),
+                        value: HeaderValueEdit::Keep(7),
+                    }
+                );
+            }
+            other => panic!("expected one save, got {other:?}"),
+        }
+
+        // The last row's value.
+        assert!(!is_in_view(&app, window_id, &fields[15]));
+        let failure = HeaderFailure {
+            row: Some(7),
+            in_value: true,
+            reason: "No good.".into(),
+        };
+        assert!(editor.update(&mut app, |editor, ctx| {
+            editor.show_header_failure(&failure, ctx)
+        }));
+        assert!(is_in_view(&app, window_id, &fields[15]));
+        // The explanation is right under the field.
+        let field = painted_field(&app, window_id, &fields[15]);
+        let row = app.read(|ctx| {
+            let presenter = ctx.presenter(window_id).unwrap();
+            let presenter = presenter.borrow();
+            let id = format!("connection_header_row_{}", fields[14].id());
+            presenter.position_cache().get_position(&id).unwrap()
+        });
+        assert!(row.max_y() > field.max_y() + LABEL_FONT_SIZE);
+        assert!(painted_viewport(&app, window_id)
+            .dilate(0.5)
+            .contains_rect(row));
+        assert!(fields[15].read(&app, |field, _| field.is_focused()));
+
+        editor.update(&mut app, |editor, ctx| {
+            editor.focus_next_editor(&fields[15], ctx);
+        });
+        let model = editor.read(&app, |editor, _| editor.model_rows[0].name_editor.clone());
+        assert!(model.read(&app, |field, _| field.is_focused()));
+
+        editor.update(&mut app, |editor, ctx| {
+            editor.on_close(ctx);
+            assert_eq!(editor.headers.as_ref(ctx).edits(ctx), None);
+        });
+    });
+}
+
+/// #173: the engine's refusal reaches the editor as a row and a field, not only as text.
+#[test]
+fn a_refused_header_is_reported_by_row() {
+    use crate::uncaged::{ConnectionEdit, HeaderEdit, HeaderValueEdit};
+    let id = save_openai_connection();
+    let save = |rows: Vec<(&str, &str)>, url: &str| {
+        let edit = ConnectionEdit {
+            label: "OpenAI".into(),
+            base_url: url.into(),
+            model: "gpt-5".into(),
+            api_key: Some(String::new()),
+            headers: Some(HeaderEdits {
+                before: Vec::new(),
+                rows: rows
+                    .into_iter()
+                    .map(|(name, value)| HeaderEdit {
+                        name: name.into(),
+                        value: HeaderValueEdit::Secret(value.into()),
+                    })
+                    .collect(),
+            }),
+            ..Default::default()
+        };
+        crate::uncaged::update(&id, edit).unwrap_err()
+    };
+    let url = "https://api.openai.com/v1";
+    let failure = |error: crate::uncaged::SaveError| {
+        assert!(!format!("{error:?}").contains("sentinel"));
+        error.header.map(|header| (header.row, header.in_value))
+    };
+    let host = save(vec![("X-Team", "sentinel"), ("Host", "sentinel")], url);
+    assert_eq!(failure(host), Some((Some(1), false)));
+    let lines = save(vec![("X-Team", "sentinel\ntwo")], url);
+    assert_eq!(failure(lines), Some((Some(0), true)));
+    let query = save(vec![("X-Team", "sentinel")], "https://api.openai.com/v1?a");
+    assert_eq!(failure(query), Some((None, false)));
+    // Not about a header: the key is for another server.
+    let moved = save(vec![("X-Team", "sentinel")], "https://example.org/v1");
+    assert_eq!(failure(moved), None);
 }

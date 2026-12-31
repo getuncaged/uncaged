@@ -109,7 +109,7 @@ use crate::editor::{EditorView, Event as EditorEvent, TextOptions};
 use crate::menu::{MenuItem, MenuItemFields};
 use crate::settings::AISettings;
 use crate::ui_components::icons::Icon;
-use crate::uncaged::ModelLimits;
+use crate::uncaged::{HeaderEdits, ModelLimits};
 use crate::util::bindings;
 use crate::view_components::dropdown::DropdownAction;
 use crate::view_components::{Dropdown, DropdownItem};
@@ -144,6 +144,8 @@ struct UncagedEditorFields<'a> {
     default_max_output: Option<u32>,
     /// The models whose token limits were edited.
     limits: &'a BTreeMap<String, ModelLimits>,
+    /// The changes to the request headers; `None` keeps them.
+    headers: &'a Option<HeaderEdits>,
 }
 
 /// Leading brand-icon size for connection rows and gallery tiles (kept
@@ -1904,6 +1906,8 @@ impl AISettingsPageView {
             conn.effort_style.clone(),
             ctx,
         );
+        self.custom_endpoint_modal_state
+            .set_headers(conn.headers.clone(), ctx);
         self.custom_endpoint_modal_state.open(ctx);
         ctx.emit(AISettingsPageEvent::ShowModal);
         ctx.notify();
@@ -1927,6 +1931,7 @@ impl AISettingsPageView {
             effort,
             default_max_output,
             limits,
+            headers,
         } = fields;
         let model = models
             .first()
@@ -1965,6 +1970,7 @@ impl AISettingsPageView {
             effort_style: effort.style.clone(),
             default_max_output,
             model_limits: limits.clone(),
+            headers: headers.clone(),
         };
         let result = match pending {
             PendingUncagedConnection::Existing(id) => {
@@ -1997,7 +2003,15 @@ impl AISettingsPageView {
                 self.uncaged_error_toast(message.to_string(), ctx);
             }
             // Keep the editor open so nothing typed is lost.
-            Err(err) => self.uncaged_error_toast(err, ctx),
+            Err(err) => {
+                let shown = err.header.is_some_and(|failure| {
+                    self.custom_endpoint_modal_state
+                        .show_header_failure(&failure, ctx)
+                });
+                if !shown {
+                    self.uncaged_error_toast(err.message, ctx);
+                }
+            }
         }
         ctx.notify();
     }
@@ -2067,6 +2081,7 @@ impl AISettingsPageView {
                 effort,
                 default_max_output,
                 limits,
+                headers,
             }
             | CustomEndpointModalEvent::SaveEndpoint {
                 name,
@@ -2076,6 +2091,7 @@ impl AISettingsPageView {
                 effort,
                 default_max_output,
                 limits,
+                headers,
                 ..
             } => {
                 // Uncaged has no custom inference entitlement, so the modal only
@@ -2090,6 +2106,7 @@ impl AISettingsPageView {
                             effort,
                             default_max_output: *default_max_output,
                             limits,
+                            headers,
                         };
                         self.commit_uncaged_connection(&pending, fields, ctx)
                     }
