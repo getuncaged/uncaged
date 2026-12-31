@@ -52,7 +52,7 @@ To run the app with it on: `./script/run --features your_feature`.
 ## Good to know
 
 - `DOGFOOD_FLAGS`, `PREVIEW_FLAGS` and `LOCAL_FLAGS` are left over from Warp. Adding a flag there doesn't turn it on in the app.
-- The settings schema still uses those lists. A public setting with a `feature_flag` is missing from it unless the flag is in `DOGFOOD_FLAGS`, `PREVIEW_FLAGS`, `RELEASE_FLAGS` or `DEBUG_FLAGS`, even if the app turns the flag on another way (issue #197). `promote-feature` says what to do.
+- If a public setting only makes sense with the feature, add `feature_flag: FeatureFlag::YourFeature` to it. The settings schema then leaves it out until release builds turn the flag on.
 - Debug builds also turn on `DEBUG_FLAGS`. Builds with the Cargo feature `release_bundle`, which `script/*/bundle` adds, turn on `RELEASE_FLAGS`.
 - Only flags in `RUNTIME_FEATURE_FLAGS` can be switched from the menu of a debug build.
 - Use one flag for the whole feature, not one per place in the code.

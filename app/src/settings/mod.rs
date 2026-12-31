@@ -23,6 +23,7 @@ mod onboarding;
 mod pane;
 mod privacy;
 mod same_line_prompt_block;
+pub mod schema;
 mod scroll;
 mod ssh;
 mod theme;
