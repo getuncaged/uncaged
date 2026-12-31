@@ -2,18 +2,17 @@
 //!
 //! Usage:
 //! ```
-//! cargo run --bin generate_settings_schema -- [--channel dev|preview|stable] [output_path]
+//! cargo run --bin generate_settings_schema -- [--channel oss] [output_path]
 //! ```
+//!
+//! The schema lists the settings a release build has. The channel is only named in the schema's
+//! description, and doesn't change which settings are listed.
 
-use std::collections::HashSet;
 use std::io::Write;
 
 use schemars::SchemaGenerator;
 use serde_json::{Map, Value};
-use settings::schema::SettingSchemaEntry;
-use uncaged_core::features::{
-    FeatureFlag, DEBUG_FLAGS, DOGFOOD_FLAGS, PREVIEW_FLAGS, RELEASE_FLAGS,
-};
+use uncaged::settings::schema::release_settings;
 
 /// Ensures all `inventory::submit!` registrations from the app crate's
 /// dependency tree are linked into the binary.
@@ -86,28 +85,6 @@ fn strip_empty_enum_entries(value: &mut Value) {
     }
 }
 
-fn active_flags_for_channel(channel: &str) -> HashSet<FeatureFlag> {
-    let mut flags = HashSet::new();
-
-    let flag_lists: &[&[FeatureFlag]] = match channel {
-        "stable" => &[RELEASE_FLAGS],
-        "preview" => &[RELEASE_FLAGS, PREVIEW_FLAGS],
-        "dev" => &[RELEASE_FLAGS, PREVIEW_FLAGS, DOGFOOD_FLAGS, DEBUG_FLAGS],
-        other => {
-            eprintln!("Unknown channel '{other}', defaulting to dev");
-            &[RELEASE_FLAGS, PREVIEW_FLAGS, DOGFOOD_FLAGS, DEBUG_FLAGS]
-        }
-    };
-
-    for list in flag_lists {
-        for flag in *list {
-            flags.insert(*flag);
-        }
-    }
-
-    flags
-}
-
 /// Creates intermediate hierarchy objects so that a setting at e.g.
 /// `appearance.text` is nested under `properties.appearance.properties.text.properties`.
 fn ensure_hierarchy<'a>(
@@ -146,7 +123,7 @@ fn main() {
 
     let args: Vec<String> = std::env::args().collect();
 
-    let mut channel = "dev";
+    let mut channel = "oss";
     let mut output_path: Option<&str> = None;
     let mut i = 1;
     while i < args.len() {
@@ -168,24 +145,11 @@ fn main() {
         i += 1;
     }
 
-    let active_flags = active_flags_for_channel(channel);
     let mut generator = SchemaGenerator::default();
     let mut root_properties = Map::new();
     let mut entry_count = 0;
 
-    for entry in inventory::iter::<SettingSchemaEntry> {
-        // Skip private settings
-        if entry.is_private {
-            continue;
-        }
-
-        // Skip settings whose feature flag is not active
-        if let Some(flag) = entry.feature_flag {
-            if !active_flags.contains(&flag) {
-                continue;
-            }
-        }
-
+    for entry in release_settings() {
         let type_schema = (entry.schema_fn)(&mut generator);
 
         let mut schema_value: Value = type_schema.to_value();

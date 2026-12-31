@@ -19,14 +19,7 @@ Uncaged has one channel, so a feature is either off by default or on for everyon
 
 2. Add the Cargo feature to `default` in `app/Cargo.toml`. Prefer this to `RELEASE_FLAGS`, which only applies to builds made with the `release_bundle` Cargo feature, so `./script/run` wouldn't have the feature.
 
-3. Check whether a public setting depends on the flag:
-
-   ```bash
-   git grep -nE 'feature_flag:.*YourFeature' -- app crates
-   ```
-
-   - If one does, the settings schema only includes it when the flag is in one of the lists in `crates/uncaged_features/src/lib.rs`: `DOGFOOD_FLAGS`, `PREVIEW_FLAGS`, `RELEASE_FLAGS` or `DEBUG_FLAGS`. If it's in none, add it to `DOGFOOD_FLAGS`. This is a workaround until issue #197 is fixed.
-   - If none does, remove the flag from `DOGFOOD_FLAGS` and `PREVIEW_FLAGS`.
+3. Remove the flag from `DOGFOOD_FLAGS` and `PREVIEW_FLAGS` in `crates/uncaged_features/src/lib.rs`, if it's there.
 
 4. Try the feature in the app without extra options. Unit tests start with every flag off, so check that the feature's tests turn it on with `override_enabled(true)`.
 
