@@ -38,6 +38,9 @@ fn isolate() -> PathBuf {
             "UNCAGED_PROVIDER",
             "UNCAGED_ENABLED",
             "UNCAGED_API_KEY",
+            "UNCAGED_BASE_URL",
+            "UNCAGED_MODEL",
+            "UNCAGED_ACP_COMMAND",
             "UNCAGED_MODEL_CACHE",
         ] {
             std::env::remove_var(k);
@@ -2032,4 +2035,107 @@ fn a_config_that_takes_the_connections_effort_also_takes_how_its_sent() {
         let own = after(script(r#","model_controls":{"effort":"auto"}"#));
         assert_eq!(own["provider"]["model_controls"], json!({"effort": "auto"}));
     }
+}
+
+/// #202: the app shows what answers, which isn't always the active connection.
+#[test]
+fn what_answers_is_a_saved_connection_or_a_provider_from_outside() {
+    use connections::Answering;
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    let add = |model: &str| {
+        let edit = fields(
+            model.into(),
+            "http://localhost:11434/v1".into(),
+            model.into(),
+            None,
+            vec![],
+        );
+        connections::add_configured("custom", edit).unwrap().id
+    };
+    let first = add("first");
+    let engine_for_first = std::fs::read_to_string(dir.join("engine.json")).unwrap();
+    let second = add("second");
+    connections::set_active(&second).unwrap();
+    let answering = || connections::answering(&connections::load());
+    let saved = || match answering() {
+        Some(Answering::Saved(id)) => id,
+        other => panic!("{other:?}"),
+    };
+    let outside = || match answering() {
+        Some(Answering::Outside(conn)) => conn,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(saved(), second);
+    assert_eq!(config::overriding_variable(), None);
+
+    // `engine.json` can have a saved connection's model that isn't the active one's.
+    std::fs::write(dir.join("engine.json"), engine_for_first).unwrap();
+    config::reload();
+    assert_eq!(saved(), first);
+
+    std::fs::write(
+        dir.join("engine.json"),
+        r#"{"enabled":true,"provider":{"kind":"acp","command":["claude"]}}"#,
+    )
+    .unwrap();
+    config::reload();
+    let conn = outside();
+    assert_eq!((conn.wire.as_str(), conn.model.as_str()), ("cli", ""));
+    assert_eq!(conn.label, "claude");
+
+    // Choosing a connection doesn't change what a variable set up.
+    // SAFETY: ENV_LOCK is held.
+    unsafe { std::env::set_var("UNCAGED_PROVIDER", "ollama") };
+    connections::set_active(&first).unwrap();
+    assert_eq!(outside().preset, "ollama");
+    assert_eq!(config::overriding_variable(), Some("UNCAGED_PROVIDER"));
+    // Not even when it's the same as the chosen connection.
+    unsafe { std::env::set_var("UNCAGED_MODEL", "first") };
+    config::reload();
+    assert_eq!(outside().model, "first");
+    assert!(connections::answering_connection().is_none());
+    unsafe { std::env::set_var("UNCAGED_ENABLED", "0") };
+    config::reload();
+    assert!(answering().is_none());
+    assert_eq!(config::overriding_variable(), Some("UNCAGED_ENABLED"));
+    unsafe {
+        std::env::remove_var("UNCAGED_ENABLED");
+        // Not a provider Uncaged knows, so it's ignored.
+        std::env::set_var("UNCAGED_PROVIDER", "unknown");
+    }
+    config::reload();
+    assert_eq!(saved(), first);
+    assert_eq!(config::overriding_variable(), None);
+    unsafe {
+        std::env::remove_var("UNCAGED_PROVIDER");
+        std::env::remove_var("UNCAGED_MODEL");
+    }
+    config::reload();
+}
+
+/// #202 review: headers this version can't use are kept and projected as they are.
+#[test]
+fn a_connection_with_unreadable_headers_is_still_the_one_that_answers() {
+    use connections::Answering;
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = isolate();
+    std::fs::write(
+        dir.join("connections.json"),
+        r#"{"connections":[{"id":"a","preset":"custom","label":"A","wire":"openai_compatible","base_url":"https://example.org/v1","model":"m","headers":[]}],"active_id":"a"}"#,
+    )
+    .unwrap();
+    connections::set_active("a").unwrap();
+    let answering = || connections::answering(&connections::load());
+    assert!(matches!(answering(), Some(Answering::Saved(id)) if id == "a"));
+
+    let engine = dir.join("engine.json");
+    let mut other: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&engine).unwrap()).unwrap();
+    other["provider"]["headers"] = serde_json::json!({"X-Other": "value"});
+    std::fs::write(&engine, other.to_string()).unwrap();
+    config::reload();
+    assert!(matches!(answering(), Some(Answering::Outside(_))));
 }

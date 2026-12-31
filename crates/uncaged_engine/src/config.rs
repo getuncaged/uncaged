@@ -348,12 +348,33 @@ fn load_from_disk_and_env() -> Option<UncagedConfig> {
     }
 
     // `UNCAGED_ENABLED` can force-enable/disable whatever was loaded.
-    if let Ok(flag) = std::env::var("UNCAGED_ENABLED")
+    if let Some(enabled) = enabled_by_env()
         && let Some(c) = config.as_mut()
     {
-        c.enabled = matches!(flag.as_str(), "1" | "true" | "yes" | "on");
+        c.enabled = enabled;
     }
     config
+}
+
+fn enabled_by_env() -> Option<bool> {
+    let flag = std::env::var("UNCAGED_ENABLED").ok()?;
+    Some(matches!(flag.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// The environment variable that keeps a saved choice of model from being used, if one
+/// does: `UNCAGED_PROVIDER` with a provider of its own, or `UNCAGED_ENABLED` when it
+/// turns the engine off.
+pub fn overriding_variable() -> Option<&'static str> {
+    if enabled_by_env() == Some(false) {
+        Some("UNCAGED_ENABLED")
+    } else {
+        is_provider_from_env().then_some("UNCAGED_PROVIDER")
+    }
+}
+
+/// Whether `UNCAGED_PROVIDER` sets up the provider, whatever `engine.json` says.
+pub(crate) fn is_provider_from_env() -> bool {
+    read_env_config().is_some()
 }
 
 fn read_file_config() -> Option<UncagedConfig> {
