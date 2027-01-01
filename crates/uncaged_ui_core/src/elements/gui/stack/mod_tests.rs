@@ -233,6 +233,71 @@ impl TypedActionView for RelativePositionedView {
 }
 
 #[test]
+fn nested_menu_receives_clicks_over_a_clipped_field() {
+    struct Modal(Rc<RefCell<Vec<&'static str>>>);
+
+    impl Entity for Modal {
+        type Event = ();
+    }
+
+    impl TypedActionView for Modal {
+        type Action = ();
+    }
+
+    impl crate::core::View for Modal {
+        fn ui_name() -> &'static str {
+            "modal"
+        }
+
+        fn render(&self, _: &AppContext) -> Box<dyn Element> {
+            let target = |name: &'static str, width| {
+                let clicks = self.0.clone();
+                EventHandler::new(
+                    ConstrainedBox::new(Rect::new().finish())
+                        .with_width(width)
+                        .with_height(50.)
+                        .finish(),
+                )
+                .on_left_mouse_down(move |_, _, _| {
+                    clicks.borrow_mut().push(name);
+                    DispatchEventResult::StopPropagation
+                })
+                .finish()
+            };
+            let mut modal = Stack::new();
+            modal.add_overlay_child(target("menu", 50.));
+            modal.add_child(Clipped::new(target("field", 100.)).finish());
+            let mut root = Stack::new();
+            root.add_overlay_child(modal.finish());
+            root.finish()
+        }
+    }
+
+    App::test((), |mut app| async move {
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let (window_id, _view) =
+            app.add_window(WindowStyle::NotStealFocus, |_| Modal(clicks.clone()));
+        app.update(|ctx| ctx.simulate_render_frame(window_id));
+        let presenter = app.presenter(window_id).unwrap();
+        for x in [25., 75.] {
+            app.update(|ctx| {
+                ctx.simulate_window_event(
+                    Event::LeftMouseDown {
+                        position: vec2f(x, 25.),
+                        modifiers: Default::default(),
+                        click_count: 1,
+                        is_first_mouse: false,
+                    },
+                    window_id,
+                    presenter.clone(),
+                );
+            });
+        }
+        assert_eq!(*clicks.borrow(), ["menu", "field"]);
+    });
+}
+
+#[test]
 fn test_paint_sets_z_index() {
     App::test((), |mut app| async move {
         let app = &mut app;

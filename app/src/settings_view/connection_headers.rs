@@ -289,13 +289,6 @@ impl ConnectionHeaders {
         editors
     }
 
-    /// Whether one of the rows' menus is open.
-    pub fn has_open_menu(&self, app: &AppContext) -> bool {
-        self.rows
-            .iter()
-            .any(|row| row.source_dropdown.as_ref(app).is_expanded())
-    }
-
     fn new_editor(
         &self,
         is_password: bool,
