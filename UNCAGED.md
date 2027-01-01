@@ -101,9 +101,10 @@ one is projected into `engine.json` — everything stays on your machine.
 The script writes `~/.uncaged/engine.json`. The app reads that file when it starts, so
 restart Uncaged after you run the script or edit the file. If you have no saved
 connections yet, the model also shows up in Settings. If you do, add it in Settings
-instead. The model picker keeps showing the saved connection, even when a different model
-in `engine.json` or an env var answers, and the next change to a saved connection, its model
-or its effort replaces the file. You can also use env vars (`UNCAGED_ENABLED=1 UNCAGED_PROVIDER=ollama UNCAGED_MODEL=...`)
+instead. If a model in `engine.json`
+or an env var answers instead of a saved connection, the model picker shows it and says where
+it comes from. The next change to a saved connection, its model or its effort replaces the
+file. You can also use env vars (`UNCAGED_ENABLED=1 UNCAGED_PROVIDER=ollama UNCAGED_MODEL=...`)
 or edit the file directly:
 
 ```jsonc

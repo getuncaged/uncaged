@@ -133,8 +133,8 @@ Go through the [pre-release checklist](#pre-release-checklist) first. Then:
    If you restart a macOS build after this, it replaces the notes again, so run the command
    once more when it's done.
 5. **Update the package managers:** [Homebrew](#homebrew-cask-macos) by hand.
-   For [winget](#winget-windows), start the workflow by hand. Its automatic run skips a
-   pre-release, so it has normally done nothing at this point.
+   [winget](#winget-windows) is submitted automatically if the release was already marked as
+   latest when the Windows builds finished. Otherwise, start that workflow by hand.
 
 Because the app is ad-hoc signed (no Apple Developer ID), macOS Gatekeeper marks
 it as quarantined on download. Tell users to clear it once after dragging the app
@@ -279,8 +279,8 @@ winget install Uncaged.Uncaged
 [`uncaged-winget.yml`](.github/workflows/uncaged-winget.yml) once both Windows builds are
 done. It opens the PR to [`microsoft/winget-pkgs`](https://github.com/microsoft/winget-pkgs)
 with `wingetcreate`. It needs the repository secret `WINGET_TOKEN`, and skips a release that
-is still a pre-release. With the steps in [Distribute](#4-distribute) that is the normal
-case, so start it yourself after marking the release as latest:
+is still a pre-release. If it was skipped, start it yourself after marking the release as
+latest. Check for an open PR for the version first, or you submit it twice:
 
 ```bash
 gh workflow run uncaged-winget.yml -R getuncaged/uncaged -f tag=vX.Y.Z
