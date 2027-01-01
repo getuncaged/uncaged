@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use uncaged_agent_api as api;
 
 use crate::ai::agent::api::convert_conversation::*;
+use crate::ai::agent::api::user_inputs_from_messages;
 use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::agent::{AIAgentInput, UserQueryMode};
 
@@ -389,6 +390,78 @@ fn test_into_exchanges_basic() {
             "Each exchange should have one input"
         );
     }
+}
+
+#[test]
+fn skill_context_and_files_survive_restore_and_shared_view() {
+    let mut task = api::Task::default();
+    task.messages.push(api::Message {
+        id: "run".into(),
+        request_id: "request".into(),
+        message: Some(api::message::Message::InvokeSkill(
+            api::message::InvokeSkill {
+                skill: Some(test_skill()),
+                user_query: Some(api::message::UserQuery {
+                    query: "check this".into(),
+                    context: Some(api::InputContext {
+                        directory: Some(api::input_context::Directory {
+                            pwd: "/work".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    referenced_attachments: HashMap::from([(
+                        "file".into(),
+                        api::Attachment {
+                            value: Some(api::attachment::Value::FilePathReference(
+                                api::FilePathReference {
+                                    file_path: "/work/main.rs".into(),
+                                },
+                            )),
+                        },
+                    )]),
+                    ..Default::default()
+                }),
+            },
+        )),
+        ..Default::default()
+    });
+    let shared = user_inputs_from_messages(&task.messages);
+    let exchanges = task.into_exchanges(AIConversationId::new());
+    assert_eq!(exchanges[0].working_directory.as_deref(), Some("/work"));
+    for inputs in [shared.as_slice(), exchanges[0].input.as_slice()] {
+        let [AIAgentInput::InvokeSkill {
+            context,
+            user_query: Some(query),
+            ..
+        }] = inputs
+        else {
+            panic!("missing skill input");
+        };
+        assert!(context.iter().any(|item| matches!(item, AIAgentContext::Directory { pwd: Some(pwd), .. } if pwd == "/work")));
+        assert_eq!(query.query, "check this");
+        assert!(matches!(query.referenced_attachments.get("file"),
+            Some(crate::ai::agent::AIAgentAttachment::FilePathReference { file_path, .. }) if file_path == "/work/main.rs"));
+    }
+}
+
+#[test]
+fn first_token_timing_skips_skill_input() {
+    let mut invocation = api::Message {
+        message: Some(api::message::Message::InvokeSkill(Default::default())),
+        ..Default::default()
+    };
+    invocation.timestamp.get_or_insert_default().seconds = 10;
+    let mut reply = api::Message {
+        message: Some(api::message::Message::AgentOutput(Default::default())),
+        ..Default::default()
+    };
+    reply.timestamp.get_or_insert_default().seconds = 13;
+    let start = proto_timestamp_to_local_datetime(10, 0);
+    assert_eq!(
+        compute_time_to_first_token_ms_from_messages(start, [&invocation, &reply].into_iter()),
+        Some(3000)
+    );
 }
 
 #[test]

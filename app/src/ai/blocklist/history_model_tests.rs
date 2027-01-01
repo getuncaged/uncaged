@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local, Utc};
 use itertools::Itertools;
+use uncaged_agent_api as api;
 use uncaged_agent_api::response_event::stream_finished;
 use uncaged_cli::agent::Harness;
 use uncaged_ui::{App, EntityId};
@@ -407,6 +408,59 @@ fn test_initialize_historical_conversations_resolves_parent_agent_id_children_vi
                 &[child_id],
                 "parent_agent_id-only children should be indexed under their resolved parent",
             );
+        });
+    });
+}
+
+#[test]
+fn skill_only_conversations_stay_in_history_with_or_without_arguments() {
+    App::test((), |app| async move {
+        let make = |args: &str, title: &str| {
+            let id = AIConversationId::new();
+            let mut msg = create_user_query_message("run", "root", "request", args);
+            msg.message = Some(api::message::Message::InvokeSkill(
+                api::message::InvokeSkill {
+                    skill: Some(api::Skill {
+                        descriptor: Some(api::SkillDescriptor {
+                            name: "tidy".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    user_query: Some(api::message::UserQuery {
+                        query: args.into(),
+                        ..Default::default()
+                    }),
+                },
+            ));
+            (
+                id,
+                AgentConversation {
+                    conversation: AgentConversationRecord {
+                        id: 0,
+                        conversation_id: id.to_string(),
+                        conversation_data: "{}".into(),
+                        last_modified_at: Utc::now().naive_utc(),
+                    },
+                    tasks: vec![api::Task {
+                        id: "root".into(),
+                        messages: vec![msg],
+                        description: title.into(),
+                        ..Default::default()
+                    }],
+                },
+            )
+        };
+        let (bare, a) = make("", "");
+        let (typed, b) = make("src", "Title");
+        let history = app.add_singleton_model(|_| BlocklistAIHistoryModel::new(vec![], &[a, b]));
+        history.read(&app, |model, _| {
+            let first = model.get_conversation_metadata(&bare).unwrap();
+            assert_eq!(first.initial_query, "/tidy");
+            assert_eq!(first.title, "/tidy");
+            let second = model.get_conversation_metadata(&typed).unwrap();
+            assert_eq!(second.initial_query, "/tidy src");
+            assert_eq!(second.title, "Title");
         });
     });
 }

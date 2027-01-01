@@ -11,15 +11,15 @@ use ai::agent::action_result::{
     AskUserQuestionAnswerItem, AskUserQuestionResult, FetchConversationResult, ReadSkillResult,
     SendMessageToAgentResult, StartAgentResult, StartAgentVersion,
 };
-use ai::skills::{ParsedSkill, SkillPathOrigin};
+use ai::skills::SkillPathOrigin;
 use chrono::{DateTime, Local, TimeZone};
 use uncaged_agent_api as api;
 use uncaged_agent_api::ask_user_question_result::answer_item::Answer as AskUserQuestionAnswer;
 use uncaged_core::command::ExitCode;
 
 use crate::ai::agent::api::convert_from::{
-    convert_user_query_mode, ConversionParams, ConvertAPIMessageToClientOutputMessage,
-    MaybeAIAgentOutputMessage,
+    convert_skill_input, convert_user_query_mode, ConversionParams,
+    ConvertAPIMessageToClientOutputMessage, MaybeAIAgentOutputMessage,
 };
 use crate::ai::agent::conversation::{update_todo_list_from_todo_op, AIConversationId};
 use crate::ai::agent::task::TaskId;
@@ -392,30 +392,9 @@ impl ConvertToExchanges for &api::Task {
                     false
                 }
                 api::message::Message::InvokeSkill(invoke_skill) => {
-                    if let Some(api_skill) = invoke_skill.skill.clone() {
-                        if let Ok(parsed_skill) = ParsedSkill::try_from_api_with_origin(
-                            api_skill,
-                            &SkillPathOrigin::RestoredDisplayOnly,
-                        ) {
-                            let user_query = invoke_skill
-                                .user_query
-                                .clone()
-                                .map(|user_query| crate::ai::agent::InvokeSkillUserQuery {
-                                    query: user_query.query,
-                                    // Restored conversations currently do not hydrate invoke-skill
-                                    // inline attachments back into client-side attachment structs.
-                                    // TODO(APP-3101): support rehydration of attachments.
-                                    referenced_attachments: HashMap::new(),
-                                });
-                            let input = AIAgentInput::InvokeSkill {
-                                context: Arc::new([]),
-                                skill: parsed_skill,
-                                user_query,
-                            };
-                            current_inputs.push(input);
-                        };
-                    };
-
+                    if let Some(input) = convert_skill_input(invoke_skill) {
+                        current_inputs.push(input);
+                    }
                     true
                 }
                 // Preserve EventsFromAgents as an explicit input in restored conversations
@@ -1813,6 +1792,7 @@ where
             match msg {
                 // Messages treated as inputs in create_exchange_from_messages
                 api::message::Message::UserQuery(_)
+                | api::message::Message::InvokeSkill(_)
                 | api::message::Message::SystemQuery(_)
                 | api::message::Message::ToolCallResult(_)
                 | api::message::Message::UpdateTodos(_)
@@ -1831,7 +1811,6 @@ where
                 | api::message::Message::WebFetch(_)
                 | api::message::Message::DebugOutput(_)
                 | api::message::Message::ArtifactEvent(_)
-                | api::message::Message::InvokeSkill(_)
                 | api::message::Message::ModelUsed(_)
                 | api::message::Message::OrchestrationConfigSnapshot(_) => {
                     message.timestamp.as_ref().map(|timestamp| {

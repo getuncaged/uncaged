@@ -16,6 +16,50 @@ use crate::persistence::model::AgentConversationData;
 use crate::server::shared_http_client::SharedHttpClient;
 use crate::test_util::settings::initialize_settings_for_tests;
 
+#[test]
+#[allow(deprecated)]
+fn skill_command_blocks_are_restored_once_from_context_and_references() {
+    let block = |id: &str| api::ExecutedShellCommand {
+        command: id.into(),
+        command_id: id.into(),
+        ..Default::default()
+    };
+    let query = api::message::UserQuery {
+        context: Some(api::InputContext {
+            executed_shell_commands: vec![block("first"), block("shared")],
+            ..Default::default()
+        }),
+        referenced_attachments: HashMap::from([(
+            "<block:shared>".into(),
+            api::Attachment {
+                value: Some(api::attachment::Value::ExecutedShellCommand(block(
+                    "shared",
+                ))),
+            },
+        )]),
+        ..Default::default()
+    };
+    let message = api::Message {
+        message: Some(api::message::Message::InvokeSkill(
+            api::message::InvokeSkill {
+                user_query: Some(query),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    };
+    let mut blocks = Vec::new();
+    restored_conversation(None).extract_command_blocks_from_messages(
+        &[message],
+        &HashMap::new(),
+        &mut blocks,
+        &mut Default::default(),
+    );
+    let mut commands: Vec<_> = blocks.iter().map(|b| b.command.as_str()).collect();
+    commands.sort_unstable();
+    assert_eq!(commands, ["first", "shared"]);
+}
+
 fn restored_conversation(conversation_data: Option<AgentConversationData>) -> AIConversation {
     AIConversation::new_restored(
         AIConversationId::new(),
