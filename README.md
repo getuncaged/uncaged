@@ -35,14 +35,6 @@ engine** ([`crates/uncaged_engine`](crates/uncaged_engine)) that drives Agent Mo
 from a backend you choose, and removes the account/paywall gates. Nothing is sent
 anywhere you didn't ask for.
 
-No accounts, no telemetry, no crash reporting, no cloud sync — all off by design,
-and enforced in code on this build. Uncaged talks to the model endpoint **you**
-configure, and to nothing else unless you ask it to: update checks are off until
-you turn them on and send nothing that identifies you (see
-[SECURITY.md](SECURITY.md) for exactly what an update does and verifies);
-installing a language server pulls from nodejs.org and npm; the theme gallery
-reads from GitHub. Never a background call about you.
-
 ## What's different from Warp
 
 - **No account.** The agent works the moment you connect a model — no sign-in, no Warp cloud in the loop.
@@ -53,22 +45,32 @@ reads from GitHub. Never a background call about you.
 
 ## Connect a model
 
-In the app, open **Settings → AI Models** and pick a platform from the gallery:
+In the app, open **Settings → Agents → Models** and pick a platform from the gallery:
 
 - **Run a model locally** — Ollama, LM Studio (one click).
 - **Use a CLI agent** — Claude Code, Gemini, Codex CLI, over ACP (experimental).
 - **Connect with an API key** — Anthropic, OpenAI, OpenRouter, OpenCode Go, Google, Groq, DeepSeek, Mistral, xAI, Together, or any OpenAI-compatible endpoint.
 
-Or set it up from a terminal — same result, no rebuild needed:
+Or set up your first model from a terminal, then restart Uncaged:
 
 ```bash
 ./script/uncaged-setup     # pick a backend, paste a key or choose a local model
 ```
 
-Either path writes `~/.uncaged/engine.json`, read live by the app. Saved
-connections live in `~/.uncaged/connections.json`; everything stays on your
-machine. See [UNCAGED.md](UNCAGED.md) for backends, the config schema, and
-recommended local models.
+Connections and keys are stored on your machine: saved connections in
+`~/.uncaged/connections.json`, and the active one in `~/.uncaged/engine.json`.
+See [UNCAGED.md](UNCAGED.md) for backends, the config schema, and recommended
+local models.
+
+## Privacy
+
+No accounts, no telemetry, no crash reporting and no cloud sync, and Uncaged never
+contacts Warp's servers. Agent Mode sends your conversation to the model **you**
+connect. With a local model, it stays on your machine.
+
+Some features contact other services when you use them, such as MCP servers, GitHub
+Gist sync, the theme gallery and language server installs. Update checks are off until
+you turn them on. [SECURITY.md](SECURITY.md#privacy--data-handling) lists them all.
 
 ## Install
 
@@ -107,8 +109,8 @@ xattr -dr com.apple.quarantine /Applications/Uncaged.app
 ```
 
 Coming from Warp? See [docs/migrate-from-warp.md](docs/migrate-from-warp.md) —
-Uncaged is fully isolated from any Warp install (its own config dir and app
-identity), so nothing is shared unless you choose to copy it over.
+Uncaged has its own settings, history and app identity, so it doesn't change your
+Warp install.
 
 ## Build from source (macOS)
 

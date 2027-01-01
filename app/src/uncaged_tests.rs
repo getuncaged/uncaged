@@ -551,3 +551,16 @@ fn discovery_coalesces_saves_into_one_rerun_and_releases_the_worker() {
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     imp::schedule_discovery(id, |_| {}).unwrap().join().unwrap();
 }
+
+/// Settings shows it, so it can be in a screenshot.
+#[test]
+fn an_endpoint_label_has_no_secret_from_the_url() {
+    for url in [
+        "https://user:password@example.com:8443/v1",
+        "https://example.com:8443?key=secret",
+        "example.com:8443/v1?key=user@secret",
+    ] {
+        assert_eq!(super::imp::host_label(url), "example.com:8443", "{url}");
+    }
+    assert_eq!(super::imp::host_label(""), "no endpoint");
+}

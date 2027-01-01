@@ -607,6 +607,9 @@ impl Task {
                 message.message.as_ref().and_then(|content| {
                     let context = match content {
                         Message::UserQuery(user_query) => user_query.context.as_ref(),
+                        Message::InvokeSkill(invoked) => {
+                            invoked.user_query.as_ref()?.context.as_ref()
+                        }
                         Message::ToolCallResult(tool_call_result) => {
                             tool_call_result.context.as_ref()
                         }

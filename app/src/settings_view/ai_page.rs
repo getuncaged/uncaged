@@ -1800,7 +1800,8 @@ impl AISettingsPageView {
             {
                 Some(conn) if conn.usable && !conn.needs_key => {
                     let _ = crate::uncaged::activate(&conn.id);
-                    self.uncaged_toast(format!("Connected {} — ready to use.", conn.label), ctx);
+                    let message = format!("Connected {} — ready to use.", conn.label);
+                    self.uncaged_toast(crate::uncaged::switch_message(&conn.id, message), ctx);
                     ctx.notify();
                 }
                 Some(conn) => {
@@ -1821,7 +1822,8 @@ impl AISettingsPageView {
         };
         match crate::uncaged::activate(&conn.id) {
             Ok(()) => {
-                self.uncaged_toast(format!("Now using {}.", conn.label), ctx);
+                let message = format!("Now using {}.", conn.label);
+                self.uncaged_toast(crate::uncaged::switch_message(&conn.id, message), ctx);
                 ctx.notify();
             }
             Err(err) => self.uncaged_error_toast(err, ctx),
@@ -1838,7 +1840,7 @@ impl AISettingsPageView {
         self.open_uncaged_connection_editor(&conn, pending, ctx);
     }
 
-    /// Open the editor for the active connection, on the context window of its current
+    /// Open the editor for the connection that answers, on the context window of its current
     /// model. An editor that's already open keeps what's typed in it.
     pub fn set_context_window(&mut self, ctx: &mut ViewContext<Self>) {
         if self.custom_endpoint_modal_state.is_open() {
@@ -1846,7 +1848,7 @@ impl AISettingsPageView {
         }
         let Some(index) = crate::uncaged::connections()
             .iter()
-            .position(|conn| conn.is_active)
+            .position(|conn| conn.answers)
         else {
             return;
         };
@@ -1981,19 +1983,21 @@ impl AISettingsPageView {
                     if usable {
                         crate::uncaged::activate(id)?;
                     }
-                    Ok((usable, key_cleared))
+                    Ok((id.clone(), usable, key_cleared))
                 })
             }
             PendingUncagedConnection::New(preset_id) => {
-                crate::uncaged::add_configured(preset_id, edit).map(|(_, active)| (active, false))
+                crate::uncaged::add_configured(preset_id, edit)
+                    .map(|(id, active)| (id, active, false))
             }
         };
         match result {
-            Ok((true, _)) => {
+            Ok((id, true, _)) => {
                 self.hide_custom_endpoint_modal(ctx);
-                self.uncaged_toast("Model connected.".to_string(), ctx);
+                let message = "Model connected.".to_string();
+                self.uncaged_toast(crate::uncaged::switch_message(&id, message), ctx);
             }
-            Ok((false, key_cleared)) => {
+            Ok((_, false, key_cleared)) => {
                 self.hide_custom_endpoint_modal(ctx);
                 let message = if key_cleared {
                     "Saved. The stored key was for a different server, so add a key for this one."
@@ -6394,8 +6398,8 @@ impl ConnectModelWidget {
         .finish()
     }
 
-    /// A styled card wrapper for a connection row / gallery tile. The active
-    /// connection gets an accent border to signal "this powers Agent Mode".
+    /// A styled card wrapper for a connection row / gallery tile. The connection
+    /// that answers gets an accent border to signal "this powers Agent Mode".
     fn card(child: Box<dyn Element>, accent: bool, appearance: &Appearance) -> Box<dyn Element> {
         let theme = appearance.theme();
         let border = if accent {
@@ -6409,6 +6413,49 @@ impl ConnectModelWidget {
             .with_border(Border::all(1.).with_border_fill(border))
             .with_corner_radius(CornerRadius::with_all(Radius::Pixels(8.)))
             .finish()
+    }
+
+    /// The model that answers when it isn't a saved connection's, and how to get back to
+    /// those.
+    fn outside_model_row(
+        outside: &crate::uncaged::OutsideModel,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let name_row = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(6.)
+            .with_child(Self::title(&outside.name, appearance, app))
+            .with_child(Self::pill(
+                "Active",
+                appearance.theme().accent(),
+                appearance,
+            ))
+            .finish();
+        let how_to_switch = match outside.variable {
+            Some(variable) => format!("Saved connections aren't used while {variable} is set."),
+            None => "Choose Use on a saved connection to replace it.".to_string(),
+        };
+        let left = Flex::column()
+            .with_spacing(3.)
+            .with_child(name_row)
+            .with_child(Self::muted(
+                &format!("From {} · {}", outside.source(), outside.endpoint),
+                11.,
+                appearance,
+                app,
+            ))
+            .with_child(Self::muted(&how_to_switch, 11., appearance, app))
+            .finish();
+        // Flat row, as in `connection_row`.
+        let row = Flex::row()
+            .with_main_axis_size(MainAxisSize::Max)
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(11.)
+            .with_child(Self::leading_icon(&outside.preset, appearance))
+            .with_child(Shrinkable::new(1., left).finish())
+            .finish();
+        Self::card(row, true, appearance)
     }
 
     fn connection_row(
@@ -6425,7 +6472,7 @@ impl ConnectModelWidget {
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_spacing(6.)
             .with_child(Self::title(&conn.label, appearance, app));
-        if conn.is_active {
+        if conn.answers {
             name_row = name_row.with_child(Self::pill("Active", theme.accent(), appearance));
         }
         if conn.local {
@@ -6458,7 +6505,7 @@ impl ConnectModelWidget {
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_spacing(8.)
             .with_child(Self::pill(&conn.status, status_color, appearance));
-        if !conn.is_active && conn.usable {
+        if !conn.answers && conn.usable {
             if let Some(button) = view.uncaged_use_buttons.get(index) {
                 right = right.with_child(button.as_ref(app).render(app));
             }
@@ -6481,7 +6528,7 @@ impl ConnectModelWidget {
             .with_child(right.finish())
             .finish();
 
-        Self::card(row, conn.is_active, appearance)
+        Self::card(row, conn.answers, appearance)
     }
 
     fn render_gallery(
@@ -6498,7 +6545,7 @@ impl ConnectModelWidget {
             connections.iter().map(|c| c.preset.as_str()).collect();
         let active_preset: Option<&str> = connections
             .iter()
-            .find(|c| c.is_active)
+            .find(|c| c.answers)
             .map(|c| c.preset.as_str());
 
         let mut column = Flex::column().with_spacing(8.);
@@ -6624,7 +6671,14 @@ impl SettingsWidget for ConnectModelWidget {
 
         // Fetch the roster once and share it with the gallery (avoids a second
         // disk read and keeps state consistent across both sections).
-        let connections = crate::uncaged::connections();
+        let (connections, outside) = crate::uncaged::connections_and_outside_model();
+        if let Some(outside) = outside {
+            column.add_child(
+                Container::new(Self::outside_model_row(&outside, appearance, app))
+                    .with_margin_bottom(12.)
+                    .finish(),
+            );
+        }
         if !connections.is_empty() {
             column.add_child(
                 Container::new(Self::label("Connected", appearance, app))

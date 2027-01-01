@@ -298,7 +298,12 @@ impl Connection {
     /// agent gets the resolved level. The style it's sent in goes along;
     /// recorded rejections are applied where each request is built.
     pub fn to_provider(&self) -> ProviderConfig {
-        let state = model_cache::load().effort_state(self);
+        self.provider_with(&model_cache::load())
+    }
+
+    /// [`Self::to_provider`], with the effort levels `cache` knows.
+    fn provider_with(&self, cache: &ModelCache) -> ProviderConfig {
+        let state = cache.effort_state(self);
         let effort_choice = state.saved.clone();
         let effort_levels = Some(state.levels.clone());
         let effort = state.effective;
@@ -894,17 +899,32 @@ fn matching_headers(provider: &ProviderConfig, conn: &Connection) -> bool {
 /// Whether `config` runs `conn`, rather than a provider set up by hand, by a script
 /// or by `UNCAGED_PROVIDER`.
 fn runs(config: &UncagedConfig, conn: &Connection) -> bool {
-    let json = |provider: &ProviderConfig| serde_json::to_value(provider).ok();
     config.enabled
         && matching_headers(&config.provider, conn)
-        && json(&config.provider)
-            .zip(json(&conn.to_provider()))
-            .is_some_and(|(config, conn)| {
-                config
-                    .as_object()
-                    .zip(conn.as_object())
-                    .is_some_and(|(config, conn)| same_backend(config, conn))
-            })
+        && describes_same_backend(&config.provider, conn)
+}
+
+/// [`same_backend`] for a connection. Effort isn't compared, so this doesn't read the
+/// model cache: the model picker asks each time it's drawn.
+fn describes_same_backend(provider: &ProviderConfig, conn: &Connection) -> bool {
+    let json = |provider: &ProviderConfig| serde_json::to_value(provider).ok();
+    json(provider)
+        .zip(json(&conn.provider_with(&ModelCache::default())))
+        .is_some_and(|(provider, conn)| {
+            provider
+                .as_object()
+                .zip(conn.as_object())
+                .is_some_and(|(provider, conn)| same_backend(provider, conn))
+        })
+}
+
+/// Whether `provider` has `conn`'s headers exactly as saved. Unlike [`matching_headers`],
+/// that includes headers this version can't use, which are kept and projected as they are.
+fn has_saved_headers(provider: &ProviderConfig, conn: &Connection) -> bool {
+    match provider {
+        ProviderConfig::OpenAiCompatible { headers, .. } => headers.is_saved_as(&conn.headers),
+        ProviderConfig::Anthropic { .. } | ProviderConfig::Acp { .. } => true,
+    }
 }
 
 /// The active connection, if it's the one that answers: not when the engine runs a
@@ -915,7 +935,7 @@ pub fn answering_connection() -> Option<Connection> {
     let roster = load_or_seed();
     let mut conn = roster
         .active()
-        .filter(|conn| runs(&config, conn))
+        .filter(|conn| !config::is_provider_from_env() && runs(&config, conn))
         .cloned()?;
     let model = conn.model.trim().to_string();
     if let Some(RequestEffort { choice, levels }) = request_effort(&config.provider) {
@@ -946,6 +966,38 @@ pub fn answering_connection() -> Option<Connection> {
         ProviderConfig::Acp { .. } => {}
     }
     Some(conn)
+}
+
+/// What answers the agent's requests.
+#[derive(Clone, Debug)]
+pub enum Answering {
+    /// The saved connection with this ID.
+    Saved(String),
+    /// A provider set up by hand, by a script or by `UNCAGED_PROVIDER`, described as the
+    /// connection it would be.
+    Outside(Box<Connection>),
+}
+
+/// What answers the agent's requests, `None` while the engine is off. `engine.json` can
+/// have a saved connection that isn't the active one. A provider set by `UNCAGED_PROVIDER`
+/// is always from outside: a saved connection's effort and limits don't apply to it.
+pub fn answering(roster: &Roster) -> Option<Answering> {
+    let config = config::active()?;
+    let answers = |conn: &&Connection| {
+        describes_same_backend(&config.provider, conn)
+            && (matching_headers(&config.provider, conn)
+                || has_saved_headers(&config.provider, conn))
+    };
+    let saved = roster
+        .active()
+        .into_iter()
+        .chain(&roster.connections)
+        .filter(|_| !config::is_provider_from_env())
+        .find(answers);
+    Some(match saved {
+        Some(conn) => Answering::Saved(conn.id.clone()),
+        None => Answering::Outside(Box::new(connection_from_config(&config, roster))),
+    })
 }
 
 /// The effort an HTTP provider's requests ask for; `None` for a CLI agent.

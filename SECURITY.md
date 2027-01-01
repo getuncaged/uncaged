@@ -14,9 +14,25 @@ We will acknowledge your report and work with you to understand and resolve the 
 
 ## Privacy & data handling
 
-Uncaged is designed so that your prompts and terminal data never leave your machine except to reach the model endpoint you configure yourself. There are no accounts, no login, no telemetry, no analytics, and no cloud sync.
+Uncaged has no accounts, no login, no telemetry, no analytics, no crash reporting and no cloud sync. It doesn't contact Warp's servers. Settings, history and Drive are stored on your machine. So are your model connections, which are in `~/.uncaged/`.
 
-Outbound traffic is limited to two things: the model provider or local runtime you connect in **Settings → AI Models**, and — only if you turn it on — update checks against GitHub, described in the next section. Nothing identifying you is sent in either case. Configuration is stored locally in `~/.uncaged/`.
+What leaves your machine depends on what you use. Besides the commands you run yourself, these features contact other services:
+
+| Feature | What it contacts | When |
+|---|---|---|
+| **Agent Mode** | The model you connect in **Settings → Agents → Models**. It gets your conversation, context such as command output and file contents, and your API key if it needs one. A local model keeps this on your machine. | When you use the agent. Uncaged also asks the provider which models it has when you save or switch a connection, refresh the list, or open the model menu for the first time. It can ask again after a reply, to learn how much the model can take in |
+| **CLI agents**, such as Claude Code | Whatever that agent is set up to use. Its own privacy settings apply. | When you use the agent |
+| **MCP servers** | The servers you configure, and the sign-in service of those that need one. They get what the agent sends to their tools. | Servers in Uncaged's own MCP file start with the app and when you change that file. Servers you installed in Uncaged start again if they were running when you quit. Servers set up for other tools start by themselves only if you turn that on, and a project's servers only after you start them |
+| **Git and GitHub features**, such as pull request details | Your Git host, through your own `git` and `gh` | When you work in a repository |
+| **Gist sync** | GitHub, through `gh`. It uploads files from Uncaged's data folder to a secret gist in your account: themes, workflows and launch configurations, `notebooks` and `snippets` folders if you made them, and on macOS also settings and keybindings. Drive, with its notebooks and workflows, is left out, and so are model connections and their keys. | When you choose **Sync to gist** or **Restore from gist** |
+| **SSH** | The host you connect to, through your own `ssh` | When you connect, and while you use that session |
+| **Password managers** in environment variables | 1Password or LastPass, through their command-line tools | When you pick a secret, or load variables that use one |
+| **Themes** | GitHub | When you browse, install or share themes |
+| **Language servers** | nodejs.org, npm, GitHub or Go's module servers | When you install one |
+| **Images in Markdown** | The site the image is on | When you open a file or notebook that shows an image from the web |
+| **Update checks** | GitHub, described in the next section | Only after you turn them on |
+
+A secret gist isn't listed publicly, but anyone who has its link can open it. Check your files for passwords before you sync.
 
 ## How updates are trusted (and what that does not cover)
 

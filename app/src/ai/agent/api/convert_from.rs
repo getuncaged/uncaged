@@ -6,7 +6,7 @@ use ai::agent::action::{LifecycleEventType as StartAgentLifecycleEventType, Read
 use ai::agent::action_result::StartAgentVersion;
 use ai::agent::convert::ToolToAIAgentActionError;
 use ai::agent::UnknownCitationTypeError;
-use ai::skills::{skill_reference_from_read_skill_ref, SkillPathOrigin};
+use ai::skills::{skill_reference_from_read_skill_ref, ParsedSkill, SkillPathOrigin};
 use api::ask_user_question::question::QuestionType;
 use uncaged_agent_api as api;
 use uncaged_core::channel::ChannelState;
@@ -21,9 +21,9 @@ use crate::ai::agent::util::parse_markdown_into_text_and_code_sections;
 use crate::ai::agent::{
     AIAgentAction, AIAgentActionType, AIAgentAttachment, AIAgentCitation, AIAgentInput,
     AIAgentOutputMessage, AIAgentText, AIAgentTodo, ArtifactCreatedData, CloneRepositoryURL,
-    MessageId, RunAgentsAgentRunConfig, RunAgentsRequest, StartAgentExecutionMode, SubagentCall,
-    SubagentType, SuggestedAgentModeWorkflow, SuggestedRule, Suggestions, SummarizationType,
-    TodoOperation, UserQueryMode, WebFetchStatus, WebSearchStatus,
+    InvokeSkillUserQuery, MessageId, RunAgentsAgentRunConfig, RunAgentsRequest,
+    StartAgentExecutionMode, SubagentCall, SubagentType, SuggestedAgentModeWorkflow, SuggestedRule,
+    Suggestions, SummarizationType, TodoOperation, UserQueryMode, WebFetchStatus, WebSearchStatus,
 };
 use crate::ai::artifact_download::sanitized_basename;
 use crate::ai::document::ai_document_model::{AIDocumentId, AIDocumentVersion};
@@ -33,6 +33,8 @@ impl TryFrom<api::Attachment> for AIAgentAttachment {
 
     fn try_from(attachment: api::Attachment) -> Result<Self, Self::Error> {
         match attachment.value {
+            Some(api::attachment::Value::PlainText(text)) => Ok(Self::PlainText(text)),
+            Some(api::attachment::Value::ExecutedShellCommand(cmd)) => Ok(Self::Block(cmd.into())),
             Some(api::attachment::Value::FilePathReference(fpr)) => {
                 Ok(AIAgentAttachment::FilePathReference {
                     file_id: String::new(),
@@ -884,6 +886,37 @@ impl From<api::TodoItem> for AIAgentTodo {
     }
 }
 
+fn convert_references(query: &api::message::UserQuery) -> HashMap<String, AIAgentAttachment> {
+    query
+        .referenced_attachments
+        .iter()
+        .filter_map(|(key, value)| {
+            Some((
+                key.clone(),
+                AIAgentAttachment::try_from(value.clone()).ok()?,
+            ))
+        })
+        .collect()
+}
+
+/// Restored and shared turns must use the saved skill, never a local lookup.
+pub(super) fn convert_skill_input(invoked: &api::message::InvokeSkill) -> Option<AIAgentInput> {
+    let skill = ParsedSkill::try_from_api_with_origin(
+        invoked.skill.clone()?,
+        &SkillPathOrigin::RestoredDisplayOnly,
+    )
+    .ok()?;
+    let query = invoked.user_query.as_ref();
+    Some(AIAgentInput::InvokeSkill {
+        skill,
+        context: convert_input_context(query.and_then(|q| q.context.as_ref())),
+        user_query: query.map(|q| InvokeSkillUserQuery {
+            query: q.query.clone(),
+            referenced_attachments: convert_references(q),
+        }),
+    })
+}
+
 /// Reconstruct user inputs from the provided server messages
 /// (for use in shared agent exchanges where the input was not provided in this session)
 pub fn user_inputs_from_messages(messages: &[api::Message]) -> Vec<AIAgentInput> {
@@ -892,22 +925,16 @@ pub fn user_inputs_from_messages(messages: &[api::Message]) -> Vec<AIAgentInput>
     for m in messages {
         let Some(inner) = &m.message else { continue };
         match inner {
+            api::message::Message::InvokeSkill(invoked) => {
+                inputs.extend(convert_skill_input(invoked));
+            }
             api::message::Message::UserQuery(uq) => {
                 let context = convert_input_context(uq.context.as_ref());
-                let referenced_attachments = uq
-                    .referenced_attachments
-                    .iter()
-                    .filter_map(|(key, attachment)| {
-                        AIAgentAttachment::try_from(attachment.clone())
-                            .ok()
-                            .map(|a| (key.clone(), a))
-                    })
-                    .collect();
                 inputs.push(AIAgentInput::UserQuery {
                     query: uq.query.clone(),
                     context,
                     static_query_type: None,
-                    referenced_attachments,
+                    referenced_attachments: convert_references(uq),
                     user_query_mode: convert_user_query_mode(uq.mode.as_ref()),
                     running_command: None,
                     intended_agent: Some(uq.intended_agent()),

@@ -183,6 +183,16 @@ impl Default for StoredHeaders {
     }
 }
 
+impl StoredHeaders {
+    /// Whether both are written the same way, valid or not.
+    pub(crate) fn is_saved_as(&self, other: &Self) -> bool {
+        serde_json::to_string(self)
+            .ok()
+            .zip(serde_json::to_string(other).ok())
+            .is_some_and(|(this, other)| this == other)
+    }
+}
+
 impl fmt::Debug for StoredHeaders {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("StoredHeaders(..)")

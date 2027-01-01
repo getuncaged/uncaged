@@ -319,6 +319,8 @@ fn first_saved_context<'a>(
             // A Clone repository or `/create-new-project` request can start
             // a conversation (#122).
             Some(M::SystemQuery(query)) if saved_by_engine(query) => query.context.as_ref(),
+            // So can a skill run with `/skill-name`.
+            Some(M::InvokeSkill(invoked)) => skill_context(invoked),
             Some(M::ToolCall(call)) => cli_subagent(call)
                 .and_then(|subagent| tasks.get(subagent.task_id).copied())
                 .and_then(|subtask| first_saved_context(subtask, tasks, visited)),
@@ -345,6 +347,9 @@ pub(crate) enum EchoedInput {
     /// Saved as the system query Warp's server saved it as, which the client
     /// restores as it showed it (or not at all).
     System(api::message::system_query::Type),
+    /// A skill the user ran with `/skill-name`, and what they typed after it.
+    /// Saved as the message the client restores it from.
+    Skill(Box<api::message::InvokeSkill>),
 }
 
 /// The inputs the engine echoes into the task. The first keeps the input's
@@ -396,6 +401,19 @@ pub(crate) fn echoed_inputs(input: &api::request::Input) -> Vec<EchoedInput> {
         Some(Type::ResumeConversation(_)) if input.context.is_some() => vec![EchoedInput::System(
             S::ResumeConversation(api::message::ResumeConversation {}),
         )],
+        Some(Type::InvokeSkill(invoked)) => {
+            vec![EchoedInput::Skill(Box::new(api::message::InvokeSkill {
+                skill: invoked.skill.clone(),
+                user_query: invoked
+                    .user_query
+                    .as_ref()
+                    .map(|query| api::message::UserQuery {
+                        query: query.query.clone(),
+                        referenced_attachments: query.referenced_attachments.clone(),
+                        ..Default::default()
+                    }),
+            }))]
+        }
         // The rest carry no message to keep: tool results are recorded on
         // their own, and a passive suggestion's request isn't part of the
         // conversation.
@@ -511,6 +529,17 @@ fn transcript(task: &api::Task) -> String {
                     lower_attached_context(ctx, &mut attached);
                     lines.extend(attached_lines(attached));
                 }
+            }
+            Some(M::InvokeSkill(invoked)) => {
+                if let Some(ctx) = skill_context(invoked) {
+                    let mut attached = Conversation::default();
+                    lower_attached_context(ctx, &mut attached);
+                    lines.extend(attached_lines(attached));
+                }
+                // The command as typed: the instructions would drown the rest.
+                let name = skill_name(invoked);
+                let query = skill_query(invoked);
+                lines.push(format!("User: /{name} {query}").trim_end().to_string());
             }
             Some(M::AgentOutput(output)) if !output.text.trim().is_empty() => {
                 lines.push(format!("You: {}", output.text.trim()));
@@ -744,6 +773,8 @@ fn user_query_target(input: &api::request::Input) -> Option<UserQueryTarget> {
             }
         }
         Some(Type::UserQuery(query)) => queries.push(query),
+        // Running a skill is a message to the agent, with or without more text.
+        Some(Type::InvokeSkill(_)) => return Some(UserQueryTarget::Agent),
         // The other input types (a resume, passive suggestions, onboarding…)
         // carry no message from the user.
         _ => {}
@@ -795,6 +826,13 @@ fn lower_history_message(
             if let Some(kind) = &sq.r#type {
                 lower_system_query(kind, builder);
             }
+        }
+        Some(M::InvokeSkill(invoked)) => {
+            if let Some(ctx) = skill_context(invoked) {
+                push_environment_note(builder, environment, ctx);
+                lower_attached_context(ctx, builder);
+            }
+            lower_skill(invoked, builder);
         }
         Some(M::AgentOutput(ao)) => {
             // A call the engine skipped goes back as the model made it.
@@ -920,6 +958,15 @@ fn lower_input(
                 }
             }
         }
+        // A skill run with `/skill-name`, as later requests render it from the
+        // message the engine saves.
+        Some(Type::InvokeSkill(_)) => {
+            for echoed in echoed_inputs(input) {
+                if let EchoedInput::Skill(invoked) = echoed {
+                    lower_skill(&invoked, builder);
+                }
+            }
+        }
         // Passive follow-up suggestions: the client fires this after a shell
         // command (or agent response) completes and expects a `suggest_prompt`
         // tool call it can render as a chip. Turn the trigger into a directive
@@ -971,6 +1018,99 @@ fn lower_system_query(kind: &api::message::system_query::Type, builder: &mut Con
         | S::FetchReviewComments(_)
         | S::HandoffRehydration(_) => {}
     }
+}
+
+/// What a skill the user ran says to the model ([`EchoedInput::Skill`]): its
+/// instructions, and what the user typed after its name. The client sends the
+/// whole `SKILL.md`, so the model doesn't have to read it first; its path is
+/// there for the files the skill refers to.
+fn lower_skill(invoked: &api::message::InvokeSkill, builder: &mut Conversation) {
+    let name = skill_name(invoked);
+    let content = invoked
+        .skill
+        .as_ref()
+        .and_then(|skill| skill.content.as_ref());
+    let instructions = content.map_or("", |file| file.content.trim());
+    let path = content.map_or("", |file| file.file_path.as_str());
+    let mut text = format!("[The user ran the skill /{name}. Follow its instructions.]");
+    if !path.is_empty() {
+        text.push_str(&format!("\nSkill file: {path}"));
+    }
+    if !instructions.is_empty() {
+        text.push_str(&format!("\n<skill>\n{instructions}\n</skill>"));
+    }
+    push_user_deduped(builder, &text);
+    if let Some(query) = &invoked.user_query {
+        lower_references(&query.referenced_attachments, builder);
+        push_user_deduped(builder, &query.query);
+    }
+}
+
+/// Keep the reference next to its value so the model can resolve inline tokens
+/// such as `<block:42>`. Pending files need not occur in the typed text at all.
+fn lower_references(references: &HashMap<String, api::Attachment>, builder: &mut Conversation) {
+    use api::attachment::Value;
+    use api::drive_object::ObjectPayload;
+
+    // The wire map has no order. Replay must reproduce the same prompt.
+    let mut entries: Vec<_> = references.iter().collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    for (key, attachment) in entries {
+        let Some(value) = &attachment.value else {
+            continue;
+        };
+        #[allow(deprecated)]
+        let text = match value {
+            Value::FilePathReference(file) => format!("File: {}", file.file_path),
+            Value::PlainText(text) => text.clone(),
+            Value::DocumentContent(doc) => doc.content.clone(),
+            Value::ExecutedShellCommand(cmd) => format!("$ {}\n{}", cmd.command, cmd.output),
+            Value::RunningShellCommand(cmd) => {
+                let output = cmd.snapshot.as_ref().map_or("", |s| s.output.as_str());
+                format!("$ {}\n{output}", cmd.command)
+            }
+            Value::DiffHunk(hunk) => format!("{}\n{}", hunk.file_path, hunk.diff_content),
+            Value::DiffSet(set) => set
+                .hunks
+                .iter()
+                .map(|hunk| format!("{}\n{}", hunk.file_path, hunk.diff_content))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Value::DriveObject(object) => match &object.object_payload {
+                Some(ObjectPayload::Workflow(w)) => {
+                    format!("{}\n{}\n{}", w.name, w.description, w.command)
+                }
+                Some(ObjectPayload::Notebook(n)) => format!("{}\n{}", n.title, n.content),
+                Some(ObjectPayload::GenericStringObject(s)) => s.payload.clone(),
+                None => object.uid.clone(),
+            },
+        };
+        if !text.is_empty() {
+            push_user_deduped(builder, &format!("[Attachment {key}]\n{text}"));
+        }
+    }
+}
+
+fn skill_name(invoked: &api::message::InvokeSkill) -> &str {
+    invoked
+        .skill
+        .as_ref()
+        .and_then(|skill| skill.descriptor.as_ref())
+        .map_or("", |descriptor| descriptor.name.as_str())
+}
+
+/// What the user typed after the skill's name, or empty.
+fn skill_query(invoked: &api::message::InvokeSkill) -> &str {
+    invoked
+        .user_query
+        .as_ref()
+        .map_or("", |query| query.query.as_str())
+}
+
+/// The context the engine saved with a skill the user ran
+/// (`wire::invoke_skill_message`).
+fn skill_context(invoked: &api::message::InvokeSkill) -> Option<&api::InputContext> {
+    invoked.user_query.as_ref()?.context.as_ref()
 }
 
 /// Turn a passive-suggestion trigger into a directive user message. We push a

@@ -16,6 +16,7 @@ use crate::ai::agent::api::ServerConversationToken;
 use crate::ai::agent::conversation::{
     AIConversation, AIConversationId, ServerAIConversationMetadata,
 };
+use crate::ai::agent::display_skill_query;
 use crate::ai::agent::task::Task;
 #[cfg(feature = "local_fs")]
 use crate::persistence::agent::read_agent_conversation_by_id;
@@ -455,7 +456,7 @@ impl BlocklistAIHistoryModel {
                     return None;
                 }
 
-                // Skip conversations that contain AutoCodeDiff system queries but do not contain any UserQuery messages.
+                // Skip conversations that contain AutoCodeDiff system queries but have no user turns.
                 // These are passive, auto-initiated diffs that were never interacted with (past accepting or rejecting the diff),
                 // so we don't want to list them as historical conversations.
                 let mut has_user_query = false;
@@ -463,7 +464,8 @@ impl BlocklistAIHistoryModel {
                 for task in &agent_conversation.tasks {
                     for message in &task.messages {
                         match &message.message {
-                            Some(uncaged_agent_api::message::Message::UserQuery(_)) => {
+                            Some(uncaged_agent_api::message::Message::UserQuery(_)
+                                | uncaged_agent_api::message::Message::InvokeSkill(_)) => {
                                 has_user_query = true;
                             }
                             Some(uncaged_agent_api::message::Message::SystemQuery(sys)) => {
@@ -497,6 +499,13 @@ impl BlocklistAIHistoryModel {
                                 Some(uncaged_agent_api::message::Message::UserQuery(
                                     user_query,
                                 )) => Some(user_query.query.clone()),
+                                Some(uncaged_agent_api::message::Message::InvokeSkill(invoked)) => {
+                                    let name = &invoked.skill.as_ref()?.descriptor.as_ref()?.name;
+                                    if name.is_empty() {
+                                        return None;
+                                    }
+                                    Some(display_skill_query(name, invoked.user_query.as_ref().map(|q| q.query.as_str())))
+                                }
                                 Some(uncaged_agent_api::message::Message::ToolCall(
                                     tool_call,
                                 )) => {
@@ -531,7 +540,7 @@ impl BlocklistAIHistoryModel {
                     .filter(|desc| !desc.is_empty())
                     .unwrap_or_else(|| initial_query.clone());
 
-                // Extract working directory from the first UserQuery message in the tasks
+                // Extract the first working directory recorded in the tasks.
                 // TODO: search tasks in correct order once we've implemented task ordering.
                 let initial_working_directory = agent_conversation
                     .tasks

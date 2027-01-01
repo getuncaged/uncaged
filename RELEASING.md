@@ -1,6 +1,7 @@
-# Releasing Uncaged (macOS)
+# Releasing Uncaged
 
-How to cut a distributable Uncaged build. Uncaged ships as an **ad-hoc signed**
+How to cut a distributable Uncaged build. Sections 2 and 3 are for a local macOS build. The
+release itself is built by GitHub Actions for every system once its tag exists. Uncaged ships as an **ad-hoc signed**
 `.app` inside a `.dmg`; there is no Apple Developer ID and no notarization, so
 first-launch on another Mac needs a one-time quarantine clear (documented below
 and in the README).
@@ -17,8 +18,9 @@ and in the README).
   ```
 - The Rust toolchain pinned in `rust-toolchain.toml` (installed automatically by
   cargo on first build).
-- [`create-dmg`](https://github.com/create-dmg/create-dmg) for the DMG step:
-  `brew install create-dmg`.
+- `./script/bootstrap`, which installs what the bundle script needs, such as
+  `cargo-bundle`, `cargo-about` and
+  [`create-dmg`](https://github.com/create-dmg/create-dmg).
 - For a **universal** (arm64 + x86_64) build only:
   `rustup target add x86_64-apple-darwin`.
 - Disk: a clean `release-lto` build needs well over 10 GB of free space on top of
@@ -26,13 +28,16 @@ and in the README).
 
 ## 1. Set the version
 
-The version lives in two places — keep them in sync:
+The version lives in four places — keep them in sync:
 
 - `app/Cargo.toml` → `[package] version = "X.Y.Z"`
 - `crates/uncaged_app_theme/Cargo.toml` → same version (it feeds `brand::HTTP_USER_AGENT`)
 - `app/src/bin/oss.rs` → `CFBundleShortVersionString` string
+- `RELEASING.md` → the current version, below
 
-Then tag the release: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+Then build once, or run `cargo check`, so that `Cargo.lock` gets the new version too, and
+commit it with the rest. Don't tag yet: the tag starts the release build. See
+[Distribute](#4-distribute).
 
 Current version: **0.3.13**.
 
@@ -60,18 +65,18 @@ runs on both architectures (requires the x86_64 target added above, ~2× build):
 What these flags do:
 
 - `--channel oss` → profile `release-lto` (LTO, `debug_assertions` off, debug
-  menus compiled out), features `release_bundle,extern_plist,gui,nld_classifier_v3,nld_heuristic_v2`.
+  menus compiled out), features `release_bundle,extern_plist,gui,nld_heuristic_v2`.
 - `--selfsign` → sign with a local *Apple Development* cert if one is in the
   keychain, otherwise **fall back to ad-hoc** (`codesign --sign -`). No company
   signing key, notarization, or Apple secrets are used or required.
 - Omitting both `--selfsign` and `--nosign` would try the CI Developer-ID path
   and fail without Warp's secrets — always pass `--selfsign` for local releases.
 
-Outputs (for `--arch aarch64`):
+Outputs:
 
 ```
-target/aarch64-apple-darwin/release-lto/bundle/osx/Uncaged.app
-target/aarch64-apple-darwin/release-lto/bundle/osx/Uncaged.dmg
+target/release-lto/bundle/osx/Uncaged.app
+target/release-lto/bundle/osx/Uncaged.dmg
 ```
 
 The DMG uses the volume name **Uncaged** and the Uncaged install background
@@ -84,23 +89,52 @@ layout.
 ## 3. Smoke-test the artifact
 
 ```bash
-open target/aarch64-apple-darwin/release-lto/bundle/osx/Uncaged.app
+open target/release-lto/bundle/osx/Uncaged.app
 ```
 
 Confirm on a clean profile (`~/.uncaged/` absent or renamed):
 
 - App launches with the Uncaged icon and ember theme; no account / sign-in UI.
-- **Settings → AI Models** connects a model (API key, local runtime, or CLI agent).
+- **Settings → Agents → Models** connects a model (API key, local runtime, or CLI agent).
 - Agent Mode works once a model is connected, and **fails with a clear "connect a
   model" message** when none is — it must never fall back to a remote server.
-- No network egress except to the model endpoint you configured. (Autoupdate,
-  analytics, telemetry, crash reporting, and login are all disabled on this
-  channel; the agent seam hard-fails rather than POSTing to `app.warp.dev`.)
+- No network requests except for the features you use, as listed in
+  [SECURITY.md](SECURITY.md#privacy--data-handling). On a clean profile there are no update
+  checks until you turn them on.
 
 ## 4. Distribute
 
-Attach `Uncaged.dmg` to a GitHub Release on
-<https://github.com/getuncaged/uncaged/releases> for the tag from step 1.
+Go through the [pre-release checklist](#pre-release-checklist) first. Then:
+
+1. **Write the release notes** as `docs/releases/vX.Y.Z.md`, from the merged PRs, and merge
+   them to `main` with the version change.
+2. **Create the release as a pre-release.** This also creates the tag on `main`, which starts
+   [`uncaged-release.yml`](.github/workflows/uncaged-release.yml):
+
+   ```bash
+   gh release create vX.Y.Z --target main --prerelease \
+     --title "Uncaged vX.Y.Z" --notes-file docs/releases/vX.Y.Z.md
+   ```
+
+   Don't push the tag by itself. The workflow would then create a normal release, which
+   GitHub marks as latest right away, before it has any files.
+3. **Wait for the packages.** The workflow adds them as each build finishes, in one to two
+   hours. The macOS builds also replace your notes with generated ones, which the next step
+   puts right. Check that the ones in [the release matrix](#5-the-full-release-matrix-all-platforms)
+   are there, and try the macOS one.
+4. **Mark it as latest, and put your notes back.** Only now do the download links to the
+   latest release and the app's update check offer it:
+
+   ```bash
+   gh release edit vX.Y.Z --prerelease=false --latest \
+     --notes-file docs/releases/vX.Y.Z.md
+   ```
+
+   If you restart a macOS build after this, it replaces the notes again, so run the command
+   once more when it's done.
+5. **Update the package managers:** [Homebrew](#homebrew-cask-macos) by hand.
+   [winget](#winget-windows) is submitted automatically if the release was already marked as
+   latest when the Windows builds finished. Otherwise, start that workflow by hand.
 
 Because the app is ad-hoc signed (no Apple Developer ID), macOS Gatekeeper marks
 it as quarantined on download. Tell users to clear it once after dragging the app
@@ -114,21 +148,13 @@ This is expected for an independent, source-available fork without a paid Apple
 Developer account. If Uncaged ever obtains a Developer ID, switch the build to the
 `CODESIGN`/notarize path in `script/macos/bundle` and drop this step.
 
-**Release notes.** The release workflow's `generate_release_notes` lists merged PR
-titles, and most work on the 0.3 line landed without PRs, so write the notes as
-`docs/releases/vX.Y.Z.md` and apply them once the release exists:
-
-```bash
-gh release edit vX.Y.Z --notes-file docs/releases/vX.Y.Z.md
-```
-
 ### Pre-release checklist
 
-- `app/Cargo.toml` and `app/src/bin/oss.rs` (`CFBundleShortVersionString`) carry the
-  same version.
+- The version is the same in all four places from [step 1](#1-set-the-version) and in
+  `Cargo.lock`.
 - `cargo fmt --all --check` is clean.
 - Clippy is clean with both feature sets, the same two runs `uncaged-ci.yml` gates on
-  (each set compiles code the other doesn't):
+  (each set compiles code the other doesn't). The second one needs `protoc`:
   ```bash
   cargo clippy -p uncaged -p uncaged_engine --all-targets --tests -- -D warnings -A dead_code -A clippy::doc_lazy_continuation -A clippy::useless_conversion
   cargo clippy -p uncaged -p uncaged_engine --all-targets --all-features --tests -- -D warnings -A dead_code -A clippy::doc_lazy_continuation -A clippy::useless_conversion
@@ -144,8 +170,7 @@ gh release edit vX.Y.Z --notes-file docs/releases/vX.Y.Z.md
 
 ## 5. The full release matrix (all platforms)
 
-The steps above are the local macOS path. In practice a release is cut by
-**pushing a `v*` tag**, which triggers
+A new `v*` tag starts
 [`.github/workflows/uncaged-release.yml`](.github/workflows/uncaged-release.yml).
 That workflow builds every download format Uncaged offers on **standard
 GitHub-hosted runners** (no self-hosted infra, no Warp secrets) and attaches
@@ -154,14 +179,15 @@ them to the GitHub Release. Asset names are the contract in
 
 | Platform | Runner | Formats | Status |
 |---|---|---|---|
-| macOS | `macos-latest` | `Uncaged-macos-{aarch64,x86_64}.dmg` + `.zip` | **first-class** (fails the release if broken) |
+| macOS aarch64 | `macos-latest` | `Uncaged-macos-aarch64.dmg` + `.zip` | **first-class** (fails the release if broken) |
+| macOS x86_64 | `macos-latest` | `Uncaged-macos-x86_64.dmg` + `.zip` | best-effort |
 | Linux x86_64 | `ubuntu-latest` | `.deb`, `.rpm`, `.pkg.tar.zst`, `.AppImage`, `.tar.gz` | best-effort |
 | Linux aarch64 | `ubuntu-24.04-arm` (native) | `.deb`, `.rpm`, `.pkg.tar.zst`, `.AppImage`, `.tar.gz` | best-effort |
 | Windows x86_64 | `windows-latest` | `…-setup.exe` (Inno Setup) + `.zip` | best-effort |
 | Windows aarch64 | `windows-latest` (cross) | `…-setup.exe` | best-effort |
 
-Every non-macOS job is `continue-on-error: true`, so a release still publishes
-whatever succeeds. Both macOS DMGs are ad-hoc signed via
+Every best-effort job is `continue-on-error`, so a release still publishes whatever
+succeeds. The runners don't have `makepkg`, so the `.pkg.tar.zst` packages are skipped. Both macOS DMGs are ad-hoc signed via
 `./script/bundle --channel oss --selfsign --arch <arch>`.
 
 ### Linux packaging — what the fork changed
@@ -249,16 +275,23 @@ identifier **`Uncaged.Uncaged`**. Users install with:
 winget install Uncaged.Uncaged
 ```
 
-**Submitting on release:** replace the `0.0.0` placeholder version, the
-`InstallerUrl`s (versioned release-asset URLs for the tag), and the
-`InstallerSha256` values (uppercase SHA-256 of each `…-setup.exe`), then open a
-PR to [`microsoft/winget-pkgs`](https://github.com/microsoft/winget-pkgs) under
-`manifests/u/Uncaged/Uncaged/<version>/`. The `wingetcreate` tool can automate
-the version bump and PR.
+**On release:** the release workflow calls
+[`uncaged-winget.yml`](.github/workflows/uncaged-winget.yml) once both Windows builds are
+done. It opens the PR to [`microsoft/winget-pkgs`](https://github.com/microsoft/winget-pkgs)
+with `wingetcreate`. It needs the repository secret `WINGET_TOKEN`, and skips a release that
+is still a pre-release. If it was skipped, start it yourself after marking the release as
+latest. Check for an open PR for the version first, or you submit it twice:
+
+```bash
+gh workflow run uncaged-winget.yml -R getuncaged/uncaged -f tag=vX.Y.Z
+```
+
+To submit by hand, fill in the version, the `InstallerUrl`s and the `InstallerSha256` values
+in the skeleton, and open the PR under `manifests/u/Uncaged/Uncaged/<version>/`.
 
 ## The identity rename (v0.3.4 → next)
 
-The release after v0.3.4 renames the app's identity: binary `warp-oss` →
+The release after v0.3.4 renamed the app's identity: binary `warp-oss` →
 `uncaged`, bundle id / data domain `dev.uncaged.WarpOss` → `dev.uncaged.Uncaged`,
 log `warp-oss.log` → `uncaged.log`. Everything below exists so v0.3.4 can still
 update to it and so existing data comes along.
@@ -356,5 +389,4 @@ still to move uses the old identity's data for that process.
 - The private-use glyph at U+E500 that upstream used for the Warp wordmark is
   **not rendered anywhere** in Uncaged (the loading text uses U+203A `›`), so the
   copy of it that remains in the bundled Roboto font is dormant.
-- `script/uncaged-setup` and the in-app gallery both write `~/.uncaged/engine.json`;
-  no build step is needed to change the active model.
+- No build step is needed to change the active model. Use **Settings → Agents → Models**.

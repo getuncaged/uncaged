@@ -12,7 +12,7 @@ The installer is a single executable that takes care of:
 
 
 `windows-installer.iss` is an **Inno Setup script**:
-a configuration file for building a Warp installer.
+a configuration file for building the Uncaged installer.
 The Inno Setup Compiler takes a script file and generates an installer executable.
 This is roughly equivalent to the bundling process on MacOS.
 
@@ -26,37 +26,31 @@ However, it requires the Inno Setup compiler to be turned into a `.exe` file.
 
 ## How to compile this installer
 
-First, ensure you've set up your environment.
-* Download and install the [Inno Setup Compiler](https://jrsoftware.org/isdl.php).
-* Run `cargo build` to ensure the installer uses the latest version of Warp.
+Use `bundle.ps1`. It builds the app, prepares its resources, and runs the Inno Setup compiler
+with the right values, so don't run `ISCC` on the script yourself.
 
-### Option 1: Use the CLI
-1. Add the Inno Setup Command-line Compiler executable to your shell path.
-By default, it is located at `C:\Program Files (x86)\Inno Setup 6\ISCC.exe`.
-2. Compile the installer:
-```shell
-iscc .\script\windows\windows-installer.iss
-```
-3. Run the generated executable:
-```shell
-.\script\windows\Output\Warp-Windows-Setup.exe
-```
+In PowerShell, from the root of the repository:
 
-The script begins with a series of preprocessor definitions.
-From the command line, use the `/D` flag to emulate preprocessor definitions
-and override the hardcoded defaults.
-Usage: `iscc <script path> /D<name>[=<value>]`
+1. Set up your machine with `.\script\windows\bootstrap.ps1`. It also installs Inno Setup.
+   `ISCC.exe` has to be on your `PATH`. By default it is in `C:\Program Files (x86)\Inno Setup 6`.
+2. Install `cargo-about`, which lists the licenses:
 
-The following constants can be overwritten:
-* `MyAppVersion` (default: `0.1.0`)
-* `MyAppExeName` (default: `warp.exe`)
-* `ReleaseChannel` (default: `dev`)
-* `TargetProfileDir` (default: `debug`)
+   ```powershell
+   cargo install --locked cargo-about@0.8.4
+   ```
+3. To build for ARM on an x64 machine, also add the ARM64 C++ build tools in the Visual Studio
+   Installer, and the Rust target:
 
-### Option 2: Use the GUI
-1. Open the Inno Setup application and select this script.
-2. Click the "compile" button. This will generate an installer executable in a directory called `Output` at the same level as this script.
-2. To run the installer, click the "run" button in Inno Setup.
+   ```powershell
+   rustup target add aarch64-pc-windows-msvc
+   ```
+4. Build the installer. Use `-ARCH arm64` for ARM:
+
+   ```powershell
+   .\script\windows\bundle.ps1 -CHANNEL oss -ARCH x64 -RELEASE_TAG vX.Y.Z
+   ```
+
+The installer is `script\windows\Output\UncagedSetup.exe`, or `UncagedSetup-arm64.exe` for ARM.
 
 
 ## Using icons

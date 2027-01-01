@@ -5201,6 +5201,153 @@ async fn a_conversation_started_by_clone_keeps_its_prompt_and_its_first_turn() {
     );
 }
 
+/// A `/tidy` skill run in `/work`, with `typed` after its name.
+fn skill_request(typed: Option<&str>) -> api::Request {
+    let mut request = follow_up_request(vec![], "");
+    let input = request.input.as_mut().unwrap();
+    input.r#type = Some(api::request::input::Type::InvokeSkill(
+        api::request::input::InvokeSkill {
+            skill: Some(api::Skill {
+                descriptor: Some(api::SkillDescriptor {
+                    name: "tidy".into(),
+                    ..Default::default()
+                }),
+                content: Some(api::FileContent {
+                    file_path: "/home/me/.agents/skills/tidy/SKILL.md".into(),
+                    content: "# Tidy\nSort the imports first.".into(),
+                    ..Default::default()
+                }),
+            }),
+            user_query: typed.map(|typed| api::request::input::UserQuery {
+                query: typed.into(),
+                ..Default::default()
+            }),
+        },
+    ));
+    input.context = Some(context_in("/work", "", "", "let a = 1;"));
+    request
+}
+
+#[tokio::test]
+async fn skill_references_reach_the_model_and_replay_in_stable_order() {
+    use api::attachment::Value;
+    for typed in ["", "explain <block:42>"] {
+        let mut request = skill_request(Some(typed));
+        let Some(api::request::input::Type::InvokeSkill(skill)) =
+            &mut request.input.as_mut().unwrap().r#type
+        else {
+            unreachable!()
+        };
+        let refs = &mut skill.user_query.as_mut().unwrap().referenced_attachments;
+        refs.insert(
+            "file".into(),
+            api::Attachment {
+                value: Some(Value::FilePathReference(api::FilePathReference {
+                    file_path: "/work/notes with spaces.txt".into(),
+                })),
+            },
+        );
+        if !typed.is_empty() {
+            refs.insert(
+                "<block:42>".into(),
+                api::Attachment {
+                    value: Some(Value::ExecutedShellCommand(api::ExecutedShellCommand {
+                        command: "cargo check".into(),
+                        output: "example output".into(),
+                        ..Default::default()
+                    })),
+                },
+            );
+        }
+        let expected = refs.clone();
+        let mut client = FakeClient::new(vec![]);
+        let ran = client
+            .turn(
+                request,
+                then_done(tool_call(
+                    "tc-1",
+                    "run_shell_command",
+                    json!({ "command": "ls" }),
+                )),
+            )
+            .await;
+        let text = user_turns(&ran).join("\n");
+        assert_eq!(text.matches("/work/notes with spaces.txt").count(), 1);
+        if !typed.is_empty() {
+            assert!(text.contains("cargo check") && text.contains("example output"));
+            assert!(text.ends_with(typed));
+            assert!(text.find("<block:42>") < text.find("/work/notes with spaces.txt"));
+        }
+        let saved = client
+            .task("task-1")
+            .messages
+            .iter()
+            .find_map(|message| {
+                if let Some(api::message::Message::InvokeSkill(skill)) = &message.message {
+                    return skill.user_query.as_ref();
+                }
+                None
+            })
+            .unwrap();
+        assert_eq!(saved.referenced_attachments, expected);
+        let next = tool_results_request(vec![], vec![shell_result("tc-1", "main.rs")]);
+        let after = client.turn(next, says_done()).await;
+        assert_repeats(&ran, &after);
+    }
+}
+
+#[tokio::test]
+async fn a_skill_the_user_runs_reaches_the_model_and_stays_in_the_conversation() {
+    for typed in [Some("only src/main.rs"), None] {
+        let mut client = FakeClient::new(vec![]);
+        let ran = client
+            .turn(
+                skill_request(typed),
+                then_done(tool_call(
+                    "tc-1",
+                    "run_shell_command",
+                    json!({ "command": "ls" }),
+                )),
+            )
+            .await;
+        let turns = user_turns(&ran);
+        assert_eq!(turns.len(), 1, "{turns:#?}");
+        for expected in [
+            "/tidy",
+            "/home/me/.agents/skills/tidy/SKILL.md",
+            "# Tidy\nSort the imports first.",
+            "let a = 1;",
+        ] {
+            assert!(turns[0].contains(expected), "{expected}: {}", turns[0]);
+        }
+        if let Some(typed) = typed {
+            assert!(turns[0].ends_with(typed), "{}", turns[0]);
+        }
+
+        // Kept as the message the client restores the skill from, with the
+        // folder it ran in.
+        assert!(
+            client.task("task-1").messages.iter().any(|m| matches!(
+                &m.message,
+                Some(api::message::Message::InvokeSkill(api::message::InvokeSkill {
+                    skill: Some(skill),
+                    user_query: Some(query),
+                })) if skill.descriptor.as_ref().unwrap().name == "tidy"
+                    && query.query == typed.unwrap_or_default()
+                    && query.context.as_ref().unwrap().directory.as_ref().unwrap().pwd == "/work"
+            )),
+            "{:#?}",
+            client.tasks
+        );
+
+        // The next request says the same, though the terminal has moved.
+        let mut next = tool_results_request(vec![], vec![shell_result("tc-1", "main.rs")]);
+        next.input.as_mut().unwrap().context = Some(context_in("/elsewhere", "", "", ""));
+        let after = client.turn(next, says_done()).await;
+        assert_repeats(&ran, &after);
+    }
+}
+
 #[tokio::test]
 async fn text_after_a_tool_call_is_sent_back_after_it() {
     // #122 7: the engine kept one text message per turn, sent before the

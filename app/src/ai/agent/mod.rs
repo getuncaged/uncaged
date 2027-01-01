@@ -2778,6 +2778,13 @@ impl Display for AIAgentInput {
     }
 }
 
+pub(crate) fn display_skill_query(name: &str, query: Option<&str>) -> String {
+    match query {
+        Some(text) if !text.is_empty() => format!("/{name} {text}"),
+        _ => format!("/{name}"),
+    }
+}
+
 impl AIAgentInput {
     /// Display text for any input that surfaces a prompt-like query in the UI
     /// (typed queries, slash commands, skill invocations, etc.). Unlike
@@ -2800,17 +2807,10 @@ impl AIAgentInput {
             Self::FetchReviewComments { .. } => Some(commands::PR_COMMENTS.name.to_string()),
             Self::InvokeSkill {
                 skill, user_query, ..
-            } => {
-                if let Some(user_query) = user_query {
-                    if user_query.query.is_empty() {
-                        Some(format!("/{}", skill.name))
-                    } else {
-                        Some(format!("/{} {}", skill.name, user_query.query))
-                    }
-                } else {
-                    Some(format!("/{}", skill.name))
-                }
-            }
+            } => Some(display_skill_query(
+                &skill.name,
+                user_query.as_ref().map(|q| q.query.as_str()),
+            )),
             Self::ActionResult {
                 result:
                     AIAgentActionResult {
@@ -2943,11 +2943,15 @@ impl AIAgentInput {
             Self::UserQuery {
                 referenced_attachments,
                 ..
-            } => {
-                let res: Vec<AIAgentAttachment> =
-                    referenced_attachments.values().cloned().collect();
-                Some(res)
             }
+            | Self::InvokeSkill {
+                user_query:
+                    Some(InvokeSkillUserQuery {
+                        referenced_attachments,
+                        ..
+                    }),
+                ..
+            } => Some(referenced_attachments.values().cloned().collect()),
             Self::TriggerPassiveSuggestion { attachments, .. } => Some(attachments.clone()),
             Self::ActionResult { .. }
             | Self::AutoCodeDiffQuery { .. }
@@ -2958,7 +2962,9 @@ impl AIAgentInput {
             | Self::CodeReview { .. }
             | Self::FetchReviewComments { .. }
             | Self::SummarizeConversation { .. }
-            | Self::InvokeSkill { .. }
+            | Self::InvokeSkill {
+                user_query: None, ..
+            }
             | Self::StartFromAmbientRunPrompt { .. }
             | Self::MessagesReceivedFromAgents { .. }
             | Self::EventsFromAgents { .. }

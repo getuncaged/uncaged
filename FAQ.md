@@ -19,23 +19,33 @@ No. Uncaged has no accounts and no login. It runs entirely on your machine with 
 
 ### How do I connect a model?
 
-Open **Settings → AI Models** and connect one of:
+Open **Settings → Agents → Models** and connect one of:
 
 - an **API key** for a hosted model provider (OpenAI, Anthropic, Google, Mistral, DeepSeek, Groq, Together, OpenRouter, and similar),
 - a **local runtime** such as LM Studio or Ollama,
 - or a **CLI agent over ACP** (for example Claude Code, Codex, or Gemini CLI).
 
-You only need one connection to start using Agent Mode. A setup helper is also available at `script/uncaged-setup`.
+You only need one connection to start using Agent Mode. From a source checkout, you can also set up your first model with `./script/uncaged-setup`. Restart Uncaged afterwards.
 
 ### Does Uncaged send my data anywhere?
 
-No — not to any Uncaged or Warp servers. Uncaged never sends your prompts or terminal data to a central service, and never phones home about you. Its only self-initiated request is to the model endpoint you configure in **Settings → AI Models** — unless you turn on update checks, which read GitHub's public releases API and send nothing that identifies you. There are no accounts, no telemetry, no analytics, and no cloud sync.
+Not to Uncaged or Warp: there are no accounts, no telemetry, no analytics and no cloud sync.
 
-Other traffic happens only when you ask for it, and never carries anything about you: installing a language server fetches from `nodejs.org` and the npm registry, and browsing or sharing themes talks to GitHub. If you want to confirm all of this rather than take our word for it, run the app behind Little Snitch or `tcpdump` — everything above is observable.
+Agent Mode sends your conversation, and context such as command output and file contents, to the model you connect. With a local model, that stays on your machine. Some other features contact other services when you use them, such as MCP servers, GitHub Gist sync and the theme gallery, and update checks are off until you turn them on. [SECURITY.md](SECURITY.md#privacy--data-handling) lists them all.
+
+If you want to confirm this rather than take our word for it, run the app behind Little Snitch or `tcpdump`.
 
 ### Where is my configuration stored?
 
-Locally, under `~/.uncaged/`. That directory holds `engine.json`, `connections.json`, and `settings.toml`.
+On your machine. Model connections are in `~/.uncaged/` on every system: `connections.json` and `engine.json`. Both can contain API keys.
+
+The other settings depend on the system:
+
+| | Settings and keybindings | Themes, workflows and launch configurations |
+|---|---|---|
+| macOS | `~/.uncaged/` | `~/.uncaged/` |
+| Linux | `~/.config/uncaged/` | `~/.local/share/uncaged/` |
+| Windows | `%LOCALAPPDATA%\uncaged\Uncaged\config\` | `%APPDATA%\uncaged\Uncaged\data\` |
 
 ### macOS says the app is from an unidentified developer — how do I open it?
 

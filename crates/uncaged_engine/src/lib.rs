@@ -72,11 +72,11 @@ pub use code_search::{
 pub use config::{
     ANTHROPIC_DEFAULT_BASE_URL, AcpEffort, LMSTUDIO_DEFAULT_BASE_URL, OLLAMA_DEFAULT_BASE_URL,
     OPENAI_DEFAULT_BASE_URL, OPENROUTER_DEFAULT_BASE_URL, ProviderConfig, UncagedConfig, active,
-    config_path, reload, save,
+    config_path, overriding_variable, reload, save,
 };
 pub use connections::{
-    Added, Connection, ConnectionFields, Roster, UpdateOutcome, add as add_connection,
-    add_configured as add_configured_connection, answering_connection, connect_or_focus,
+    Added, Answering, Connection, ConnectionFields, Roster, UpdateOutcome, add as add_connection,
+    add_configured as add_configured_connection, answering, answering_connection, connect_or_focus,
     load as load_roster, load_or_seed as roster, remove as remove_connection,
     set_active as set_active_connection, set_effort as set_connection_effort,
     set_model as set_connection_model, set_model_control, update as update_connection,
