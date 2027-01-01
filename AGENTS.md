@@ -68,4 +68,4 @@ cargo clippy -p uncaged_completer --all-targets --tests -- -D warnings
 - `./script/format` and both Clippy commands must pass before you open a PR or push to one. Also run the tests for the code you changed.
 - `./script/presubmit` is recommended on macOS and Linux. On Windows its integration tests fail. See [Checks](CONTRIBUTING.md#checks).
 - If a check can't run on your machine, say so in the PR.
-- Follow `.github/pull_request_template.md`, including its changelog lines.
+- Follow `.github/pull_request_template.md`. Say in one plain sentence what users will notice.

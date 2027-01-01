@@ -1,5 +1,10 @@
 # Keeping Uncaged in sync with upstream Warp
 
+> **Historical.** Uncaged no longer merges changes from Warp. Useful ones are ported by hand,
+> through the normal [contribution process](../CONTRIBUTING.md#how-a-change-gets-in). See
+> "Decided defaults" in [carve-out.md](carve-out.md#decided-defaults). Don't run the commands
+> below, or `script/sync-upstream.sh`, in this repository. Some files named here are gone.
+
 Uncaged is a downstream fork of the open-source [Warp](https://github.com/warpdotdev/warp)
 client. Warp keeps improving the core (renderer, blocks, editor, CLI-agent
 detection, …); we want those improvements for free while keeping our changes
@@ -24,7 +29,7 @@ as isolated as possible. Four rules:
    cleanly *around* our small inserted block. Every auth/Drive gate we added is a
    short `if Oss { return; }` for exactly this reason.
 3. **Centralize the brand.** All names/marks/icons live in
-   [`app/src/brand.rs`](../app/src/brand.rs) + a few SVGs, so re-skinning is one
+   [`crates/uncaged_app_theme/src/brand.rs`](../crates/uncaged_app_theme/src/brand.rs) + a few SVGs, so re-skinning is one
    isolated file, not scattered string edits across the tree.
 4. **Never touch upstream files cosmetically.** No reformatting, no reordering,
    no drive-by cleanups in Warp-owned code — that manufactures conflicts for zero

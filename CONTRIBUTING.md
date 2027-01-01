@@ -144,6 +144,12 @@ cargo clippy -p uncaged_completer --all-targets --tests -- -D warnings
 
 `./script/presubmit` is recommended on macOS and Linux. It checks the formatting, including C and shader files, runs Clippy, and runs the tests of the whole workspace. On Windows the integration tests fail, so run the others with `cargo nextest run --workspace --exclude integration`. If something can't run on your machine, say so in the PR.
 
+CI also runs Clippy on the app and the engine with `--all-features`, which compiles code that the commands above skip. A PR can pass on your machine and still fail there. To check it first on macOS, install `protoc` (`brew install protobuf`) and run:
+
+```bash
+cargo clippy -p uncaged -p uncaged_engine --all-targets --all-features --tests -- -D warnings -A dead_code -A clippy::doc_lazy_continuation -A clippy::useless_conversion
+```
+
 ## Code Style
 
 - Prefer imports over path qualifiers, inline format args (`println!("{x}")`), and exhaustive `match` over `_` wildcards.

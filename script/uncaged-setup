@@ -2,10 +2,9 @@
 #
 # uncaged-setup — configure the Uncaged local agent engine in a few prompts.
 #
-# Writes ~/.uncaged/engine.json (or $UNCAGED_CONFIG), which the running
-# app reads live. Re-run any time to switch backends. This is the build-free
-# path to "plug in any model"; the same options are also exposed in the app's
-# Settings → Uncaged Engine section.
+# Writes ~/.uncaged/engine.json (or $UNCAGED_CONFIG), which the app reads when it
+# starts. Meant for the first model: once there are saved connections, switch
+# between them in the app, in Settings → Agents → Models.
 #
 # Part of the Uncaged fork of the open-source Warp client. AGPL-3.0-only.
 
@@ -47,7 +46,8 @@ write_config() {
   printf '%s\n' "$1" > "$CONFIG_PATH"
   echo
   bold "Saved → $CONFIG_PATH"
-  dim "The app picks this up on the next Agent Mode turn (no restart needed)."
+  dim "Restart Uncaged to use it. If you already have connections in Settings → Agents → Models,"
+  dim "add it there instead: the next change to a connection replaces this file."
 }
 
 # ----- local runtime detection (so local setups are a couple keystrokes) -----
@@ -70,7 +70,7 @@ list_openai_compatible_models() {
 
 main() {
   bold "Uncaged Engine setup"
-  dim  "Power Warp's Agent Mode with your own model — API, local, or a CLI you pay for."
+  dim  "Power Agent Mode with your own model — API, local, or a CLI you pay for."
   echo
   echo "Choose a backend:"
   echo "  1) Anthropic API            (Claude — your own API key)"
@@ -80,7 +80,7 @@ main() {
   echo "  5) LM Studio       (local)  (http://localhost:1234)"
   echo "  6) Custom OpenAI-compatible (llama.cpp, vLLM, a proxy, ...)"
   echo "  7) Local agent CLI          (Claude Code / Gemini / Codex — your login)"
-  echo "  8) Disable Uncaged          (fall back to Warp's hosted agent)"
+  echo "  8) Turn the agent off       (no model connected)"
   echo "  9) OpenCode Go              (Go subscription API key)"
   echo
   prompt CHOICE "Selection" "1"
@@ -133,7 +133,7 @@ JSON
       ;;
     7)
       dim "Drives a CLI you already sign in to — no API key. It runs its own tool"
-      dim "loop over ACP, so Warp's native tools/permission UI are bypassed."
+      dim "loop over ACP, so Uncaged's own tools and permission UI are bypassed."
       echo
       echo "  a) Claude Code   (needs 'claude-code-acp' on PATH — npm i -g @zed-industries/claude-code-acp)"
       echo "  b) Gemini CLI    (gemini --experimental-acp)"
@@ -168,7 +168,7 @@ JSON
 }
 JSON
 )"
-      bold "Uncaged disabled — Warp's hosted agent will be used."
+      bold "The agent is off. Restart Uncaged to apply this."
       ;;
     9)
       prompt_secret KEY "OpenCode Go API key"
