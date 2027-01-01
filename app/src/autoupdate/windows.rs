@@ -1,73 +1,74 @@
-use std::io::Write as _;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
-use channel_versions::VersionInfo;
+use channel_versions::{ReleaseAsset, VersionInfo};
 use command::blocking::Command;
-use lazy_static::lazy_static;
 use parking_lot::Mutex;
 use tempfile::TempPath;
-use uncaged_core::channel::{Channel, ChannelState};
+use winreg::enums::HKEY_CURRENT_USER;
+use winreg::RegKey;
 
-use super::{release_assets_directory_url, DownloadReady};
+use super::{github_releases, DownloadReady};
 use crate::util::windows::install_dir;
 
-lazy_static! {
-    /// The path to the temporary file that stores the installer for the new update.
-    static ref INSTALLER_PATH: Arc<Mutex<Option<TempPath>>> = Default::default();
+struct Installer {
+    // Drop the read handle before the temporary path so Windows can remove it.
+    _verified: async_fs::File,
+    path: TempPath,
 }
 
-/// Download the Inno Setup install wizard, the same one users run on the first Warp install, and
-/// place it into the "data dir".
-pub(super) async fn download_update_and_cleanup(
-    version_info: &VersionInfo,
-    _update_id: &str,
-    client: &http_client::Client,
-) -> Result<DownloadReady> {
-    const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+static INSTALLER: Mutex<Option<Installer>> = Mutex::new(None);
 
-    let installer_file_name = installer_file_name()?;
-    let url = format!(
-        "{}/{}",
-        release_assets_directory_url(ChannelState::channel(), &version_info.version),
-        installer_file_name
-    );
+fn installer_asset<'a>(version: &'a VersionInfo, target: &str) -> Result<&'a ReleaseAsset> {
+    let expected = format!("Uncaged-{target}-setup.exe");
+    version
+        .asset_matching(|name| name == expected)
+        .ok_or_else(|| anyhow!("Release {} has no verified {expected}", version.version))
+}
 
-    // Create a temporary file that we'll write the download into.
-    //
-    // SECURITY: this path must be unpredictable and must never be reused.
-    //
-    // This previously used `.rand_bytes(0)` with a suffix derived only from the
-    // version and file name, producing a fully predictable path in %TEMP%, and
-    // treated "a non-empty file is already here" as "we already downloaded it" —
-    // skipping the download and keeping whatever was on disk. The result is
-    // handed to `Command::new(..).spawn()` with `/SILENT /NOCANCEL` when the
-    // update is applied, so anyone able to write that path got their binary run
-    // by us as an unattended installer. Always download; never adopt a file we
-    // did not just fetch ourselves.
-    let mut new_installer = tempfile::Builder::new()
-        .suffix(&format!(
-            "-{}-{}",
-            version_info.version, installer_file_name
-        ))
-        .tempfile()?;
+// The portable ZIP and a machine-wide install must not be converted into
+// a per-user install by the silent installer.
+fn installed_for_current_user(dir: &Path) -> bool {
+    const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\warp-terminal-oss_is1";
+    let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(KEY) else {
+        return false;
+    };
+    let Ok(location) = key.get_value::<String, _>("InstallLocation") else {
+        return false;
+    };
+    matches!(
+        (dunce::canonicalize(location), dunce::canonicalize(dir)),
+        (Ok(registered), Ok(running)) if registered == running
+    )
+}
 
-    log::info!("Downloading {url} to {}...", new_installer.path().display());
+async fn stage_installer(asset: &ReleaseAsset) -> Result<Installer> {
+    // Always reserve a fresh, unpredictable path. No part of the file name
+    // comes from release metadata, and we never reuse an existing download.
+    let path = tempfile::Builder::new()
+        .suffix("-setup.exe")
+        .tempfile()?
+        .into_temp_path();
+    let verified = github_releases::download_and_verify(asset, &path).await?;
+    Ok(Installer {
+        _verified: verified,
+        path,
+    })
+}
 
-    let response = client
-        .get(&url)
-        .timeout(DOWNLOAD_TIMEOUT)
-        .send()
-        .await?
-        .error_for_status()?;
-    new_installer
-        .as_file_mut()
-        .write_all(&response.bytes().await?)?;
+pub(super) async fn download_update_and_cleanup(version: &VersionInfo) -> Result<DownloadReady> {
+    prepare_update(version, &install_dir()?).await
+}
 
-    *INSTALLER_PATH.lock() = Some(new_installer.into_temp_path());
-
+async fn prepare_update(version: &VersionInfo, dir: &Path) -> Result<DownloadReady> {
+    if !installed_for_current_user(dir) {
+        return Ok(DownloadReady::NeedsAuthorization);
+    }
+    let target = github_releases::current_target()
+        .ok_or_else(|| anyhow!("Unsupported Windows architecture"))?;
+    let asset = installer_asset(version, target)?;
+    let installer = stage_installer(asset).await?;
+    *INSTALLER.lock() = Some(installer);
     Ok(DownloadReady::Yes)
 }
 
@@ -79,12 +80,12 @@ fn autoupdate_log_file() -> Result<PathBuf> {
 
 pub(super) fn relaunch() -> Result<()> {
     let install_dir = install_dir()?;
-    let Some(installer_path) = INSTALLER_PATH
-        .lock()
-        .as_ref()
-        .map(|path| path.to_path_buf())
-    else {
-        bail!("No installer path");
+    if !installed_for_current_user(&install_dir) {
+        bail!("Uncaged is no longer installed here for this user");
+    }
+    let installer = INSTALLER.lock();
+    let Some(installer) = installer.as_ref() else {
+        bail!("No verified installer");
     };
 
     let log_arg = match autoupdate_log_file() {
@@ -98,7 +99,7 @@ pub(super) fn relaunch() -> Result<()> {
     // The Inno Setup install wizard will run without user input. It will re-launch Warp after
     // installing the update files.
     // https://jrsoftware.org/ishelp/index.php?topic=setupcmdline
-    Command::new(&installer_path)
+    Command::new(&installer.path)
         .args([
             // Skip asking the user to confirm.
             "/SP-",
@@ -122,29 +123,6 @@ pub(super) fn relaunch() -> Result<()> {
     Ok(())
 }
 
-fn installer_file_name() -> Result<String> {
-    let app_name_prefix = app_name_prefix(ChannelState::channel());
-
-    // For example, on arm64 this is WarpSetup-arm64.exe and on x64 this is
-    // WarpSetup.exe.
-    if cfg!(target_arch = "aarch64") {
-        Ok(format!("{app_name_prefix}Setup-arm64.exe"))
-    } else if cfg!(target_arch = "x86_64") {
-        Ok(format!("{app_name_prefix}Setup.exe"))
-    } else {
-        Err(anyhow!(
-            "Could not construct setup file name for unsupported architecture"
-        ))
-    }
-}
-
-fn app_name_prefix(channel: Channel) -> &'static str {
-    match channel {
-        Channel::Stable => "Warp",
-        Channel::Preview => "WarpPreview",
-        Channel::Local => "warp",
-        Channel::Integration => "integration",
-        Channel::Dev => "WarpDev",
-        Channel::Oss => "Uncaged",
-    }
-}
+#[cfg(test)]
+#[path = "windows_tests.rs"]
+mod tests;

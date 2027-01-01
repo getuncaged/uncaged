@@ -721,7 +721,6 @@ pub enum DownloadReady {
     /// relaunch, which is exactly what `UpdatedPendingRestart` means.
     AlreadyUpgradedPendingRestart,
     /// There were insufficient permissions to download the update.
-    #[cfg_attr(windows, allow(dead_code))]
     NeedsAuthorization,
     /// A newer version could not be downloaded.
     No,
@@ -820,16 +819,12 @@ async fn fetch_version(channel: &Channel) -> Result<VersionInfo> {
     }
 }
 
-// This method is unimplemented on wasm and Linux doesn't self-update, so we allow unused
-// variables there.
-#[cfg_attr(
-    any(target_family = "wasm", target_os = "linux"),
-    allow(unused_variables)
-)]
+// Only macOS uses the update IDs and shared client. Windows downloads
+// through the release client, and Linux delegates to the package manager.
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 async fn download_update(
     version_info: VersionInfo,
     update_id: String,
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     last_successful_update_id: Option<String>,
     http_client: Arc<http_client::Client>,
 ) -> Result<DownloadReady> {
@@ -844,7 +839,7 @@ async fn download_update(
         } else if #[cfg(target_os = "linux")] {
             linux::download_update_and_cleanup()
         } else if #[cfg(windows)] {
-            windows::download_update_and_cleanup(&version_info, &update_id, &http_client).await
+            windows::download_update_and_cleanup(&version_info).await
         } else {
             Err(anyhow::anyhow!("Not implemented"))
         }
@@ -1074,6 +1069,8 @@ pub fn manually_download_new_version(ctx: &mut AppContext) {
 fn manually_download_version(channel: &Channel, version: &VersionInfo, ctx: &mut AppContext) {
     #[cfg(target_os = "macos")]
     mac::manually_download_version(channel, version, ctx);
+    #[cfg(windows)]
+    ctx.open_url(crate::brand::LATEST_RELEASE_URL);
 }
 
 pub fn remove_old_executable() -> Result<()> {
@@ -1161,7 +1158,7 @@ pub fn uncaged_updates_consented(ctx: &AppContext) -> bool {
 
 /// Returns the base URL that contains release assets for the given version
 /// of this app bundle.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 fn release_assets_directory_url(channel: Channel, version: &str) -> String {
     let releases_base_url = ChannelState::releases_base_url();
     match channel {
