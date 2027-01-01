@@ -650,6 +650,133 @@ done
         );
     }
 
+    /// A session belongs to the agent it was opened with.
+    #[tokio::test]
+    async fn switching_agents_in_a_conversation_reaches_the_second_one() {
+        let first = FakeAgent::new(codex_like_options());
+        let second = FakeAgent::new(codex_like_options());
+        let turns = Turns::new("acp-tests-switch-agents");
+        turns
+            .run(&provider(&first, AcpEffort::ClaudeCodeOptions, None))
+            .await;
+        turns
+            .run(&provider(&second, AcpEffort::ConfigOption, None))
+            .await;
+
+        let new_session = ["initialize", "session/new", "session/prompt"];
+        assert_eq!(first.methods(), new_session);
+        assert_eq!(second.methods(), new_session);
+
+        // The first agent doesn't have the messages in between, so it starts again too.
+        turns
+            .run(&provider(&first, AcpEffort::ClaudeCodeOptions, None))
+            .await;
+        assert_eq!(first.methods(), [new_session, new_session].concat());
+        assert_eq!(first.params_of("session/new")[1].get("_meta"), None);
+        assert_eq!(second.methods(), new_session);
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_cant_start_isnt_replaced_by_the_one_before() {
+        let agent = FakeAgent::new(codex_like_options());
+        let turns = Turns::new("acp-tests-switch-to-missing-agent");
+        let first = provider(&agent, AcpEffort::ConfigOption, None);
+        turns.run(&first).await;
+
+        let missing = AcpProvider {
+            command: vec![agent.path("missing")],
+            conversation_id: turns.conversation_id.clone(),
+            ..first
+        };
+        let conversation = Conversation {
+            messages: vec![NeutralMsg::User("hello".into())],
+            ..Default::default()
+        };
+        let events: Vec<ProviderEvent> = missing.stream(conversation).collect().await;
+        assert!(
+            matches!(events.as_slice(), [ProviderEvent::Error(_)]),
+            "{events:?}"
+        );
+        assert_eq!(agent.params_of("session/prompt").len(), 1);
+        assert!(
+            slot_for(&turns.conversation_id).lock().await.is_none(),
+            "the first agent's session is gone"
+        );
+    }
+
+    /// An effort set one way can't be changed the other way on a live session.
+    #[tokio::test]
+    async fn a_command_that_takes_effort_another_way_is_another_agent() {
+        let agent = FakeAgent::new(codex_like_options());
+        let turns = Turns::new("acp-tests-switch-effort-via");
+        for effort_via in [AcpEffort::ConfigOption, AcpEffort::ClaudeCodeOptions] {
+            turns.run(&provider(&agent, effort_via, Some("high"))).await;
+        }
+        assert_eq!(
+            agent.params_of("session/new")[1]["_meta"],
+            json!({ "claudeCode": { "options": { "effort": "high" } } })
+        );
+    }
+
+    /// Only another agent ends the session: a changed model is set on the live one.
+    #[tokio::test]
+    async fn changing_the_model_keeps_the_session() {
+        let agent = FakeAgent::new(codex_like_options());
+        let turns = Turns::new("acp-tests-switch-model");
+        for model in ["sonnet", "opus"] {
+            let provider = AcpProvider {
+                model: Some(model.into()),
+                ..provider(&agent, AcpEffort::ClaudeCodeOptions, None)
+            };
+            turns.run(&provider).await;
+        }
+        assert_eq!(agent.params_of("session/new").len(), 1);
+        assert_eq!(agent.params_of("session/set_model").len(), 2);
+        assert_eq!(agent.params_of("session/prompt").len(), 2);
+    }
+
+    /// Claude Code takes its effort when a session opens, so its own session is resumed.
+    #[tokio::test]
+    async fn changing_claude_codes_effort_resumes_its_own_session() {
+        let agent = FakeAgent::new(codex_like_options());
+        let turns = Turns::new("acp-tests-switch-effort");
+        for effort in ["low", "high"] {
+            turns
+                .run(&provider(
+                    &agent,
+                    AcpEffort::ClaudeCodeOptions,
+                    Some(effort),
+                ))
+                .await;
+        }
+        assert_eq!(
+            agent.params_of("session/new")[1]["_meta"],
+            json!({ "claudeCode": { "options": { "effort": "high", "resume": "sess_fake" } } })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_never_gets_the_session_id_of_another_one() {
+        let first = FakeAgent::new(codex_like_options());
+        let second = FakeAgent::new(codex_like_options());
+        let turns = Turns::new("acp-tests-switch-agents-and-effort");
+        turns
+            .run(&provider(&first, AcpEffort::ClaudeCodeOptions, Some("low")))
+            .await;
+        turns
+            .run(&provider(
+                &second,
+                AcpEffort::ClaudeCodeOptions,
+                Some("high"),
+            ))
+            .await;
+
+        assert_eq!(
+            second.params_of("session/new")[0]["_meta"],
+            json!({ "claudeCode": { "options": { "effort": "high" } } })
+        );
+    }
+
     const DECLINED: &str = "Declined the agent's request for permission: `Write /tmp/hello.txt`. \
         Uncaged can't show approval prompts for CLI agents yet. To allow this, change the CLI's \
         own permission settings.";
