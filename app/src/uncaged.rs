@@ -73,7 +73,35 @@ pub struct ConnectionView {
     /// "Ready" | "Needs key" | "Incomplete".
     pub status: String,
     pub usable: bool,
+    /// Whether it's the one chosen in the app. Something else can answer: [`Self::answers`].
     pub is_active: bool,
+    /// Whether it answers the agent's requests. None does while the engine is off, or runs
+    /// an [`OutsideModel`].
+    pub answers: bool,
+}
+
+/// The model that answers when it isn't a saved connection's (#202).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutsideModel {
+    /// The model, or the provider's name when no model is set.
+    pub name: String,
+    /// The catalog preset it matches, for its logo.
+    pub preset: String,
+    pub endpoint: String,
+    /// The variable that sets it, `None` when it comes from `engine.json`.
+    pub variable: Option<&'static str>,
+}
+
+impl OutsideModel {
+    /// Where it comes from.
+    pub fn source(&self) -> &'static str {
+        self.variable.unwrap_or("engine.json")
+    }
+
+    /// The model and where it comes from, for the model picker.
+    pub fn label(&self) -> String {
+        format!("{} · from {}", self.name, self.source())
+    }
 }
 
 /// Why nothing goes out for the level in effect, though the model has levels.
@@ -560,10 +588,13 @@ pub fn active_provider_icon() -> Option<Icon> {
         }
     }
     let icon = if engine_active() {
-        connections()
+        let (connections, outside) = connections_and_outside_model();
+        connections
             .into_iter()
-            .find(|c| c.is_active)
-            .and_then(|c| provider_logo(&c.preset))
+            .find(|c| c.answers)
+            .map(|c| c.preset)
+            .or_else(|| outside.map(|outside| outside.preset))
+            .and_then(|preset| provider_logo(&preset))
     } else {
         None
     };
@@ -595,15 +626,16 @@ mod imp {
     use std::sync::{LazyLock, Mutex};
 
     use uncaged_engine::{
-        Control, EffortStyle, ModelEffort, Omission, RejectedItem, Rejection, Subject, Withheld,
+        Answering, Control, EffortStyle, ModelEffort, Omission, RejectedItem, Rejection, Subject,
+        Withheld,
     };
 
     use super::{
         ActiveContext, CatalogSection, ConnectionEdit, ConnectionView, DiscoveryView,
         EffortStyleOption, EffortSubject, EffortSuggestion, EffortView, HeaderEdits, HeaderFailure,
         HeaderKind, HeaderRowView, HeaderValueEdit, KnownLimits, ModelEffortView, ModelLimits,
-        PresetView, SaveError, SavedHeaders, Unsent, WithheldNote, DONT_SEND_EFFORT_LABEL,
-        DONT_SEND_REASONING_LABEL,
+        OutsideModel, PresetView, SaveError, SavedHeaders, Unsent, WithheldNote,
+        DONT_SEND_EFFORT_LABEL, DONT_SEND_REASONING_LABEL,
     };
 
     /// One worker per connection. The flag queues one more pass with the newest
@@ -678,16 +710,29 @@ mod imp {
             .collect()
     }
 
-    fn host_label(url: &str) -> String {
+    /// The host and port of `url`, without anything that can hold a secret: a user name and
+    /// password, or a query.
+    pub(super) fn host_label(url: &str) -> String {
         let stripped = url
             .strip_prefix("https://")
             .or_else(|| url.strip_prefix("http://"))
             .unwrap_or(url);
-        let host = stripped.split('/').next().unwrap_or(stripped);
+        let host = stripped.split(['/', '?', '#']).next().unwrap_or(stripped);
+        let host = host.rsplit('@').next().unwrap_or(host);
         if host.is_empty() {
             "no endpoint".to_string()
         } else {
             host.to_string()
+        }
+    }
+
+    fn endpoint_label(c: &uncaged_engine::Connection) -> String {
+        if c.wire != "cli" {
+            host_label(&c.base_url)
+        } else if c.cli_command.is_empty() {
+            "no command".to_string()
+        } else {
+            c.cli_command.join(" ")
         }
     }
 
@@ -696,15 +741,6 @@ mod imp {
         active_id: Option<&str>,
         cache: &uncaged_engine::ModelCache,
     ) -> ConnectionView {
-        let endpoint = if c.wire == "cli" {
-            if c.cli_command.is_empty() {
-                "no command".to_string()
-            } else {
-                c.cli_command.join(" ")
-            }
-        } else {
-            host_label(&c.base_url)
-        };
         let status = cache.status_for(c);
         ConnectionView {
             id: c.id.clone(),
@@ -712,7 +748,7 @@ mod imp {
             label: c.label.clone(),
             wire: c.wire.clone(),
             base_url: c.base_url.clone(),
-            endpoint,
+            endpoint: endpoint_label(c),
             model: c.model.clone(),
             // The preset's models, then the ones the provider reported, and the current one.
             models: cache.models_for(c),
@@ -777,6 +813,8 @@ mod imp {
             status: c.status().to_string(),
             usable: c.usable(),
             is_active: active_id == Some(c.id.as_str()),
+            // Takes the whole roster to know: `connections` sets it.
+            answers: false,
         }
     }
 
@@ -1382,19 +1420,65 @@ mod imp {
     /// The user's saved connections (seeding from an existing `engine.json` the
     /// first time so a hand-made setup shows up).
     pub fn connections() -> Vec<ConnectionView> {
+        connections_and_outside_model().0
+    }
+
+    /// [`connections`], and the model that answers when it isn't one of theirs: one set up
+    /// by hand, by a script or by `UNCAGED_PROVIDER`. From one read of the files, so at most
+    /// one of them all is shown as answering.
+    pub fn connections_and_outside_model() -> (Vec<ConnectionView>, Option<OutsideModel>) {
         // Tests that don't set up a connection of their own must not see the developer's.
         #[cfg(test)]
         if std::env::var_os("UNCAGED_CONNECTIONS").is_none() {
-            return Vec::new();
+            return Default::default();
         }
         let roster = uncaged_engine::roster();
         let active = roster.active_id.clone();
         let cache = uncaged_engine::load_model_cache();
-        roster
+        let answering = uncaged_engine::answering(&roster);
+        let answering_id = match &answering {
+            Some(Answering::Saved(id)) => Some(id),
+            Some(Answering::Outside(_)) | None => None,
+        };
+        let connections = roster
             .connections
             .iter()
-            .map(|c| connection_view(c, active.as_deref(), &cache))
-            .collect()
+            .map(|c| ConnectionView {
+                answers: answering_id == Some(&c.id),
+                ..connection_view(c, active.as_deref(), &cache)
+            })
+            .collect();
+        let outside = match answering {
+            Some(Answering::Outside(conn)) => Some(outside_model(*conn)),
+            Some(Answering::Saved(_)) | None => None,
+        };
+        (connections, outside)
+    }
+
+    fn outside_model(conn: uncaged_engine::Connection) -> OutsideModel {
+        let endpoint = endpoint_label(&conn);
+        OutsideModel {
+            name: if conn.model.trim().is_empty() {
+                conn.label
+            } else {
+                conn.model
+            },
+            preset: conn.preset,
+            endpoint,
+            variable: uncaged_engine::overriding_variable(),
+        }
+    }
+
+    /// What to say after switching to connection `id`: `message`, unless a variable keeps
+    /// the switch from being used.
+    pub fn switch_message(id: &str, message: String) -> String {
+        let answers = connections().iter().any(|c| c.id == id && c.answers);
+        match uncaged_engine::overriding_variable() {
+            Some(variable) if !answers => {
+                format!("Saved, but it isn't used while {variable} is set.")
+            }
+            Some(_) | None => message,
+        }
     }
 
     /// Discover connection `id`'s models in the background (product invariant 12): after
@@ -1609,6 +1693,12 @@ mod imp {
     pub fn connections() -> Vec<ConnectionView> {
         Vec::new()
     }
+    pub fn connections_and_outside_model() -> (Vec<ConnectionView>, Option<OutsideModel>) {
+        Default::default()
+    }
+    pub fn switch_message(_id: &str, message: String) -> String {
+        message
+    }
     pub fn connect(_preset_id: &str) -> Result<String, String> {
         Err("The local engine is not available on this build.".to_string())
     }
@@ -1676,10 +1766,10 @@ mod imp {
 
 pub use imp::{
     activate, active_context, add_configured, catalog_sections, check_window, connect, connections,
-    discover_models, discovery, effort_styles, effort_view, engine_active, format_effort_levels,
-    known_limits, managed_headers, message_tokens, model_effort, parse_effort_levels,
-    preset_allows_multiple, preset_seed, refresh_models, remove, secret_is_for, set_effort,
-    set_model, set_model_control, try_again, update,
+    connections_and_outside_model, discover_models, discovery, effort_styles, effort_view,
+    engine_active, format_effort_levels, known_limits, managed_headers, message_tokens,
+    model_effort, parse_effort_levels, preset_allows_multiple, preset_seed, refresh_models, remove,
+    secret_is_for, set_effort, set_model, set_model_control, switch_message, try_again, update,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]

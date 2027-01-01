@@ -245,10 +245,12 @@ impl ProfileModelSelector {
         if !crate::uncaged::engine_active() {
             return None;
         }
-        crate::uncaged::connections()
+        let (connections, outside) = crate::uncaged::connections_and_outside_model();
+        connections
             .into_iter()
-            .find(|c| c.is_active)
+            .find(|c| c.answers)
             .map(Self::uncaged_connection_label)
+            .or_else(|| outside.map(|outside| outside.label()))
     }
 
     /// A short label for one Uncaged connection: its model if set, else its
@@ -263,13 +265,14 @@ impl ProfileModelSelector {
 
     /// The active Uncaged connection, if the engine is on and its current model takes an
     /// effort that is sent (it has known levels, and the connection isn't **Never send**).
+    /// None while something else answers: saving an effort would switch to this connection.
     fn uncaged_effort_connection() -> Option<crate::uncaged::ConnectionView> {
         if !crate::uncaged::engine_active() {
             return None;
         }
         crate::uncaged::connections()
             .into_iter()
-            .find(|c| c.is_active && c.effort.offered())
+            .find(|c| c.is_active && c.answers && c.effort.offered())
     }
 
     /// The effort section's label: the level sent ("Medium effort", or "Default effort"
@@ -493,7 +496,7 @@ impl ProfileModelSelector {
     fn discover_uncaged_models(&mut self, ctx: &mut ViewContext<Self>) {
         let Some(id) = crate::uncaged::connections()
             .into_iter()
-            .find(|c| c.is_active && c.wire != "cli" && !c.discovery.attempted())
+            .find(|c| c.answers && c.wire != "cli" && !c.discovery.attempted())
             .map(|c| c.id)
         else {
             return;
@@ -533,13 +536,38 @@ impl ProfileModelSelector {
         let theme = appearance.theme();
         let sub_color = theme.sub_text_color(theme.background()).into_solid();
 
-        let connections = crate::uncaged::connections();
+        let (connections, outside) = crate::uncaged::connections_and_outside_model();
+        let (items, active_index) =
+            Self::uncaged_model_menu_items(&connections, outside.as_ref(), sub_color);
+
+        self.model_dropdown.update(ctx, |menu, ctx| {
+            menu.set_width(MENU_WIDTH);
+            menu.set_items(items, ctx);
+            menu.set_selected_by_index(active_index, ctx);
+            ctx.notify();
+        });
+    }
+
+    /// The model menu's rows, and the index of the one that answers, so the menu opens
+    /// focused on it. A model from outside the saved connections comes first. It has no
+    /// action: it's already in use, and nothing in the app can bring it back.
+    fn uncaged_model_menu_items(
+        connections: &[crate::uncaged::ConnectionView],
+        outside: Option<&crate::uncaged::OutsideModel>,
+        sub_color: ColorU,
+    ) -> (Vec<MenuItem<ProfileModelSelectorAction>>, usize) {
         let mut items: Vec<MenuItem<ProfileModelSelectorAction>> = Vec::new();
-        // Index of the active connection's own row, so the menu opens focused
-        // on it.
         let mut active_index = 0usize;
 
-        for conn in &connections {
+        if let Some(outside) = outside {
+            items.push(MenuItem::Item(
+                MenuItemFields::new(outside.label())
+                    .with_right_side_icon(Icon::Check)
+                    .with_no_interaction_on_hover(),
+            ));
+        }
+
+        for conn in connections {
             let model_label = if conn.model.trim().is_empty() {
                 "no model".to_string()
             } else {
@@ -549,16 +577,16 @@ impl ProfileModelSelector {
                 .with_on_select_action(ProfileModelSelectorAction::SelectUncagedConnection(
                     conn.id.clone(),
                 ));
-            if conn.is_active {
+            if conn.answers {
                 fields = fields.with_right_side_icon(Icon::Check);
                 active_index = items.len();
             }
             items.push(MenuItem::Item(fields));
 
-            // Under the active connection, list its selectable models so one
+            // Under the connection that answers, list its selectable models so one
             // click switches the specific model. Skip when there's nothing to
             // choose between (a single model equal to the current one).
-            if conn.is_active {
+            if conn.answers {
                 let section_header = |title: &str| MenuItem::Header {
                     fields: MenuItemFields::new(format!("  {title}"))
                         .with_override_text_color(sub_color),
@@ -604,12 +632,7 @@ impl ProfileModelSelector {
             ));
         }
 
-        self.model_dropdown.update(ctx, |menu, ctx| {
-            menu.set_width(MENU_WIDTH);
-            menu.set_items(items, ctx);
-            menu.set_selected_by_index(active_index, ctx);
-            ctx.notify();
-        });
+        (items, active_index)
     }
 
     pub fn new(
@@ -2188,10 +2211,12 @@ impl TypedActionView for ProfileModelSelector {
                     Ok(()) => {
                         let label = crate::uncaged::connections()
                             .into_iter()
-                            .find(|c| c.is_active)
+                            .find(|c| &c.id == id)
                             .map(Self::uncaged_connection_label)
                             .unwrap_or_else(|| "model".to_string());
-                        self.show_toast(format!("Switched to {label}"), ctx);
+                        let message =
+                            crate::uncaged::switch_message(id, format!("Switched to {label}"));
+                        self.show_toast(message, ctx);
                     }
                     Err(e) => self.show_toast(format!("Couldn't switch: {e}"), ctx),
                 }
@@ -2207,7 +2232,13 @@ impl TypedActionView for ProfileModelSelector {
                 let result = crate::uncaged::set_model(connection_id, model)
                     .and_then(|_| crate::uncaged::activate(connection_id));
                 match result {
-                    Ok(()) => self.show_toast(format!("Model set to {model}"), ctx),
+                    Ok(()) => self.show_toast(
+                        crate::uncaged::switch_message(
+                            connection_id,
+                            format!("Model set to {model}"),
+                        ),
+                        ctx,
+                    ),
                     Err(e) => self.show_toast(format!("Couldn't set model: {e}"), ctx),
                 }
                 ctx.notify();
