@@ -1498,6 +1498,14 @@ impl PaneGroup {
                     .copied()
                     .collect();
 
+                // Blank Agent tabs save an active ID but no tasks. A Terminal
+                // tab has no active ID, and a manual switch to Shell wins.
+                let restore_blank_agent = terminal_snapshot
+                    .active_conversation_id
+                    .is_some_and(|id| !filtered_conversation_ids.contains(&id))
+                    && !terminal_snapshot
+                        .input_config
+                        .is_some_and(|config| config.is_shell());
                 let conversation_restoration = {
                     let conversations = RestoredAgentConversations::handle(ctx)
                         .update(ctx, |store, _| {
@@ -1526,6 +1534,21 @@ impl PaneGroup {
                     terminal_snapshot.input_config,
                     ctx,
                 );
+
+                if restore_blank_agent
+                    && !terminal_snapshot.is_read_only
+                    && AISettings::as_ref(ctx).is_any_ai_enabled(ctx)
+                {
+                    terminal_view.update(ctx, |view, ctx| {
+                        if !view.agent_view_controller().as_ref(ctx).is_active() {
+                            view.enter_agent_view_for_new_conversation(
+                                None,
+                                AgentViewEntryOrigin::RestoreExistingConversation,
+                                ctx,
+                            );
+                        }
+                    });
+                }
 
                 let terminal_view_id = terminal_view.id();
 

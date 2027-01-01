@@ -33,7 +33,7 @@ use crate::ai::ambient_agents::AmbientAgentTaskId;
 use crate::ai::blocklist::agent_view::AgentViewEntryOrigin;
 use crate::ai::blocklist::history_model::CloudConversationData;
 use crate::ai::blocklist::orchestration_topology::descendant_conversation_ids_in_spawn_order;
-use crate::ai::blocklist::{BlocklistAIHistoryModel, QueuedQueryModel};
+use crate::ai::blocklist::{BlocklistAIHistoryModel, InputType, QueuedQueryModel};
 use crate::ai::document::ai_document_model::AIDocumentModel;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::ai::harness_availability::HarnessAvailabilityModel;
@@ -692,6 +692,92 @@ fn test_hidden_child_creation_applies_ambient_task_id_to_controller() {
                 Some(task_id)
             );
         });
+    });
+}
+
+#[test]
+fn restore_uses_the_saved_pane_mode_even_when_the_default_changes() {
+    App::test((), |mut app| async move {
+        let _agent_mode = FeatureFlag::AgentMode.override_enabled(true);
+        let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+        initialize_app(&mut app);
+        let original = mock_pane_group(&mut app, Default::default());
+        for (default, had_agent, input_type, auto, expected_agent) in [
+            (
+                DefaultSessionMode::Terminal,
+                true,
+                InputType::AI,
+                false,
+                true,
+            ),
+            (DefaultSessionMode::Agent, true, InputType::AI, false, true),
+            (
+                DefaultSessionMode::Terminal,
+                true,
+                InputType::AI,
+                true,
+                true,
+            ),
+            (
+                DefaultSessionMode::Agent,
+                false,
+                InputType::Shell,
+                false,
+                false,
+            ),
+            (
+                DefaultSessionMode::Agent,
+                true,
+                InputType::Shell,
+                false,
+                false,
+            ),
+        ] {
+            AISettings::handle(&app).update(&mut app, |settings, ctx| {
+                settings
+                    .default_session_mode_internal
+                    .set_value(default, ctx)
+                    .unwrap();
+                settings
+                    .ai_autodetection_enabled_internal
+                    .set_value(auto, ctx)
+                    .unwrap();
+            });
+            let mut snapshot = original.read(&app, |panes, ctx| panes.snapshot(ctx));
+            let PaneNodeSnapshot::Leaf(LeafSnapshot {
+                contents: LeafContents::Terminal(pane),
+                ..
+            }) = &mut snapshot
+            else {
+                panic!("expected a terminal pane");
+            };
+            pane.input_config = Some(InputConfig {
+                input_type,
+                is_locked: !auto,
+            });
+            if had_agent {
+                let id = AIConversationId::new();
+                pane.active_conversation_id = Some(id);
+                pane.conversation_ids_to_restore.push(id);
+            }
+            let restored = mock_pane_group(
+                &mut app,
+                MockOptions {
+                    layout: PanesLayout::Snapshot(Box::new(snapshot)),
+                    ..Default::default()
+                },
+            );
+            restored.read(&app, |panes, ctx| {
+                let terminal = panes.active_session_view(ctx).unwrap();
+                let view = terminal.as_ref(ctx);
+                assert_eq!(
+                    view.agent_view_controller().as_ref(ctx).is_active(),
+                    expected_agent,
+                    "{default:?}, had_agent={had_agent}, {input_type:?}, auto={auto}"
+                );
+                assert_eq!(view.input_config(ctx).is_ai(), expected_agent);
+            });
+        }
     });
 }
 
