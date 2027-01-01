@@ -230,7 +230,7 @@ fn parse_sha256_digest(digest: &str) -> Option<String> {
 /// On any mismatch the partial file is removed. A half-verified download left on
 /// disk is exactly the kind of thing a later "we already have it" optimisation
 /// would pick up.
-pub async fn download_and_verify(asset: &ReleaseAsset, dest: &Path) -> Result<()> {
+pub async fn download_and_verify(asset: &ReleaseAsset, dest: &Path) -> Result<async_fs::File> {
     let url = reqwest::Url::parse(&asset.url)
         .with_context(|| format!("release asset URL is not a URL: {}", asset.url))?;
     if !host_is_allowed(&url) {
@@ -286,7 +286,7 @@ pub async fn download_and_verify(asset: &ReleaseAsset, dest: &Path) -> Result<()
     drop(file);
 
     match verify_sha256(dest, &asset.sha256).await {
-        Ok(()) => Ok(()),
+        Ok(verified) => Ok(verified),
         Err(err) => {
             let _ = async_fs::remove_file(dest).await;
             Err(err)
@@ -298,8 +298,19 @@ pub async fn download_and_verify(asset: &ReleaseAsset, dest: &Path) -> Result<()
 ///
 /// This is the check that stands in for a code signature. If it does not hold,
 /// nothing downstream should touch the file.
-pub async fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
-    let mut file = async_fs::File::open(path)
+/// The Windows updater keeps the verified file open until launch. Sharing
+/// only reads prevents changes or replacement while the update is pending.
+pub async fn verify_sha256(path: &Path, expected: &str) -> Result<async_fs::File> {
+    let mut options = async_fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use async_fs::windows::OpenOptionsExt as _;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        options.share_mode(FILE_SHARE_READ.0);
+    }
+    let mut file = options
+        .open(path)
         .await
         .with_context(|| format!("opening {} to hash it", path.display()))?;
     let mut hasher = Sha256::new();
@@ -319,7 +330,7 @@ pub async fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
         );
     }
     log::info!("Verified {} against the release checksum", path.display());
-    Ok(())
+    Ok(file)
 }
 
 /// The asset-name fragment identifying the running platform, e.g.
